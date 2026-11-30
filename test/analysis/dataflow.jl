@@ -307,6 +307,27 @@ end
     @test cuTile.div_by(divisibility, SSAValue(2)) == 1
 end
 
+@testset "divisibility of integer literals outside the Int range" begin
+    function constant_divby(val)
+        T = typeof(val)
+        entry = Block()
+        push!(entry, 1, Expr(:call, cuTile.Intrinsics.constant,
+                             QuoteNode(()), val, T), T)
+        push!(entry, 2, Expr(:call, cuTile.Intrinsics.broadcast,
+                             val, QuoteNode((16,))), cuTile.Tile{T, Tuple{16}})
+        entry.terminator = ReturnNode(SSAValue(2))
+        r = cuTile.analyze_divisibility(StructuredIRCode(Any[Any], Any[], entry, 2))
+        return cuTile.div_by.(Ref(r), (SSAValue(1), SSAValue(2), val))
+    end
+
+    # Magnitudes that don't fit in an `Int` keep their power-of-2 part.
+    max_pow2 = 1 << (Sys.WORD_SIZE - 2)
+    @test constant_divby(0x8000_0000_0000_0000) == (max_pow2, max_pow2, max_pow2)
+    @test constant_divby(0x8000_0000_0000_0010) == (16, 16, 16)
+    @test constant_divby(typemax(UInt64)) == (1, 1, 1)
+    @test constant_divby(typemin(Int)) == (max_pow2, max_pow2, max_pow2)
+end
+
 
 @testset "constant analysis evaluates integer conversions" begin
     function converted_constant(scalar, func, T, operands...)

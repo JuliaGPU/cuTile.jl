@@ -287,3 +287,42 @@ end
     # Top dataflow falls through to structural.
     @test cuTile.combine_bound(nonneg, cuTile.TOP_RANGE) == nonneg
 end
+
+@testset "bounds — integer literals outside the Int range are unbounded" begin
+    mask = 0x8000_0000_0000_0000
+    entry = Block()
+    push!(entry, 1, Expr(:call, cuTile.Intrinsics.constant,
+                         QuoteNode(()), mask, UInt64), UInt64)
+    push!(entry, 2, Expr(:call, cuTile.Intrinsics.broadcast,
+                         mask, QuoteNode((16,))), cuTile.Tile{UInt64, Tuple{16}})
+    entry.terminator = ReturnNode(SSAValue(2))
+    r = cuTile.analyze_bounds(StructuredIRCode(Any[Any], Any[], entry, 2))
+    @test all(==(cuTile.TOP_RANGE),
+              cuTile.bounds.(Ref(r), (SSAValue(1), SSAValue(2), mask)))
+end
+
+@testset "bounds — kernels with integer literals outside the Int range compile" begin
+    spec = ct.ArraySpec{1}(16, true)
+
+    # Float64 sign mask
+    @test @filecheck begin
+        @check_label "entry"
+        @check "xori"
+        code_tiled(Tuple{ct.TileArray{UInt64,1,Int32,spec}}) do a
+            t = ct.load(a, 1, (16,))
+            ct.store(a, 1, t .⊻ 0x8000_0000_0000_0000)
+            return
+        end
+    end
+
+    # `abs(typemin(Int))` overflows
+    @test @filecheck begin
+        @check_label "entry"
+        @check "muli"
+        code_tiled(Tuple{ct.TileArray{Int64,1,Int32,spec}}) do a
+            t = ct.load(a, 1, (16,))
+            ct.store(a, 1, t .* typemin(Int))
+            return
+        end
+    end
+end
