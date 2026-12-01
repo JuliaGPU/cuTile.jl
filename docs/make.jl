@@ -61,12 +61,7 @@ function main()
         checkdocs_ignored_modules = [cuTile.MemoryOrderingSemantics, cuTile.MemoryScope],
     )
 
-    if ci
-        deploydocs(
-            repo = "github.com/JuliaGPU/cuTile.jl.git",
-            push_preview = true
-        )
-    end
+    # deployment happens in .github/workflows/Documentation.yml
 end
 
 isinteractive() || main()
