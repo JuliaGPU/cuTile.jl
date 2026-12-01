@@ -50,6 +50,16 @@ tmerge(::DivByAnalysis, a::Int, b::Int) = gcd(a, b)
 # nothing for the bare argument.
 init_arg(::DivByAnalysis, ::Int, @nospecialize(_)) = 1
 
+# Divisor contributed by an integer literal: `|x|`, with `0` staying the
+# ∞-divisible element. When `|x|` doesn't fit in an `Int` (`UInt64` ≥ 2^63,
+# `typemin(Int)`), keep its power-of-2 factor instead, capped to fit: emitted
+# assumptions only use the power-of-2 part, capped far lower (`pow2_divisor`).
+function integer_divisor(x::Integer)
+    x == 0 && return 0
+    typemin(Int) < x <= typemax(Int) && return abs(Int(x))
+    return 1 << min(trailing_zeros(x), Sys.WORD_SIZE - 2)
+end
+
 # Lattice convention (matches cuTile Python's `dataflow_analysis.py`):
 #  - 0 is dual-purpose: bottom (not yet analysed) and "infinitely divisible"
 #    (e.g. literal `0`). Both behave correctly under `gcd` because
@@ -58,8 +68,8 @@ init_arg(::DivByAnalysis, ::Int, @nospecialize(_)) = 1
 #  - Public-query consumers (`div_by` in this file, `divby_query` in the
 #    assume pass) collapse 0 to 1 — there's no concrete divisor to assert.
 function operand_value(::DivByAnalysis, r::DataflowResult, @nospecialize(op))
-    op isa Integer && return abs(Int(op))
-    op isa QuoteNode && op.value isa Integer && return abs(Int(op.value))
+    op isa Integer && return integer_divisor(op)
+    op isa QuoteNode && op.value isa Integer && return integer_divisor(op.value)
     op isa LatticeAnchor && return r[op]
     return 1
 end
@@ -125,8 +135,8 @@ function transfer(a::DivByAnalysis, r::DataflowResult, @nospecialize(func),
     if func === Intrinsics.constant
         length(ops) >= 2 || return 1
         sv = ops[2]
-        sv isa Integer && return abs(Int(sv))
-        sv isa QuoteNode && sv.value isa Integer && return abs(Int(sv.value))
+        sv isa Integer && return integer_divisor(sv)
+        sv isa QuoteNode && sv.value isa Integer && return integer_divisor(sv.value)
         return 1
     end
 
@@ -271,11 +281,11 @@ or non-integer operands.
 """
 function div_by(info::DivByInfo, @nospecialize(op))
     if op isa Integer
-        v = abs(Int(op))
+        v = integer_divisor(op)
         return v == 0 ? 1 : v
     end
     op isa QuoteNode && op.value isa Integer && return begin
-        v = abs(Int(op.value))
+        v = integer_divisor(op.value)
         v == 0 ? 1 : v
     end
     if op isa LatticeAnchor

@@ -64,15 +64,19 @@ end
 
 init_arg(::BoundsAnalysis, ::Int, @nospecialize(_)) = TOP_RANGE
 
+# Singleton range for a literal integer, widening to `TOP_RANGE` when the
+# value does not fit in a signed `Int` (e.g. `UInt64 ≥ 2^63`).
+function integer_range(x::Integer)
+    if typemin(Int) <= x <= typemax(Int)
+        v = Int(x)
+        return IntRange(v, v)
+    end
+    return TOP_RANGE
+end
+
 function operand_value(::BoundsAnalysis, r::DataflowResult, @nospecialize(op))
-    if op isa Integer
-        v = Int(op)
-        return IntRange(v, v)
-    end
-    if op isa QuoteNode && op.value isa Integer
-        v = Int(op.value)
-        return IntRange(v, v)
-    end
+    op isa Integer && return integer_range(op)
+    op isa QuoteNode && op.value isa Integer && return integer_range(op.value)
     op isa LatticeAnchor && return r[op]
     return TOP_RANGE
 end
@@ -110,8 +114,8 @@ function transfer(a::BoundsAnalysis, r::DataflowResult, @nospecialize(func),
     if func === Intrinsics.constant
         length(ops) >= 2 || return TOP_RANGE
         sv = ops[2]
-        sv isa Integer && return IntRange(Int(sv), Int(sv))
-        sv isa QuoteNode && sv.value isa Integer && return IntRange(Int(sv.value), Int(sv.value))
+        sv isa Integer && return integer_range(sv)
+        sv isa QuoteNode && sv.value isa Integer && return integer_range(sv.value)
         return TOP_RANGE
     end
 
@@ -350,17 +354,11 @@ analyze_bounds(sci::StructuredIRCode) = analyze(BoundsAnalysis(), sci)::BoundsIn
 
 Resolve an operand to its known interval. Returns `TOP_RANGE` for
 unknown / non-integer operands. Returns an exact `IntRange(n, n)` for
-integer literals.
+integer literals that fit in an `Int`.
 """
 function bounds(info::BoundsInfo, @nospecialize(op))
-    if op isa Integer
-        v = Int(op)
-        return IntRange(v, v)
-    end
-    if op isa QuoteNode && op.value isa Integer
-        v = Int(op.value)
-        return IntRange(v, v)
-    end
+    op isa Integer && return integer_range(op)
+    op isa QuoteNode && op.value isa Integer && return integer_range(op.value)
     if op isa LatticeAnchor
         v = info[op]
         return v === nothing ? TOP_RANGE : v

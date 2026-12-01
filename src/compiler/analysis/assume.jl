@@ -270,19 +270,19 @@ end
 # concrete divisor.
 function literal_divisor(@nospecialize(op))
     if op isa Integer
-        v = abs(Int(op))
+        v = integer_divisor(op)
         return v == 0 ? 1 : v
     end
     if op isa QuoteNode && op.value isa Integer
-        v = abs(Int(op.value))
+        v = integer_divisor(op.value)
         return v == 0 ? 1 : v
     end
     return 1
 end
 
-# Literal operands collapse to a singleton range `[v, v]`.
+# Literal operands collapse to a singleton range `[v, v]` when representable.
 function literal_range(@nospecialize(op))
-    op isa Integer && return IntRange(Int(op), Int(op))
-    op isa QuoteNode && op.value isa Integer && return IntRange(Int(op.value), Int(op.value))
+    op isa Integer && return integer_range(op)
+    op isa QuoteNode && op.value isa Integer && return integer_range(op.value)
     return TOP_RANGE
 end
