@@ -645,34 +645,11 @@ function tile_type_for_julia!(ctx::CGCtx, @nospecialize(T); throw_error::Bool=tr
 end
 
 function tile_type_for_julia!(tt::TypeTable, @nospecialize(T::Type))
-    # Scalar types -> 0-D tile
-    if T === Bool
-        return tile_type!(tt, I1(tt), RowMajorShape(()))
-    elseif T === Int8 || T === UInt8
-        return tile_type!(tt, I8(tt), RowMajorShape(()))
-    elseif T === Int16 || T === UInt16
-        return tile_type!(tt, I16(tt), RowMajorShape(()))
-    elseif T === Int32 || T === UInt32
-        return tile_type!(tt, I32(tt), RowMajorShape(()))
-    elseif T === Int64 || T === UInt64
-        return tile_type!(tt, I64(tt), RowMajorShape(()))
-    elseif T === Float16
-        return tile_type!(tt, F16(tt), RowMajorShape(()))
-    elseif T === BFloat16
-        return tile_type!(tt, BF16(tt), RowMajorShape(()))
-    elseif T === Float32
-        return tile_type!(tt, F32(tt), RowMajorShape(()))
-    elseif T === TFloat32
-        return tile_type!(tt, TF32(tt), RowMajorShape(()))
-    elseif T === Float64
-        return tile_type!(tt, F64(tt), RowMajorShape(()))
-    end
-
-    # Pointers -> 0-D tile of pointer type
-    if T <: Ptr
-        elem_dtype = lookup_dtype!(tt, eltype(T))
-        ptr_type = pointer_type!(tt, elem_dtype)
-        return tile_type!(tt, ptr_type, RowMajorShape(()))
+    # Scalars and pointers -> 0-D tile. This includes scalar types that
+    # extensions register through `julia_to_tile_dtype!`.
+    if !(T <: Tile)
+        dtype = try_lookup_dtype!(tt, T)
+        return dtype === nothing ? nothing : tile_type!(tt, dtype, RowMajorShape(()))
     end
 
     # Tile{T, Shape} -> tile type with shape

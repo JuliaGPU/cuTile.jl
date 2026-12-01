@@ -363,4 +363,30 @@ end
     end
 end
 
+@testset "scalar literals" begin
+    @test @filecheck begin
+        @check_label "entry"
+        code_tiled(Tuple{ct.TileArray{Float32,1,Int32,spec1d}};
+                   sm_arch=v"9.0", bytecode_version=v"13.3") do out
+            @check "constant <f8E4M3FN:"
+            ct.store(out, 1, convert(ct.Tile{Float32}, fill(Float8_E4M3FN(1.5f0), (16,))))
+            return
+        end
+    end
+
+    # identical fills are deduplicated
+    @test @filecheck begin
+        @check_label "entry"
+        code_tiled(Tuple{ct.TileArray{Float32,1,Int32,spec1d}};
+                   sm_arch=v"10.0", bytecode_version=v"13.3") do out
+            a = fill(Float8_E8M0FNU(2.0f0), (16,))
+            b = fill(Float8_E8M0FNU(2.0f0), (16,))
+            @check "constant <f8E8M0FNU:{{.*}}tile<16xf8E8M0FNU>"
+            @check_not "constant <f8E8M0FNU:{{.*}}tile<16xf8E8M0FNU>"
+            ct.store(out, 1, convert(ct.Tile{Float32}, a) .+ convert(ct.Tile{Float32}, b))
+            return
+        end
+    end
+end
+
 end
