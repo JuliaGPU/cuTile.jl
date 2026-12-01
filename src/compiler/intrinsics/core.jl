@@ -234,7 +234,9 @@ function emit_intrinsic!(ctx::CGCtx, ::typeof(Intrinsics.cat), args)
             c isa AbstractArray ? c : fill(convert(elem_type, c), Tuple(ColMajorShape(tile_shape(tv)).dims))
         end
         merged = Base.cat(payload(lhs), payload(rhs); dims = julia_axis + 1)
-        bytes, constant = if allequal(merged)
+        # `===` rather than `allequal`, which dispatches on extension scalar
+        # types in the frozen world (see `lookup_dtype!`).
+        bytes, constant = if all(x -> x === first(merged), merged)
             value = first(merged)
             constant_to_bytes(value, elem_type), Some(value)
         else

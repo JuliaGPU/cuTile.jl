@@ -150,7 +150,9 @@ function emit_value!(ctx::CGCtx, undef::Undef)
     (is_ghost_type(T) || is_empty_tile_type(T)) && return ghost_value(T)
     type_id = tile_type_for_julia!(ctx, T)
     elem_type = T <: Tile ? eltype(T) : T
-    bytes = constant_to_bytes(zero(elem_type), elem_type)
+    # `invokelatest`: `zero` for extension scalar types is defined after the
+    # world codegen runs in (see `lookup_dtype!`).
+    bytes = constant_to_bytes(Base.invokelatest(zero, elem_type), elem_type)
     v = encode_ConstantOp!(ctx.cb, type_id, bytes)
     CGVal(v, type_id, T)
 end

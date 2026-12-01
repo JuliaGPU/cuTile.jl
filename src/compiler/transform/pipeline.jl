@@ -225,7 +225,9 @@ const COMPARISON_RULES = RewriteRule[
 
 function is_pow_two(match, driver)
     c = const_value(driver.constants, match.bindings[:exp])
-    c !== nothing && c == 2
+    # `invokelatest`: `==` on extension scalar types is defined after the
+    # world the pipeline runs in (see `lookup_dtype!`).
+    c !== nothing && Base.invokelatest(==, c, 2)::Bool
 end
 
 const POWER_RULES = RewriteRule[
