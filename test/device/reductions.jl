@@ -227,7 +227,9 @@ end
 
     b = CUDA.zeros(Float32, 1)
     @cuda backend=cuTile sum_dims_colon_3d_kernel(a, b)
-    @test Array(b)[1] ≈ sum(a_cpu) rtol=1e-3
+    # The signed data can sum to nearly zero, so bound the rounding error by
+    # the magnitude of the terms rather than of the result.
+    @test Array(b)[1] ≈ sum(a_cpu) atol=1e-5 * sum(abs, a_cpu)
 end
 
 @testset "count dimensions" begin
