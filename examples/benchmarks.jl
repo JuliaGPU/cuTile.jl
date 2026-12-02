@@ -89,6 +89,7 @@ function run_benchmark(name::String)
     # Check required functions exist (unprefixed)
     isdefined(mod, :prepare) || return nothing
     isdefined(mod, :run) || return nothing
+    isdefined(mod, :supported) && !(@invokelatest mod.supported()) && return nothing
 
     # Prepare data with benchmark=true for larger sizes
     data = @invokelatest mod.prepare(; benchmark=true)
@@ -147,7 +148,7 @@ function main(args...)
 
         ret = run_benchmark(name)
         if ret === nothing
-            println("  (skipped - no prepare/run functions)")
+            println("  (skipped - no prepare/run functions, or unsupported device)")
             continue
         end
 

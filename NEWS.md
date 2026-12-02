@@ -15,6 +15,8 @@ releases](https://github.com/JuliaGPU/cuTile.jl/releases).
   ([#334](https://github.com/JuliaGPU/cuTile.jl/pull/334)).
 - Added a fused GEMM example: `act.(A * B .+ bias')` in one kernel, with the
   activation passed as an ordinary Julia function.
+- Added a block-scaled matrix multiplication example (MXFP8, MXFP4 and NVFP4),
+  with a Python counterpart.
 
 *Minor changes*:
 
