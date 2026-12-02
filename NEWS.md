@@ -22,6 +22,12 @@ releases](https://github.com/JuliaGPU/cuTile.jl/releases).
   the unchecked forms where the value is known to fit
   ([#415](https://github.com/JuliaGPU/cuTile.jl/pull/415)).
 
+*New features*:
+
+- `ct.autotune(f, space)` selects the fastest configuration of a launch, such as
+  its tile sizes and compiler hints, from a search space: it compiles the
+  configurations concurrently, then times those that compiled.
+
 *Minor changes*:
 
 - Launching a kernel costs less host time: a launch with two array arguments
