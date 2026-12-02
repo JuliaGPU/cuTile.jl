@@ -77,6 +77,9 @@ trailing batch dimensions.
 `fast_acc=true` enables fast accumulation for FP8 inputs, and has an effect only on Hopper
 (sm_90; silently ignored on other architectures), and requires Tile IR v13.3+.
 
+Matrix multiplication does not apply the rounding mode or flush-to-zero setting of an
+enclosing [`@fpmode`](@ref) block.
+
 `ct.muladd_scaled` multiplies each operand by a low-precision block scale before the matmul:
 each scale element covers a contiguous block of `B = K ÷ K_s` elements along the K dimension.
 Requires Blackwell or newer; Hopper has no native block scaling. The supported
