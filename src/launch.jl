@@ -870,6 +870,10 @@ function flatten_params!(arg_exprs, type_exprs, @nospecialize(T), val_expr)
     return
 end
 
+# Set while `autotune` compiles its candidates: a launch then selects and loads
+# its kernel, but returns before running it.
+const dry_run = ScopedValue(false)
+
 # `convert=Val(...)` is the AbstractKernel callable convention from CUDACore;
 # `@cuda` passes `convert=Val(false)` because it converted the arguments
 # already. Arguments are always taken as converted, so direct `kernel(args...)`
@@ -905,7 +909,6 @@ end
     quote
         labels = overlap_labels(args...)
         fun = $select
-        state = KernelState()
         grid_dims = blocks isa Integer ? (blocks,) : blocks
         for (i, dim) in enumerate(grid_dims)
             if dim > MAX_GRID_DIM
@@ -913,6 +916,8 @@ end
                       "Use multiple kernel launches for larger workloads.")
             end
         end
+        dry_run[] && return nothing
+        state = KernelState()
         # Note: threads=1 lets the driver use the cubin's EIATTR_REQNTID metadata
         # which specifies the actual thread count (typically 128 for Tile kernels).
         cudacall(fun, Tuple{$(type_exprs...)}, $(arg_exprs...);
