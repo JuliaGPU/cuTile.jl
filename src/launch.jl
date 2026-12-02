@@ -935,6 +935,26 @@ function flatten_params!(arg_exprs, type_exprs, @nospecialize(T), val_expr)
     return
 end
 
+# Set while `autotune` compiles its candidates: a launch then selects and loads
+# its kernel and checks its grid, but returns before submitting it.
+const dry_run = ScopedValue(false)
+
+# Whether a launch with grid `blocks` is a dry run, see `dry_run`.
+function is_dry_run(blocks)
+    dry_run[] || return false
+    checked_grid(blocks)
+    return true
+end
+
+# A kernel call acquires its arrays' memory for the launch's stream before calling
+# the kernel, which a dry run, submitting nothing, must not do.
+function CUDACore.kernel_launch(kernel::TileKernel, call::CUDACore.KernelCall{TileBackend};
+                                kwargs...)
+    dry_run[] && return kernel(call.arguments...; kwargs...)
+    return @invoke CUDACore.kernel_launch(kernel::AbstractKernel, call::CUDACore.KernelCall;
+                                          kwargs...)
+end
+
 # `convert=Val(...)` is the AbstractKernel callable convention from CUDACore;
 # `@cuda` passes `convert=Val(false)` because it converted the arguments
 # already. Arguments are always taken as converted, so direct `kernel(args...)`
@@ -955,6 +975,7 @@ end
     quote
         labels = overlap_labels(args...)
         fun = $select
+        is_dry_run(get(kwargs, :blocks, 1)) && return nothing
         launch_params(fun, kernel_params(k.f, args...); kwargs...)
         return nothing
     end
@@ -978,9 +999,8 @@ end
     return :(Base.@_inline_meta; ($(arg_exprs...),))
 end
 
-# Launch `fun` with the parameters `params`, see `kernel_params`.
-@noinline function launch_params(fun::CuFunction, params::P; blocks=1, threads=1,
-                                 kwargs...) where {P <: Tuple}
+# The grid `blocks` of a launch as a tuple, checked against Tile IR's limit.
+function checked_grid(blocks)
     grid_dims = blocks isa Integer ? (blocks,) : blocks
     for (i, dim) in enumerate(grid_dims)
         if dim > MAX_GRID_DIM
@@ -988,6 +1008,13 @@ end
                   "Use multiple kernel launches for larger workloads.")
         end
     end
+    return grid_dims
+end
+
+# Launch `fun` with the parameters `params`, see `kernel_params`.
+@noinline function launch_params(fun::CuFunction, params::P; blocks=1, threads=1,
+                                 kwargs...) where {P <: Tuple}
+    grid_dims = checked_grid(blocks)
     # The implicit KernelState comes last, as in codegen.
     state = KernelState()
     # Note: threads=1 lets the driver use the cubin's EIATTR_REQNTID metadata
@@ -1236,7 +1263,7 @@ end
                                       compiler_kwargs, f::F,
                                       args::Vararg{Any, N}) where {launch, F, N}
     kernel = compile_converted(compiler_kwargs, f, args...)
-    if launch
+    if launch && !is_dry_run(get(launch_kwargs, :blocks, 1))
         # Acquires the arrays' memory on the launch's stream. Launches the
         # parameters, whose types don't depend on the arrays' layouts, so that
         # the launch is compiled once for all of them.
