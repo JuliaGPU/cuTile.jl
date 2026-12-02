@@ -325,6 +325,112 @@ end
     end
 end
 
+@testset "scope ends at a return from an inlined function" begin
+    TA = ct.TileArray{Float32,1,Int32,spec1d}
+
+    # one arm returns the product; the other ends the scope and divides
+    function rz_product_or_quotient(x, y, c)
+        ct.@fpmode rounding_mode=ct.Rounding.Zero begin
+            c && return x .* y
+        end
+        x ./ y
+    end
+    @test @filecheck begin
+        @check_label "entry"
+        @check "mulf {{.*}} rounding<zero>"
+        @check "divf"
+        @check_not "rounding"
+        @check "subf"
+        @check_not "rounding"
+        code_tiled(Tuple{TA,TA,TA,Int32}) do a, b, c, n
+            ta = ct.load(a, 1, (16,)); tb = ct.load(b, 1, (16,))
+            p = rz_product_or_quotient(ta, tb, n > ct.bid(1))
+            ct.store(c, 1, p .- tb)
+            return
+        end
+    end
+
+    # returning from inside a loop in the scope
+    function rz_quotients(x, y, n)
+        acc = x
+        ct.@fpmode rounding_mode=ct.Rounding.Zero begin
+            for i in Int32(1):n
+                acc = acc ./ y
+                i == ct.bid(1) && return acc
+            end
+        end
+        acc .* y
+    end
+    @test @filecheck begin
+        @check_label "entry"
+        @check "divf {{.*}} rounding<zero>"
+        @check "mulf"
+        @check_not "rounding"
+        @check "subf"
+        @check_not "rounding"
+        code_tiled(Tuple{TA,TA,TA,Int32}) do a, b, c, n
+            ta = ct.load(a, 1, (16,)); tb = ct.load(b, 1, (16,))
+            p = rz_quotients(ta, tb, n)
+            ct.store(c, 1, p .- tb)
+            return
+        end
+    end
+end
+
+@testset "operations taking a mode" begin
+    TA = ct.TileArray{Float32,1,Int32,spec1d}
+    @test @filecheck begin
+        @check_label "entry"
+        @check "sqrt {{.*}} rounding<zero> flush_to_zero"
+        @check "exp2 {{.*}} flush_to_zero"
+        @check "rsqrt {{.*}} flush_to_zero"
+        @check "maxf {{.*}} flush_to_zero"
+        @check "minf {{.*}} flush_to_zero"
+        @check "fma {{.*}} rounding<zero> flush_to_zero"
+        @check "fma {{.*}} rounding<zero> flush_to_zero"
+        code_tiled(Tuple{TA}) do a
+            t = ct.load(a, 1, (16,))
+            r = ct.@fpmode rounding_mode=ct.Rounding.Zero flush_to_zero=true begin
+                sqrt.(t) .- exp2.(t) .- ct.rsqrt.(t) .- max.(t, 1f0) .- min.(t, 2f0) .-
+                    fma.(t, t, t) .- muladd.(t, t, 3f0)
+            end
+            ct.store(a, 1, r)
+            return
+        end
+    end
+    @test @filecheck begin
+        @check_label "entry"
+        @check "tanh {{.*}} rounding<approx>"
+        code_tiled(Tuple{TA}) do a
+            t = ct.load(a, 1, (16,))
+            r = ct.@fpmode rounding_mode=ct.Rounding.Approx begin
+                tanh.(t)
+            end
+            ct.store(a, 1, r)
+            return
+        end
+    end
+end
+
+@testset "if-converted branch with a scope" begin
+    TA = ct.TileArray{Float32,1,Int32,spec1d}
+    f(x) = x > 0f0 ? (ct.@fpmode rounding_mode=ct.Rounding.Zero begin x * x end) : x + x
+    @test @filecheck begin
+        @check_label "entry"
+        @check "mulf {{.*}} rounding<zero>"
+        @check "addf"
+        @check_not "rounding"
+        @check "select"
+        @check "subf"
+        @check_not "rounding"
+        code_tiled(Tuple{TA}) do a
+            t = ct.load(a, 1, (16,))
+            ct.store(a, 1, f.(t) .- t)
+            return
+        end
+    end
+end
+
 @testset "scan combiner refines the inherited mode" begin
     @test @filecheck begin
         @check_label "entry"
@@ -414,6 +520,51 @@ end
     sci, _ = only(cuTile.code_structured(kernel, Tuple{TA,TA,ct.Constant{Bool,true}}))
     @test occursin("FPMode(nothing, true)", sprint(show, sci))
     @test_throws "compile-time constants" code_tiled(kernel, Tuple{TA,TA,Bool})
+
+    # a setting selected by a constant
+    selected(a, flag) = begin
+        t = ct.load(a, 1, (16,))
+        r = ct.@fpmode rounding_mode=(flag ? ct.Rounding.Zero : ct.Rounding.NearestEven) begin
+            t .* t
+        end
+        ct.store(a, 1, r)
+        return
+    end
+    @test @filecheck begin
+        @check_label "entry"
+        @check "mulf {{.*}} rounding<zero>"
+        code_tiled(selected, Tuple{TA,ct.Constant{Bool,true}})
+    end
+    selected_val(a, ::Val{F}) where {F} = selected(a, F)
+    @test @filecheck begin
+        @check_label "entry"
+        @check "mulf {{.*}} rounding<zero>"
+        code_tiled(selected_val, Tuple{TA,Val{true}})
+    end
+
+    @test_throws "invalid `@fpmode` setting" code_tiled(Tuple{TA}) do a
+        t = ct.load(a, 1, (16,))
+        r = ct.@fpmode flush_to_zero=1 begin
+            t .* t
+        end
+        ct.store(a, 1, r)
+        return
+    end
+end
+
+@testset "jumping into a scope" begin
+    TA = ct.TileArray{Float32,1,Int32,spec1d}
+    @test_throws "unbalanced `@fpmode` scope" code_tiled(Tuple{TA,Int32}) do a, n
+        t = ct.load(a, 1, (16,))
+        n > 0 && @goto inside
+        ct.@fpmode rounding_mode=ct.Rounding.Zero begin
+            t = t .* t
+            @label inside
+            t = t ./ t
+        end
+        ct.store(a, 1, t)
+        return
+    end
 end
 
 end

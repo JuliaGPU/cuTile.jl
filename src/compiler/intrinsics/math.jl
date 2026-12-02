@@ -170,7 +170,7 @@ function emit_intrinsic!(ctx::CGCtx, ::typeof(Intrinsics.log), args)
 end
 
 """
-    Intrinsics.maxf(x::Tile{T}, y::Tile{T}) -> Tile{T}  where {T<:AbstractFloat}
+    Intrinsics.maxf(x::Tile{T}, y::Tile{T}, propagate_nan::Bool) -> Tile{T}  where {T<:AbstractFloat}
 
 Element-wise floating-point maximum; lowers to `cuda_tile.maxf`.
 
@@ -178,8 +178,8 @@ Also invocable with scalars, promoted to 0-D tiles before codegen. The
 active `@fpmode` scope supplies `flush_to_zero`. Mismatched-shape operands
 are broadcast to a common shape.
 """
-@intrinsic maxf(x::T, y::T, propagate_nan::Bool=false) where {T<:AbstractFloat}
-@intrinsic maxf(x::Tile{T}, y::Tile{T}, propagate_nan::Bool=false) where {T<:AbstractFloat}
+@intrinsic maxf(x::T, y::T, propagate_nan::Bool) where {T<:AbstractFloat}
+@intrinsic maxf(x::Tile{T}, y::Tile{T}, propagate_nan::Bool) where {T<:AbstractFloat}
 tfunc(𝕃, ::typeof(Intrinsics.maxf), @nospecialize(x), @nospecialize(y),
       @nospecialize(rest...)) = CC.widenconst(x)
 function emit_intrinsic!(ctx::CGCtx, ::typeof(Intrinsics.maxf), args)
@@ -189,7 +189,7 @@ function emit_intrinsic!(ctx::CGCtx, ::typeof(Intrinsics.maxf), args)
 end
 
 """
-    Intrinsics.minf(x::Tile{T}, y::Tile{T}) -> Tile{T}  where {T<:AbstractFloat}
+    Intrinsics.minf(x::Tile{T}, y::Tile{T}, propagate_nan::Bool) -> Tile{T}  where {T<:AbstractFloat}
 
 Element-wise floating-point minimum; lowers to `cuda_tile.minf`.
 
@@ -197,8 +197,8 @@ Also invocable with scalars, promoted to 0-D tiles before codegen. The
 active `@fpmode` scope supplies `flush_to_zero`. Mismatched-shape operands
 are broadcast to a common shape.
 """
-@intrinsic minf(x::T, y::T, propagate_nan::Bool=false) where {T<:AbstractFloat}
-@intrinsic minf(x::Tile{T}, y::Tile{T}, propagate_nan::Bool=false) where {T<:AbstractFloat}
+@intrinsic minf(x::T, y::T, propagate_nan::Bool) where {T<:AbstractFloat}
+@intrinsic minf(x::Tile{T}, y::Tile{T}, propagate_nan::Bool) where {T<:AbstractFloat}
 tfunc(𝕃, ::typeof(Intrinsics.minf), @nospecialize(x), @nospecialize(y),
       @nospecialize(rest...)) = CC.widenconst(x)
 function emit_intrinsic!(ctx::CGCtx, ::typeof(Intrinsics.minf), args)

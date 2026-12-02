@@ -9,25 +9,23 @@
 # rules only fuse operations with equal modes, as in cuTile Python, where the
 # mode is an attribute of each operation.
 
-# The operations that take a mode: their number of operands, including the
-# optional ones, the settings they honour, and the defaults of the optional
-# operands, which are filled in so that the mode is always the last operand.
-# `reduce` and `scan` pass their mode on to the combiner, which is compiled as
-# a subprogram and can use either setting.
-const FPMODE_OPS = IdDict{Any, @NamedTuple{nargs::Int, rm::Bool, ftz::Bool, defaults::Tuple}}(
-    Intrinsics.addf   => (nargs=2, rm=true,  ftz=true,  defaults=()),
-    Intrinsics.subf   => (nargs=2, rm=true,  ftz=true,  defaults=()),
-    Intrinsics.mulf   => (nargs=2, rm=true,  ftz=true,  defaults=()),
-    Intrinsics.divf   => (nargs=2, rm=true,  ftz=true,  defaults=()),
-    Intrinsics.fma    => (nargs=3, rm=true,  ftz=true,  defaults=()),
-    Intrinsics.sqrt   => (nargs=1, rm=true,  ftz=true,  defaults=()),
-    Intrinsics.tanh   => (nargs=1, rm=true,  ftz=false, defaults=()),
-    Intrinsics.exp2   => (nargs=1, rm=false, ftz=true,  defaults=()),
-    Intrinsics.rsqrt  => (nargs=1, rm=false, ftz=true,  defaults=()),
-    Intrinsics.maxf   => (nargs=3, rm=false, ftz=true,  defaults=(false,)),
-    Intrinsics.minf   => (nargs=3, rm=false, ftz=true,  defaults=(false,)),
-    Intrinsics.reduce => (nargs=4, rm=true,  ftz=true,  defaults=()),
-    Intrinsics.scan   => (nargs=5, rm=true,  ftz=true,  defaults=(false,)),
+# The operations that take a mode, and the settings they honour. `reduce` and
+# `scan` pass their mode on to the combiner, which is compiled as a subprogram
+# and can use either setting.
+const FPMODE_OPS = IdDict{Any, @NamedTuple{rm::Bool, ftz::Bool}}(
+    Intrinsics.addf   => (rm=true,  ftz=true),
+    Intrinsics.subf   => (rm=true,  ftz=true),
+    Intrinsics.mulf   => (rm=true,  ftz=true),
+    Intrinsics.divf   => (rm=true,  ftz=true),
+    Intrinsics.fma    => (rm=true,  ftz=true),
+    Intrinsics.sqrt   => (rm=true,  ftz=true),
+    Intrinsics.tanh   => (rm=true,  ftz=false),
+    Intrinsics.exp2   => (rm=false, ftz=true),
+    Intrinsics.rsqrt  => (rm=false, ftz=true),
+    Intrinsics.maxf   => (rm=false, ftz=true),
+    Intrinsics.minf   => (rm=false, ftz=true),
+    Intrinsics.reduce => (rm=true,  ftz=true),
+    Intrinsics.scan   => (rm=true,  ftz=true),
 )
 
 """
@@ -53,12 +51,17 @@ function resolve_fpmodes!(sci::StructuredIRCode, block::Block, stack::Vector{FPM
     for inst in instructions(block)
         stmt = inst[:stmt]
         if stmt isa ControlFlowOp
-            # A region gets a copy of the stack: a scope that begins in a
-            # region without ending there lost its `fpmode_end` to an early
-            # exit, and doesn't extend past the region.
+            # The code after a branch is only in the scopes that every arm
+            # continuing there is still in. An arm can leave a scope without
+            # reaching its end, by returning from a function the scope is in,
+            # and once inlined, the other arm may hold the end instead.
+            exits = Vector{FPMode}[]
             for region in blocks(stmt)
-                resolve_fpmodes!(sci, region, copy(stack), markers, const_argtypes)
+                region_stack = copy(stack)
+                resolve_fpmodes!(sci, region, region_stack, markers, const_argtypes)
+                stmt isa IfOp && region.terminator isa YieldOp && push!(exits, region_stack)
             end
+            isempty(exits) || resize!(stack, common_prefix_length(exits))
             continue
         end
         call = resolve_call(block, inst)
@@ -66,36 +69,54 @@ function resolve_fpmodes!(sci::StructuredIRCode, block::Block, stack::Vector{FPM
         func, ops = call
         if func === Intrinsics.fpmode_begin
             parent = stack[end]
-            rm = fpmode_setting(sci, ops[1], const_argtypes)
-            ftz = fpmode_setting(sci, ops[2], const_argtypes)
+            rm = fpmode_setting(sci, inst, ops[1], const_argtypes)
+            ftz = fpmode_setting(sci, inst, ops[2], const_argtypes)
             rm isa Union{Rounding.T, Nothing} && ftz isa Union{Bool, Nothing} ||
-                throw(IRError("invalid `@fpmode` setting: rounding_mode=$rm, flush_to_zero=$ftz"))
+                fpmode_error(sci, inst, "invalid `@fpmode` setting: rounding_mode=$rm, flush_to_zero=$ftz")
             push!(stack, FPMode(rm === nothing ? parent.rounding_mode :
                                     convert_enum(RoundingMode, Integer(rm)),
                                 something(ftz, parent.flush_to_zero)))
             push!(markers, (block, inst))
         elseif func === Intrinsics.fpmode_end
+            # Jumping into a scope, e.g. with `@goto`, skips its beginning.
+            length(stack) > 1 || fpmode_error(sci, inst, "unbalanced `@fpmode` scope")
             pop!(stack)
             push!(markers, (block, inst))
         else
             spec = get(FPMODE_OPS, func, nothing)
             spec === nothing && continue
             mode = stack[end]
-            nmissing = spec.nargs - length(ops)
-            append!(stmt.args, spec.defaults[end-nmissing+1:end])
             push!(stmt.args, FPMode(spec.rm ? mode.rounding_mode : nothing,
                                     spec.ftz && mode.flush_to_zero))
         end
     end
 end
 
+function common_prefix_length(stacks)
+    n = minimum(length, stacks)
+    while !all(s -> view(s, 1:n) == view(first(stacks), 1:n), stacks)
+        n -= 1
+    end
+    return n
+end
+
 # The value of a setting of `fpmode_begin`, which must be a compile-time
 # constant. Constant kernel arguments aren't part of the IR's argument types.
-function fpmode_setting(sci::StructuredIRCode, @nospecialize(op), const_argtypes)
+function fpmode_setting(sci::StructuredIRCode, inst::Instruction, @nospecialize(op),
+                        const_argtypes)
+    # A setting selected by a branch on a constant, `flag ? a : b`
+    while op isa SSAValue
+        d = def(sci, op)
+        d !== nothing && d[:stmt] isa PiNode || break
+        op = d[:stmt].val
+    end
     if op isa Argument && const_argtypes !== nothing && op.n <= length(const_argtypes)
         argtype = const_argtypes[op.n]
         argtype isa CC.Const && return argtype.val
     end
-    return @something IRStructurizer.const_value(sci, op) throw(
-        IRError("`@fpmode` settings must be compile-time constants"))
+    return @something IRStructurizer.const_value(sci, op) fpmode_error(
+        sci, inst, "`@fpmode` settings must be compile-time constants")
 end
+
+fpmode_error(sci::StructuredIRCode, inst::Instruction, msg::String) =
+    throw(CodegenErrors([CodegenError(msg, source_location(sci, inst.ssa_idx))]))

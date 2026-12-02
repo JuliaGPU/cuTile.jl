@@ -983,7 +983,7 @@ function emit_intrinsic!(ctx::CGCtx, ::typeof(Intrinsics.reshape), args)
 end
 
 """
-    Intrinsics.scan(tiles::Tuple{Tile,...}, axis::Integer, f, identities::Tuple, reverse::Bool=false) -> Tuple{Tile,...}
+    Intrinsics.scan(tiles::Tuple{Tile,...}, axis::Integer, f, identities::Tuple, reverse::Bool) -> Tuple{Tile,...}
 
 Inclusive parallel prefix scan along `axis` with associative combiner `f`
 and per-operand `identities`; lowers to `cuda_tile.scan`.
@@ -991,7 +991,7 @@ and per-operand `identities`; lowers to `cuda_tile.scan`.
 `axis`, `f`, `identities`, and `reverse` must be compile-time constants.
 The output shape matches the input shape.
 """
-@intrinsic scan(tiles, axis, f, identities, reverse=false)
+@intrinsic scan(tiles, axis, f, identities, reverse)
 function tfunc(𝕃, ::typeof(Intrinsics.scan), @nospecialize(tiles), @nospecialize args...)
     tuple_type = CC.widenconst(tiles)
     tuple_type isa DataType && tuple_type <: Tuple || return nothing
