@@ -365,6 +365,13 @@ end
           Int32(-1)
 end
 
+@testset "constant analysis merges by identity" begin
+    a = cuTile.ConstantAnalysis()
+    @test cuTile.tmerge(a, 0.0f0, 0.0f0) === 0.0f0
+    @test cuTile.tmerge(a, 0.0f0, -0.0f0) === cuTile.CONSTANT_TOP
+    @test cuTile.tmerge(a, NaN32, NaN32) === NaN32
+end
+
 
 # ── convergence cap ──────────────────────────────────────────────────────
 

@@ -294,9 +294,10 @@ function function_type!(table::TypeTable,
     _get_or_create!(table, buf)
 end
 
-# Julia type to Tile type mapping. Extensions add methods here for their
-# own scalar types (e.g. DLFP8TypesExt for Float8_E4M3FN, MicrofloatsExt
-# for Float8_E8M0FNU); codegen reaches these via `lookup_dtype!`.
+# Julia type to Tile type mapping, or `nothing` for types without one.
+# Extensions add methods here for their own scalar types (e.g. DLFP8TypesExt
+# for Float8_E4M3FN, MicrofloatsExt for Float8_E8M0FNU); codegen reaches
+# these via `lookup_dtype!` and `try_lookup_dtype!`.
 # Note: TFloat32 is defined in cuTile.jl before this file is included.
 function julia_to_tile_dtype!(table::TypeTable, ::Type{T}) where T
     if T === Bool
@@ -323,7 +324,7 @@ function julia_to_tile_dtype!(table::TypeTable, ::Type{T}) where T
         elem_dtype = lookup_dtype!(table, eltype(T))
         pointer_type!(table, elem_dtype)
     else
-        throw(IRError("Unsupported Julia type for Tile IR: $T"))
+        nothing
     end
 end
 
@@ -340,5 +341,17 @@ mirrors Julia's compiler bootstrap, where compiler infrastructure runs in
 a frozen world but user-extensible boundaries (`CompilerPlugins.typeinf`)
 hop to the latest.
 """
-@inline lookup_dtype!(table::TypeTable, @nospecialize(T::Type)) =
-    Base.invokelatest(julia_to_tile_dtype!, table, T)::TypeId
+function lookup_dtype!(table::TypeTable, @nospecialize(T::Type))
+    dtype = try_lookup_dtype!(table, T)
+    dtype === nothing && throw(IRError("Unsupported Julia type for Tile IR: $T"))
+    return dtype
+end
+
+"""
+    try_lookup_dtype!(table, T) -> Union{TypeId, Nothing}
+
+Like [`lookup_dtype!`](@ref), but returns `nothing` for types without a Tile IR
+representation. A pointer to such a type still throws.
+"""
+try_lookup_dtype!(table::TypeTable, @nospecialize(T::Type)) =
+    Base.invokelatest(julia_to_tile_dtype!, table, T)::Union{TypeId, Nothing}

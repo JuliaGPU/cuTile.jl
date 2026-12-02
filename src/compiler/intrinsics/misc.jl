@@ -146,7 +146,9 @@ function format_print_constant!(format_parts::Vector{String}, @nospecialize(val)
         # Single-element tuples render as `(a,)` to match Julia / Python.
         push!(format_parts, length(val) == 1 ? ",)" : ")")
     elseif val isa Number
-        push!(format_parts, escape_printf(string(val)))
+        # `invokelatest`: extension scalar types print with methods defined
+        # after the world codegen runs in (see `lookup_dtype!`).
+        push!(format_parts, escape_printf(Base.invokelatest(string, val)))
     else
         throw(IRError("print: unsupported constant type $(typeof(val))"))
     end

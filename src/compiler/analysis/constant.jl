@@ -50,7 +50,9 @@ function tmerge(::ConstantAnalysis, a, b)
     b === nothing && return a
     a === CONSTANT_TOP && return CONSTANT_TOP
     b === CONSTANT_TOP && return CONSTANT_TOP
-    a == b ? a : CONSTANT_TOP
+    # Identity, like `Const` in Julia's lattice: `==` merges `0.0` with `-0.0`,
+    # and dispatches on extension scalar types in the frozen world.
+    a === b ? a : CONSTANT_TOP
 end
 
 function operand_value(::ConstantAnalysis, r::DataflowResult, @nospecialize(op))

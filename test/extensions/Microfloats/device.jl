@@ -41,6 +41,39 @@ function fill_e5m3fnu(b::ct.TileArray{Float32,1})
     ct.store(b, ct.bid(1), convert(ct.Tile{Float32}, tile))
     return
 end
+# Scalar literals of extension types: launches compile in the world frozen at
+# `cuTile.__init__`, before Microfloats was loaded.
+function fill_e4m3_literal(b::ct.TileArray{Float32,1})
+    ct.store(b, ct.bid(1), convert(ct.Tile{Float32}, fill(Float8_E4M3FN(1.5f0), (16,))))
+    return
+end
+function undef_e4m3(b::ct.TileArray{Float32,1}, c::Bool)
+    if c
+        t = convert(ct.Tile{Float8_E4M3FN}, ct.load(b, ct.bid(1), (16,)))
+    end
+    c && ct.store(b, ct.bid(1), convert(ct.Tile{Float32}, t .+ t))
+    return
+end
+function fill_e8m0_literal(b::ct.TileArray{Float32,1})
+    t1 = fill(Float8_E8M0FNU(2.0f0), (16,))
+    t2 = fill(Float8_E8M0FNU(2.0f0), (16,))
+    ct.store(b, ct.bid(1), convert(ct.Tile{Float32}, t1) .+ convert(ct.Tile{Float32}, t2))
+    return
+end
+function fill_e8m0_branch(b::ct.TileArray{Float32,1}, c::Bool)
+    t = c ? fill(Float8_E8M0FNU(2.0f0), (16,)) : fill(Float8_E8M0FNU(4.0f0), (16,))
+    ct.store(b, ct.bid(1), convert(ct.Tile{Float32}, t))
+    return
+end
+function cat_e8m0_literal(b::ct.TileArray{Float32,1})
+    t = vcat(fill(Float8_E8M0FNU(2.0f0), (8,)), fill(Float8_E8M0FNU(4.0f0), (8,)))
+    ct.store(b, ct.bid(1), convert(ct.Tile{Float32}, t))
+    return
+end
+function print_e8m0_literal()
+    print(Float8_E8M0FNU(2.0f0), "\n")
+    return
+end
 function cvt(a::ct.TileArray{S,1}, b::ct.TileArray{T,1}) where {S,T}
     pid = ct.bid(1)
     ct.store(b, pid, convert(ct.Tile{T}, ct.load(a, pid, (16,))))
@@ -83,6 +116,21 @@ if capability(device()) >= v"9"
         @cuda backend=cuTile blocks=1 fma_e4m3(a, b, c, d)
         @test Array(d) == av .* bv .+ cv
     end
+
+    let b = CUDA.zeros(Float32, 16)
+        @cuda backend=cuTile blocks=1 fill_e4m3_literal(b)
+        @test all(==(1.5f0), Array(b))
+    end
+
+    # a value defined in one branch only is emitted as an undef (zero) constant.
+    # Codegen warns about the `throw_undef_if_not` guarding its use, which is
+    # unrelated to what is tested here.
+    let b = CUDA.ones(Float32, 16)
+        @test_logs min_level=Base.CoreLogging.Error begin
+            @cuda backend=cuTile blocks=1 undef_e4m3(b, true)
+        end
+        @test all(==(2f0), Array(b))
+    end
 end
 if capability(device()) >= v"10" && cuTile.bytecode_version() >= v"13.3"
     # E8M0 round-trip: exponent-only, so representable values are powers of two.
@@ -91,6 +139,26 @@ if capability(device()) >= v"10" && cuTile.bytecode_version() >= v"13.3"
     let a = CuArray(representable_e8m0), b = CUDA.zeros(Float32, length(representable_e8m0))
         @cuda backend=cuTile blocks=1 rt_e8m0(a, b)
         @test Array(b) == representable_e8m0
+    end
+
+    let b = CUDA.zeros(Float32, 16)
+        @cuda backend=cuTile blocks=1 fill_e8m0_literal(b)
+        @test all(==(4f0), Array(b))
+        @cuda backend=cuTile blocks=1 fill_e8m0_branch(b, true)
+        @test all(==(2f0), Array(b))
+        @cuda backend=cuTile blocks=1 fill_e8m0_branch(b, false)
+        @test all(==(4f0), Array(b))
+    end
+
+    let b = CUDA.zeros(Float32, 16)
+        @cuda backend=cuTile blocks=1 cat_e8m0_literal(b)
+        @test Array(b) == [fill(2f0, 8); fill(4f0, 8)]
+    end
+
+    @test @filecheck begin
+        @check "Float8_E8M0FNU(2.0)"
+        @cuda backend=cuTile blocks=1 print_e8m0_literal()
+        CUDA.synchronize(CUDA.context())
     end
 
     # F4 round-trip via the standalone conversion path (no pack/reinterpret).
