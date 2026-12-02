@@ -47,15 +47,13 @@ function if_convert_block!(r::Rewriter, block::Block)
 end
 
 # Whether an instruction may also run for lanes that do not take its arm.
-# Assertions are weakened for those lanes, and `@fpmode` markers only scope
-# codegen. Loads are removable but not speculatable: the lanes that do not take
+# Assertions are weakened for those lanes. Loads are removable but not speculatable: the lanes that do not take
 # the arm may not be allowed to access that memory.
 function speculatable(block::Block, inst::Instruction)
     call = resolve_call(block, inst[:stmt])
     if call !== nothing
         func = call[1]
-        func in (Intrinsics.assert, Intrinsics.fpmode_begin, Intrinsics.fpmode_end) &&
-            return true
+        func === Intrinsics.assert && return true
         classify_memory_op(func) === MEM_NONE || return false
     end
     return !must_keep(block, inst)

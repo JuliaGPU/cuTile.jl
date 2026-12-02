@@ -26,6 +26,11 @@ releases](https://github.com/JuliaGPU/cuTile.jl/releases).
   driver; with an older compiler selected, they now throw an error. Without a
   GPU, select a compiler through the `CUDA_Compiler_jll` `version` preference;
   macOS can no longer disassemble Tile IR. Kernel compilation is unaffected.
+- A `rounding_mode` or `flush_to_zero` given to `@fpmode` that isn't a
+  compile-time constant is now reported as an error in the kernel, pointing at
+  the `@fpmode` line.
+- `x .^ 2.0f0`, which is computed as `x .* x`, uses the default floating-point
+  mode inside an `@fpmode` block, as `^` doesn't honour `@fpmode`.
 
 *Bug fixes*:
 
@@ -35,6 +40,12 @@ releases](https://github.com/JuliaGPU/cuTile.jl/releases).
   kernel now throws an `ArgumentError` instead of faulting on the GPU with an
   illegal memory access. Kernels assume non-negative strides
   ([#321](https://github.com/JuliaGPU/cuTile.jl/issues/321)).
+- Operations inside an `@fpmode` block keep its rounding mode and flush-to-zero
+  setting when the compiler merges them with the same computation outside the
+  block, hoists them out of a loop, or fuses a multiply and an add into an
+  `fma`, and reductions and scans inside and outside a block are no longer
+  merged. A `return` inside an `@fpmode` block in a branch no longer applies
+  its mode to the code after the branch.
 
 
 ## v1.0 (August 2026)
