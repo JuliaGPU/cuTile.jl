@@ -29,6 +29,10 @@ releases](https://github.com/JuliaGPU/cuTile.jl/releases).
 
 - Indexing an `eachtile` view with integers of different types, such as a
   `ct.bid` (an `Int32`) and an `Int` loop counter, no longer fails to compile.
+- Passing an array with a negative stride, such as `view(x, n:-1:1)`, to a
+  kernel now throws an `ArgumentError` instead of faulting on the GPU with an
+  illegal memory access. Kernels assume non-negative strides
+  ([#321](https://github.com/JuliaGPU/cuTile.jl/issues/321)).
 
 
 ## v1.0 (August 2026)

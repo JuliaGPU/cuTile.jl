@@ -316,9 +316,13 @@ array_spec(arr::TileArray) = array_spec(typeof(arr))
 
 Create a TileArray from a pointer, sizes, and strides.
 Computes the ArraySpec automatically based on alignment, contiguity, and divisibility.
+Strides must be non-negative, so reversed views such as `view(x, n:-1:1)` are rejected.
 """
 function TileArray(ptr::Ptr{T}, sizes::NTuple{N, I}, strides::NTuple{N, I}) where
         {T, N, I<:Union{Int32, Int64}}
+    # Codegen tells the Tile IR compiler that every stride is non-negative.
+    all(>=(0), strides) ||
+        throw(ArgumentError("TileArray strides must be non-negative, got $strides"))
     spec = compute_array_spec(ptr, sizes, strides)
     TileArray{T, N, I, spec}(ptr, sizes, strides)
 end

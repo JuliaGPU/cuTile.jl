@@ -126,6 +126,10 @@ fits, even when element offsets do not. `ct.load` and `ct.store` stay correct in
 that case, but `ct.gather`, `ct.scatter` and `@view` compute offsets in the
 index type, which then overflows.
 
+Strides must be non-negative. Converting an array with a negative stride, such
+as the reversed view `view(x, n:-1:1)`, throws an `ArgumentError`; copy it into
+a new array first.
+
 
 ## Compile-time arguments
 
