@@ -66,7 +66,10 @@ end
 
 Element-wise natural exponential (`e^x`); lowers to `cuda_tile.exp`.
 
-Also invocable with a scalar, promoted to a 0-D tile before codegen.
+Also invocable with a scalar, promoted to a 0-D tile before codegen. An
+`@fpmode` scope with `rounding_mode=Rounding.Approx` selects the approximate
+`exp` for `Float32` on Tile IR v13.3+; other rounding modes, element types and
+bytecode versions use the full-precision one.
 """
 @intrinsic exp(x::AbstractFloat)
 @intrinsic exp(x::Tile{<:AbstractFloat})
@@ -77,7 +80,13 @@ function emit_intrinsic!(ctx::CGCtx, ::typeof(Intrinsics.exp), args)
     source = emit_value!(ctx, args[1])
     source === nothing && throw(IRError("Cannot resolve operand for exp()"))
 
-    result = encode_ExpOp!(cb, source.type_id, source.v)
+    # `exp` only computes in full precision or approximately, so other modes,
+    # like an unavailable approximation, fall back to full precision.
+    approx = fpmode_operand(args).rounding_mode === RoundingMode.Approx &&
+             eltype(CC.widenconst(source.jltype)) === Float32 &&
+             bytecode_version(ctx) >= v"13.3"
+    result = encode_ExpOp!(cb, source.type_id, source.v;
+                           rounding_mode=approx ? RoundingMode.Approx : RoundingMode.Full)
 
     CGVal(result, source.type_id, source.jltype)
 end

@@ -46,6 +46,9 @@ releases](https://github.com/JuliaGPU/cuTile.jl/releases).
   `fma`, and reductions and scans inside and outside a block are no longer
   merged. A `return` inside an `@fpmode` block in a branch no longer applies
   its mode to the code after the branch.
+- `exp` inside `@fpmode rounding_mode=Rounding.Approx` now computes the
+  approximate exponential for `Float32` on Tile IR v13.3 and newer, as
+  documented. It used to ignore the scope.
 
 
 ## v1.0 (August 2026)
