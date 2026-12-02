@@ -575,6 +575,16 @@ if cuTile.bytecode_version() >= v"13.3"
     @test all(Array(a) .== reduce(xor, Int32(1):Int32(n_blocks)))
 end
 
+@testset "atomic_store_add with mixed integer indices" begin
+    function k_mixed(a::ct.TileArray{Float32,2})
+        ct.atomic_store_add(ct.eachtile(a, (16, 16)), (ct.bid(1), 1), ct.Tile(1.0f0))
+        return
+    end
+    a = CUDA.zeros(Float32, 32, 16)
+    @cuda backend=cuTile blocks=2 k_mixed(a)
+    @test all(Array(a) .== 1)
+end
+
 @testset "atomic_store_add broadcast update shapes" begin
     function k_scalar(a::ct.TileArray{Float32,2})
         ct.atomic_store_add(ct.eachtile(a, (16, 16)), (1, 1), ct.Tile(1.0f0))

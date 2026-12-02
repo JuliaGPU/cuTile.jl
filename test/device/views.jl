@@ -173,3 +173,22 @@ end
     @test Array(b2) == expected
 end
 end
+
+@testset "eachtile — mixed integer index types" begin
+    # `ct.bid` returns an Int32 while literals and loop counters are Int; a
+    # TiledView takes any mix, like `ct.load(arr; index=...)` does.
+    function copy_mixed(a::ct.TileArray{Float32,2}, b::ct.TileArray{Float32,2})
+        src = eachtile(a, (4, 4))
+        dst = eachtile(b, (4, 4))
+        i = ct.bid(1)
+        dst[i, 2] = src[i, 2]
+        return
+    end
+
+    a = CUDA.rand(Float32, 8, 8)
+    b = CUDA.zeros(Float32, 8, 8)
+    @cuda backend=cuTile blocks=2 copy_mixed(a, b)
+    expected = zeros(Float32, 8, 8)
+    expected[:, 5:8] .= Array(a)[:, 5:8]
+    @test Array(b) == expected
+end

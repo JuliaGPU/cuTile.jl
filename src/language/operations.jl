@@ -545,7 +545,7 @@ end
     Intrinsics.store_strided_view(view, tile, latency, allow_tma, indices, check_bounds,
                                   memory_order, memory_scope)
 
-@inline function load(tiles::TiledView{A}, index::NTuple{N, <:Integer};
+@inline function load(tiles::TiledView{A}, index::Tuple{Vararg{Integer, N}};
                       check_bounds::Bool=true,
                       latency::Union{Int, Nothing}=nothing,
                       allow_tma::Union{Bool, Nothing}=nothing,
@@ -566,7 +566,7 @@ end
     load(tiles, index; kwargs...)
 end
 
-@inline function store(tiles::TiledView{A}, index::NTuple{N, <:Integer}, tile::Tile;
+@inline function store(tiles::TiledView{A}, index::Tuple{Vararg{Integer, N}}, tile::Tile;
                        check_bounds::Bool=true,
                        latency::Union{Int, Nothing}=nothing,
                        allow_tma::Union{Bool, Nothing}=nothing,
