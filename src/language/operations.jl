@@ -2312,6 +2312,8 @@ specified values. The mode applies to all operations in the block,
 including those inside inlined function calls.
 
 Nested `@fpmode` blocks inherit unspecified fields from the outer scope.
+The settings must be compile-time constants, such as literals or `Constant`
+kernel arguments.
 
 # Examples
 ```julia

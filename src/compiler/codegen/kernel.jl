@@ -114,7 +114,7 @@ Base.@nospecializeinfer function emit_kernel!(writer::BytecodeWriter, func_buf::
 
     # Run the pass pipeline (normalize, optimize, token ordering, DCE).
     # Returns the dataflow results consumed at consumer codegen sites.
-    ctx.divby_info, ctx.bounds_info = run_passes!(sci; alias_groups)
+    ctx.divby_info, ctx.bounds_info = run_passes!(sci; alias_groups, const_argtypes)
 
     # Wrap each TileArray-derived flat kernel-arg `Value` with the
     # `AssumeOp` chain its `ArraySpec` justifies, *before* any consumer
@@ -359,7 +359,7 @@ end
 =============================================================================#
 
 """
-    emit_subprogram!(ctx, func, arg_types, block_args, block_type_ids) -> Vector{Value}
+    emit_subprogram!(ctx, func, arg_types, block_args, block_type_ids; fpmode) -> Vector{Value}
 
 Compile a Julia function into the current region body. Resolves `func` via the cuTile
 pipeline (inference → StructuredIRCode → passes), creates a sub-context,
@@ -370,11 +370,14 @@ the yielded result values.
 - `arg_types`: Julia types for each block arg (e.g., `[Tile{Float32, Tuple{}}]` repeated)
 - `block_args`: IR `Value`s from the enclosing region (e.g., `[acc, elem]`)
 - `block_type_ids`: `TypeId`s corresponding to each block arg
+- `fpmode`: the `FPMode` of the operation the function is compiled for, which
+  the function's own `@fpmode` scopes refine
 
 A `YieldOp` is emitted with the return value(s).
 """
 function emit_subprogram!(ctx::CGCtx, func, arg_types::Vector,
-                          block_args::Vector{Value}, block_type_ids::Vector{TypeId})
+                          block_args::Vector{Value}, block_type_ids::Vector{TypeId};
+                          fpmode::FPMode)
     F = typeof(func)
     if !is_ghost_type(F)
         throw(IRError("emit_subprogram!: function argument $(F) (sizeof=$(sizeof(F))) is not " *
@@ -393,16 +396,15 @@ function emit_subprogram!(ctx::CGCtx, func, arg_types::Vector,
     sci, _, _ = emit_structured(emit_julia(ctx.cache, mi)...)
 
     # 2b. Run the pass pipeline on subprogram IR
-    sub_divby, sub_bounds = run_passes!(sci)
+    sub_divby, sub_bounds = run_passes!(sci; fpmode)
 
-    # 3. Create sub-context (inherits active fpmode from caller)
+    # 3. Create sub-context
     sub_ctx = CGCtx(; cb=ctx.cb, sci,
                       ctx.token_type,
                       ctx.type_cache, ctx.sm_arch,
                       ctx.cache)
     sub_ctx.divby_info = sub_divby
     sub_ctx.bounds_info = sub_bounds
-    append!(sub_ctx.fpmode_stack, ctx.fpmode_stack)
 
     # Inherit kernel-state flat values from the parent. Subprograms compile
     # inline as nested regions, so the parent's SSA `Value`s for the state

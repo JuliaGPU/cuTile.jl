@@ -47,8 +47,9 @@ function emit_block!(ctx::CGCtx, block::Block; skip_terminator::Bool=false)
                     # Anything else escaping emission is a compiler bug, not a
                     # kernel diagnostic: abort immediately (the context may be
                     # inconsistent), but point the report at the offending
-                    # kernel statement and ask for an issue.
-                    e isa Union{InternalCompilerError, InterruptException} && rethrow()
+                    # kernel statement and ask for an issue. Kernel diagnostics
+                    # raised while compiling a subprogram's passes pass through.
+                    e isa Union{InternalCompilerError, CodegenErrors, InterruptException} && rethrow()
                     throw(InternalCompilerError(source_location(ctx.sci, inst.ssa_idx),
                                                 CapturedException(e, catch_backtrace())))
                 end
