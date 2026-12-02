@@ -152,7 +152,7 @@ inference_cache(job::TileJob) = inference_cache(job.world)
 
 """
     infer(cache, mi) -> CodeInstance
-    infer(cache, mi, argtypes::Vector{Any}) -> CodeInstance
+    infer(cache, mi, argtypes::Tuple) -> CodeInstance
     infer(job::TileJob) -> CodeInstance
 
 The CodeInstance of a method instance in `cache`, inferred generically or with
@@ -166,10 +166,11 @@ function infer(cache::CacheView, mi::MethodInstance)
     return ci
 end
 
-function infer(cache::CacheView, mi::MethodInstance, argtypes::Vector{Any})
+# The seeds stay a tuple on the hit path, which every launch takes.
+function infer(cache::CacheView, mi::MethodInstance, argtypes::Tuple)
     ci = get(seeded(cache, argtypes), mi, nothing)
     ci === nothing || return ci
-    ci = typeinf!(cuTileInterpreter(cache), mi, argtypes)
+    ci = typeinf!(cuTileInterpreter(cache), mi, collect(Any, argtypes))
     ci === nothing && error("Inference failed for $mi on $argtypes")
     return ci
 end
@@ -177,7 +178,7 @@ end
 function infer(job::TileJob)
     cache = inference_cache(job)
     job.const_argtypes === nothing && return infer(cache, job.source)
-    return infer(cache, job.source, const_argtypes_vector(job))
+    return infer(cache, job.source, job.const_argtypes)
 end
 
 inferred_rettype(ci::Core.CodeInstance) = CC.widenconst(ci.rettype)
