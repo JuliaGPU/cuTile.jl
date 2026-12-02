@@ -96,6 +96,9 @@ def run_benchmark(name: str):
     run_fn = getattr(mod, "run", None)
     if not prepare_fn or not run_fn:
         return None
+    supported_fn = getattr(mod, "supported", None)
+    if supported_fn and not supported_fn():
+        return None
 
     # Prepare data with benchmark=True for larger sizes
     data = prepare_fn(benchmark=True)
@@ -152,7 +155,7 @@ def main(args):
 
         ret = run_benchmark(name)
         if ret is None:
-            print("  (skipped - no prepare/run functions)")
+            print("  (skipped - no prepare/run functions, or unsupported device)")
             continue
 
         results, metric_result = ret
