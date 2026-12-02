@@ -35,6 +35,18 @@ This is the `Float32` matmul example at 4096³ on an RTX 5080, with the kernels 
 in the disk cache; compiling all 81 from scratch took 10–20 s. The first configuration
 of the space, which the example uses by default, came 10th at 1.03×.
 
+A field can also hold several compiler hints at once, as a `NamedTuple` that is splatted
+into `@cuda`. An empty one leaves the kernel's own `@compiler_options` in effect:
+
+```julia
+space = (tm=(128, 64), tn=(128, 64),
+         hints=((;), (occupancy=2,), (occupancy=2, num_worker_warps=8)))
+result = ct.autotune(space) do (; tm, tn, hints)
+    @cuda backend=cuTile blocks=cld(M, tm) * cld(N, tn) hints... matmul(
+        A, B, C, ct.Constant(tm), ct.Constant(tn), ct.Constant(32))
+end
+```
+
 The search compiles every configuration first, concurrently, and then times them in
 turns, dropping the configurations that fall far behind. Configurations within 2% of
 the fastest count as equally fast, and the earliest of them in the space wins, so put
@@ -232,6 +244,18 @@ same model with a different compiler version, then from another model with the
 same compute capability. At each step the local store takes precedence over
 `shipped`. Keep the filenames intact when copying records.
 
+The examples in the repository launch their kernels this way, with their hand-picked
+tile sizes and hints as the first configuration. They ship no records, as tuning results
+depend on the GPU; their `run` functions take `miss=:search`, which the benchmark runner
+passes when asked:
+
+```bash
+julia --project=examples examples/benchmarks.jl --search matmul fmha
+```
+
+This searches the launches that have no record yet, keeps the new records in the global
+scratch space (see `ct.tuning_store(Main)`), and reports the times with them. Later runs,
+with or without `--search`, use these records.
 
 
 ## Kernel configuration

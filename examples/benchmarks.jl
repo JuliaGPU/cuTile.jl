@@ -12,6 +12,8 @@ using CUDA
 const NRUNS = 20
 const WARMUP = 5
 
+const SEARCH = "--search" in ARGS
+
 #=============================================================================
  Benchmark Utilities
 =============================================================================#
@@ -101,8 +103,10 @@ function run_benchmark(name::String)
         metric_result = @invokelatest mod.metric(data)
     end
 
-    # Run cuTile
-    result = @invokelatest mod.run(data; nruns=NRUNS, warmup=WARMUP)
+    # The example's run method was just defined by include.
+    tuned = SEARCH && hasmethod(@invokelatest(getglobal(mod, :run)), Tuple{Any}, (:miss,))
+    kwargs = tuned ? (; miss=:search) : (;)
+    result = @invokelatest mod.run(data; nruns=NRUNS, warmup=WARMUP, kwargs...)
 
     # Extract times from result
     if hasproperty(result, :times)
@@ -142,6 +146,7 @@ function main(args...)
     println("Configuration:")
     println("  Runs: $NRUNS (+ $WARMUP warmup)")
     println("  GPU: ", CUDA.name(CUDA.device()))
+    println("  Searching for tuned configurations: ", SEARCH ? "yes" : "no")
 
     for name in discover_benchmarks(args...)
         println("\nBenchmarking $name...")
@@ -185,5 +190,5 @@ function main(args...)
 end
 
 if abspath(PROGRAM_FILE) == @__FILE__
-    main(ARGS...)
+    main(filter(!=("--search"), ARGS)...)
 end
