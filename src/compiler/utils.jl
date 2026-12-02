@@ -298,7 +298,9 @@ mutable struct CGCtx
     current_ssa_idx::Int
 
     # Type cache: Julia type -> TypeId
-    type_cache::Dict{Type, TypeId}
+    # An `IdDict` doesn't specialize on its keys: a `Dict` would compile methods
+    # for every tile type.
+    type_cache::IdDict{Type, TypeId}
 
     # Target architecture (e.g., v"10.0" for sm_100)
     sm_arch::VersionNumber
@@ -360,7 +362,7 @@ end
 
 function CGCtx(; cb::CodeBuilder, sci::StructuredIRCode,
                  token_type::Union{TypeId, Nothing} = nothing,
-                 type_cache::Dict{Type, TypeId} = Dict{Type, TypeId}(),
+                 type_cache::IdDict{Type, TypeId} = IdDict{Type, TypeId}(),
                  sm_arch::VersionNumber,
                  cache::CacheView,
                  debug_emitter = nothing,
