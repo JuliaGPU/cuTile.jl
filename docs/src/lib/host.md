@@ -8,3 +8,11 @@ CurrentModule = cuTile
 Tiled
 @__dot__
 ```
+
+
+## Autotuning
+
+```@docs
+autotune
+TuningResult
+```
