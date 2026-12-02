@@ -41,6 +41,8 @@ releases](https://github.com/JuliaGPU/cuTile.jl/releases).
 
 *Minor changes*:
 
+- cuTile.jl requires CUDA.jl 6.6, whose `@cuda` accepts splatted keyword
+  arguments, such as a configuration's compiler hints.
 - `CUDA_Tile_jll` is no longer a dependency. `code_tiled` and
   `@device_code_tiled` disassemble with the `tileirdisasm` that ships with CUDA
   13.4 and newer, which `CUDA_Compiler_jll` selects by default on any CUDA 13
