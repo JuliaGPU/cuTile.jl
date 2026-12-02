@@ -1,9 +1,11 @@
 # kernel and argument handling
 
 """
-    emit_kernel!(writer, func_buf, sci, rettype; name, sm_arch, hints=EntryHints(), const_argtypes=nothing)
+    emit_kernel!(writer, func_buf, sci, rettype; name, sm_arch, hints=EntryHints(), const_argtypes=nothing,
+                 debuginfo=true)
 
-Compile a StructuredIRCode to Tile IR bytecode.
+Compile a StructuredIRCode to Tile IR bytecode. With `debuginfo=false`, no
+source locations are recorded.
 
 When `const_argtypes` is provided, arguments with `CC.Const` entries are treated
 as compile-time constants: no kernel parameter is generated and a ConstantOp is
@@ -17,12 +19,12 @@ Base.@nospecializeinfer function emit_kernel!(writer::BytecodeWriter, func_buf::
                                               hints::EntryHints = EntryHints(),
                                               cache::CacheView,
                                               @nospecialize(const_argtypes::Union{Vector{Any}, Nothing} = nothing),
-                                              @nospecialize(alias_groups::AliasGroups = ()))
+                                              @nospecialize(alias_groups::AliasGroups = ()),
+                                              debuginfo::Bool = true)
     tt = writer.type_table
     cb = CodeBuilder(writer.string_table, writer.constant_table, tt)
 
-    # Create debug info emitter
-    debug_emitter = DebugInfoEmitter(writer.debug_attr_table)
+    debug_emitter = debuginfo ? DebugInfoEmitter(writer.debug_attr_table) : nothing
 
     ctx = CGCtx(; cb, sci, sm_arch, cache, debug_emitter, linkage_name=name)
 
@@ -93,8 +95,8 @@ Base.@nospecializeinfer function emit_kernel!(writer::BytecodeWriter, func_buf::
     # Create entry hints if provided
     entry_hints = encode_entry_hints(writer, sm_arch, hints)
 
-    # Create function-level debug attribute
-    func_debug_attr = make_func_debug_attr(debug_emitter, sci; linkage_name=name)
+    func_debug_attr = debug_emitter === nothing ? DebugAttrId(0) :
+                      make_func_debug_attr(debug_emitter, sci; linkage_name=name)
 
     # Create function
     cb = add_function!(writer, func_buf, name, param_types, result_types;

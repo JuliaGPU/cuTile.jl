@@ -347,6 +347,12 @@ function cleanup_tileiras_remarks(remarks::AbstractString)
     return join(folded)
 end
 
+# The `tileiras` arguments assembling `input` to `output`.
+tileiras_args(input::AbstractString, output::AbstractString, sm_arch::VersionNumber,
+              opt_level::Int) =
+    String[input, "-o", output, "--gpu-name", format_sm_arch(sm_arch),
+           "-O$(opt_level)", "--lineinfo"]
+
 function run_tileiras(bytecode::Vector{UInt8}, sm_arch::VersionNumber,
                       opt_level::Int; remarks::Bool=false)
     input_path = tempname() * ".tile"
@@ -355,9 +361,7 @@ function run_tileiras(bytecode::Vector{UInt8}, sm_arch::VersionNumber,
     compiled = false
     try
         write(input_path, bytecode)
-        args = String[input_path, "-o", output_path,
-                      "--gpu-name", format_sm_arch(sm_arch),
-                      "-O$(opt_level)", "--lineinfo"]
+        args = tileiras_args(input_path, output_path, sm_arch, opt_level)
         if remarks
             append!(args, ["--remark-format=yaml", "--remarks=all",
                            "--remarks-output-file=$(remarks_path)"])
