@@ -38,7 +38,8 @@ def swizzle_2d(M, N, tm, tn, GROUP_SIZE_M):
 # Kernels
 #=============================================================================
 
-@ct.kernel
+# On sm_120, targeting two CTAs per SM is faster with the default tile sizes
+@ct.kernel(occupancy=ct.ByTarget(sm_120=2))
 def fused_moe_kernel(
     A, B, C,
     topk_weights,

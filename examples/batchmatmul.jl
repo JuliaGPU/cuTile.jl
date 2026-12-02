@@ -14,6 +14,9 @@ import cuTile as ct
 # Grid: (M_tiles, N_tiles, Batch)
 function batch_matmul_kernel(A::ct.TileArray{T,3}, B::ct.TileArray{T,3}, C::ct.TileArray{T,3},
                              tm::Int, tn::Int, tk::Int) where {T}
+    # On sm_120, targeting two CTAs per SM is faster with the default tile sizes in `run`
+    ct.@compiler_options occupancy=ct.ByTarget(v"12.0" => 2)
+
     # Grid dimensions (1-indexed)
     bid_m = ct.bid(1)      # M tile index
     bid_n = ct.bid(2)      # N tile index
@@ -73,7 +76,9 @@ function prepare(; benchmark::Bool=false,
     )
 end
 
-function run(data; tm::Int=128, tn::Int=128, tk::Int=64, nruns::Int=1, warmup::Int=0)
+# `tk` makes tiles span 128 bytes along K (see matmul.jl)
+function run(data; tm::Int=128, tn::Int=128, tk::Int=eltype(data.A) === Float32 ? 32 : 64,
+             nruns::Int=1, warmup::Int=0)
     (; A, B, C, M, N, Batch) = data
     grid = (cld(M, tm), cld(N, tn), Batch)
 
