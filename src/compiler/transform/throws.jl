@@ -107,8 +107,9 @@ function exception_message(sci::StructuredIRCode, def_index, block::Block,
                 tuple_call = tuple_inst === nothing ? nothing :
                              resolve_call(tuple_inst.block, tuple_inst[:stmt])
                 if tuple_call !== nothing && first(tuple_call) === Core.tuple
-                    return method_error_message(sci, def_index, block,
-                                                Any[args[1]; last(tuple_call)])
+                    call_args = Any[args[1]]
+                    append!(call_args, last(tuple_call))
+                    return method_error_message(sci, def_index, block, call_args)
                 end
             end
         end
