@@ -143,10 +143,14 @@ end
  Host-side wrapper
 =============================================================================#
 
+# On sm_120, 128x128 tiles spill registers at occupancy 2 and run at less than half
+# the speed of 64x64 tiles, which TileGym uses on sm_120 and sm_121.
+default_tiles() = capability(device()).major == 12 ? (64, 64) : (128, 128)
+
 function cutile_fmha(Q::CuArray{T}, K::CuArray{T}, V::CuArray{T};
                      qk_scale::Union{Float32,Nothing}=nothing,
                      input_pos::Int=0,
-                     tile_m::Int=128, tile_n::Int=128,
+                     tile_m::Int=default_tiles()[1], tile_n::Int=default_tiles()[2],
                      query_group_size::Int=1,
                      causal::Bool=false) where {T}
     D_k, SeqLen_Q, Heads, Batch = size(Q)
@@ -232,7 +236,7 @@ function prepare(; benchmark::Bool=false,
                   d_k::Int = 64, d_v::Int = 64,
                   query_group_size::Int = 1,
                   causal::Bool = true,
-                  tile_m::Int = 128, tile_n::Int = 128,
+                  tile_m::Int = default_tiles()[1], tile_n::Int = default_tiles()[2],
                   T::DataType = Float16)
     kv_heads = heads ÷ query_group_size
 
@@ -288,8 +292,10 @@ function metric(data)
     M = data.seq_q
     N = data.seq_kv
     D = data.d_k
-    # QK^T: 2*B*H*M*N*D, P@V: 2*B*H*M*N*D, total: 4*B*H*M*N*D
-    return 4 * B * H * M * N * D, "TFLOPS"
+    # QK^T: 2*B*H*M*N*D, P@V: 2*B*H*M*N*D, total: 4*B*H*M*N*D.
+    # Causal attention conventionally counts half of that (FlashAttention, TileGym).
+    flops = 4 * B * H * M * N * D
+    return data.causal ? flops ÷ 2 : flops, "TFLOPS"
 end
 
 
@@ -298,7 +304,7 @@ end
 =============================================================================#
 
 function test_fmha(batch, heads, seq_q, seq_kv, d_k, d_v;
-                   causal=false, tile_m=128, tile_n=128,
+                   causal=false, tile_m=default_tiles()[1], tile_n=default_tiles()[2],
                    query_group_size=1, T=Float16, name=nothing)
     name = something(name, "fmha B=$batch H=$heads M=$seq_q N=$seq_kv " *
                            "D=$d_k causal=$causal $T")
