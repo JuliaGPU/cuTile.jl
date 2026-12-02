@@ -346,10 +346,11 @@ function encode_tagged_float!(cb::CodeBuilder, identity::FloatIdentityVal)
     push!(cb.buf, 0x02)
     # Type ID
     encode_typeid!(cb.buf, identity.type_id)
-    # Value as ap_int: zigzag-encode the bit pattern, then varint.
-    # Widen to Int128 so the shift-left never overflows.
+    # Value as ap_int: zigzag-encode the bit pattern, then varint. Narrower
+    # floats zigzag their unsigned bits, but a 64-bit word is read back as a
+    # signed int64, so reinterpret it or the sign bit is lost on decoding.
     bits = float_to_bits(identity.value, identity.dtype)
-    encode_signed_varint!(cb.buf, Int128(bits))
+    encode_signed_varint!(cb.buf, bits isa UInt64 ? reinterpret(Int64, bits) : bits)
 end
 
 """

@@ -53,12 +53,10 @@ end
 Encode a signed integer using zigzag + varint encoding.
 """
 function encode_signed_varint!(buf::Vector{UInt8}, x::Integer)
-    # Zigzag encoding: map signed to unsigned
-    x = x << 1
-    if x < 0
-        x = ~x
-    end
-    encode_varint!(buf, x)
+    # Zigzag encoding maps signed to unsigned and needs one bit more than `x`
+    # has, so shift in a wider type to avoid wrapping for |x| >= 2^(N-2).
+    x = widen(x)
+    encode_varint!(buf, x < 0 ? ~(x << 1) : x << 1)
 end
 
 """

@@ -160,3 +160,34 @@ end
     @test_throws "v13.3+" cuTile.encode_MakeStridedViewOp!(
         make_builder(v"13.2"), cuTile.TypeId(5), cuTile.Value(2))
 end
+
+@testset "Signed varint encoding" begin
+    enc(x) = cuTile.encode_signed_varint!(UInt8[], x)
+    @test enc(0) == UInt8[0x00]
+    @test enc(-1) == UInt8[0x01]
+    @test enc(1) == UInt8[0x02]
+    # zigzag needs one bit more than the input type has
+    @test enc(typemax(Int64)) == UInt8[0xfe; fill(0xff, 8); 0x01]
+    @test enc(typemin(Int64)) == UInt8[fill(0xff, 9); 0x01]
+    @test enc(typemin(Int64) + 1) == UInt8[0xfd; fill(0xff, 8); 0x01]
+    @test enc(typemax(Int32)) == UInt8[0xfe, 0xff, 0xff, 0xff, 0x0f]
+end
+
+@testset "Float attribute encoding" begin
+    function enc(value, T)
+        cb = make_builder(v"13.3")
+        id = cuTile.FloatIdentityVal(value, cuTile.TypeId(3), T)
+        cuTile.encode_tagged_float!(cb, id)
+        @test cb.buf[1:2] == UInt8[0x02, 0x03]
+        cb.buf[3:end]
+    end
+    # A 64-bit word is zigzagged as a signed int64 (cf. cuTile Python's
+    # test_encode_f64_max_identity): -Inf is -2^52, zigzagging to 2^53 - 1.
+    @test enc(-Inf, Float64) == UInt8[fill(0xff, 7); 0x0f]
+    @test enc(Inf, Float64) == UInt8[fill(0x80, 7); 0xf0; 0xff; 0x01]
+    @test enc(-0.0, Float64) == UInt8[fill(0xff, 9); 0x01]
+    @test enc(0.0, Float64) == UInt8[0x00]
+    # Narrower floats zigzag their unsigned bit pattern.
+    @test enc(-Inf, Float32) == UInt8[0x80, 0x80, 0x80, 0xf8, 0x1f]
+    @test enc(-Inf, Float16) == UInt8[0x80, 0xf0, 0x07]
+end

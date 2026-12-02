@@ -1213,6 +1213,28 @@ spec4d = ct.ArraySpec{4}(16, true)
                 end
             end
 
+            # Float64: the sign bit must survive the 64-bit encoding
+            @test @filecheck begin
+                @check_label "entry"
+                code_tiled(Tuple{ct.TileArray{Float64,2,Int32,spec2d}}) do a
+                    pid = ct.bid(1)
+                    tile = ct.load(a, pid, (4, 16))
+                    @check "identities=[0xFFF0000000000000 : f64]"
+                    Base.donotdelete(maximum(tile; dims=2))
+                    return
+                end
+            end
+            @test @filecheck begin
+                @check_label "entry"
+                code_tiled(Tuple{ct.TileArray{Float64,2,Int32,spec2d}}) do a
+                    pid = ct.bid(1)
+                    tile = ct.load(a, pid, (4, 16))
+                    @check "identities=[-1.500000e+00]"
+                    Base.donotdelete(reduce(max, tile; dims=2, init=-1.5))
+                    return
+                end
+            end
+
             # Float16: maximum → -Inf (0xFC00), minimum → +Inf (0x7C00)
             @test @filecheck begin
                 @check_label "entry"
