@@ -131,6 +131,83 @@ end
     end
 end
 
+@testset "FMA fusion respects scopes" begin
+    TA = ct.TileArray{Float32,1,Int32,spec1d}
+
+    # multiply inside the scope, add outside
+    @test @filecheck begin
+        @check_label "entry"
+        @check_not "fma"
+        @check "mulf {{.*}} rounding<zero>"
+        @check "addf"
+        @check_not "rounding"
+        code_tiled(Tuple{TA,TA,TA}) do a, b, c
+            ta = ct.load(a, 1, (16,)); tb = ct.load(b, 1, (16,)); tc = ct.load(c, 1, (16,))
+            p = ct.@fpmode rounding_mode=ct.Rounding.Zero begin
+                ta .* tb
+            end
+            ct.store(c, 1, p .+ tc)
+            return
+        end
+    end
+
+    # multiply outside the scope, add inside
+    @test @filecheck begin
+        @check_label "entry"
+        @check_not "fma"
+        @check "mulf"
+        @check_not "flush_to_zero"
+        @check "addf {{.*}} flush_to_zero"
+        code_tiled(Tuple{TA,TA,TA}) do a, b, c
+            ta = ct.load(a, 1, (16,)); tb = ct.load(b, 1, (16,)); tc = ct.load(c, 1, (16,))
+            p = ta .* tb
+            r = ct.@fpmode flush_to_zero=true begin
+                p .+ tc
+            end
+            ct.store(c, 1, r)
+            return
+        end
+    end
+
+    # multiply outside the scope, subtraction in a branch inside it
+    @test @filecheck begin
+        @check_label "entry"
+        @check_not "fma"
+        @check "mulf"
+        @check_not "rounding"
+        @check "if"
+        @check "subf {{.*}} rounding<zero>"
+        code_tiled(Tuple{TA,TA,TA}) do a, b, c
+            ta = ct.load(a, 1, (16,)); tb = ct.load(b, 1, (16,)); tc = ct.load(c, 1, (16,))
+            p = ta .* tb
+            ct.@fpmode rounding_mode=ct.Rounding.Zero begin
+                if ct.bid(1) == 1
+                    ct.store(c, 1, tc .- p)
+                end
+            end
+            return
+        end
+    end
+
+    # both in the same scope, with a nested scope in between
+    @test @filecheck begin
+        @check_label "entry"
+        @check "fma {{.*}} rounding<zero>"
+        code_tiled(Tuple{TA,TA,TA}) do a, b, c
+            ta = ct.load(a, 1, (16,)); tb = ct.load(b, 1, (16,)); tc = ct.load(c, 1, (16,))
+            r = ct.@fpmode rounding_mode=ct.Rounding.Zero begin
+                p = ta .* tb
+                q = ct.@fpmode flush_to_zero=true begin
+                    tc .+ tc
+                end
+                q .- p
+            end
+            ct.store(c, 1, r)
+            return
+        end
+    end
+end
+
 @testset "subprogram propagation (reduction)" begin
     @test @filecheck begin
         @check_label "entry"

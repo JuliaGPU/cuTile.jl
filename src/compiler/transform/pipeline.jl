@@ -24,21 +24,58 @@ const PRINT_FUSION_RULES = RewriteRule[
 =============================================================================#
 
 # mul+add/sub → fma to reduce register pressure.
-# Mirrors cuTile Python's fuse_mul_addsub in rewrite_patterns.py.
-# RM/FTZ are applied by the ambient @fpmode scope during codegen, not per-op.
+# Mirrors cuTile Python's fuse_mul_addsub in rewrite_patterns.py, which doesn't
+# fuse a multiply and an add/sub with different rounding modes or flush-to-zero
+# settings. Here those come from the `@fpmode` scope that codegen finds each op
+# in, so only ops in the same scope are fused. That is stricter than comparing
+# the modes: distinct scopes that set the same mode aren't fused either.
 
-const FMA_RULES = RewriteRule[
-    @rewrite Intrinsics.addf(one_use(Intrinsics.mulf(~x, ~y)), ~z) =>
-            Intrinsics.fma(~x, ~y, ~z)
-    @rewrite Intrinsics.addf(~z, one_use(Intrinsics.mulf(~x, ~y))) =>
-            Intrinsics.fma(~x, ~y, ~z)
-    @rewrite Intrinsics.subf(one_use(Intrinsics.mulf(~x, ~y)), ~z) =>
-            Intrinsics.fma(~x, ~y, Intrinsics.negf(~z))
-    @rewrite Intrinsics.subf(~z, one_use(Intrinsics.mulf(~x, ~y))) =>
-            Intrinsics.fma(Intrinsics.negf(~x), ~y, ~z)
-]
+function fma_rules(scopes)
+    same_scope = (match, _) -> begin
+        root, mul = match.matched_ssas
+        scopes[root] === scopes[mul]
+    end
+    RewriteRule[
+        @rewrite(Intrinsics.addf(one_use(Intrinsics.mulf(~x, ~y)), ~z) =>
+                 Intrinsics.fma(~x, ~y, ~z), same_scope)
+        @rewrite(Intrinsics.addf(~z, one_use(Intrinsics.mulf(~x, ~y))) =>
+                 Intrinsics.fma(~x, ~y, ~z), same_scope)
+        @rewrite(Intrinsics.subf(one_use(Intrinsics.mulf(~x, ~y)), ~z) =>
+                 Intrinsics.fma(~x, ~y, Intrinsics.negf(~z)), same_scope)
+        @rewrite(Intrinsics.subf(~z, one_use(Intrinsics.mulf(~x, ~y))) =>
+                 Intrinsics.fma(Intrinsics.negf(~x), ~y, ~z), same_scope)
+    ]
+end
 
-fma_fusion_pass!(sci::StructuredIRCode) = rewrite_patterns!(sci, FMA_RULES)
+# The innermost `@fpmode` scope active at each `mulf`, `addf` and `subf`,
+# identified by its `fpmode_begin` (`nothing` outside any scope). Follows codegen,
+# which applies the markers in program order with one stack shared by all regions
+# (`ctx.fpmode_stack`). Ops in the same scope get the same mode; ops in different
+# scopes may not, as a subprogram's scopes refine a mode inherited from its caller.
+function fpmode_scopes(sci::StructuredIRCode)
+    scopes = Dict{SSAValue, Union{SSAValue, Nothing}}()
+    stack = SSAValue[]
+    walk(sci) do inst, block
+        call = resolve_call(block, inst)
+        call === nothing && return
+        func = call[1]
+        if func === Intrinsics.fpmode_begin
+            push!(stack, ssavalue(inst))
+        elseif func === Intrinsics.fpmode_end
+            isempty(stack) || pop!(stack)
+        elseif func === Intrinsics.mulf || func === Intrinsics.addf || func === Intrinsics.subf
+            scopes[ssavalue(inst)] = isempty(stack) ? nothing : stack[end]
+        end
+        return
+    end
+    return scopes
+end
+
+# Must run after every rewrite that creates a `mulf`, `addf` or `subf` (such as
+# the normalization of `x^2`), so that `fpmode_scopes` covers them. The FMA rules
+# themselves create none, so the scopes stay valid while they rewrite.
+fma_fusion_pass!(sci::StructuredIRCode; constants=nothing) =
+    rewrite_patterns!(sci, fma_rules(fpmode_scopes(sci)); constants)
 
 #=============================================================================
  Algebraic Simplification (rewrite)
@@ -281,7 +318,7 @@ Base.@nospecializeinfer function run_passes!(sci::StructuredIRCode;
 
     constants = analyze_constants(sci)
     rewrite_patterns!(sci, NORMALIZATION_RULES; constants)
-    rewrite_patterns!(sci, FMA_RULES; constants)
+    fma_fusion_pass!(sci; constants)
 
     # Common-subexpression elimination. Runs after the rewrite pass so
     # algebraic equivalences (`x+c-c → x`, etc.) and FMA fusions have
