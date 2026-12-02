@@ -226,7 +226,7 @@ end
             end
             return
         end
-        # Both wraps precede the first region (the loop guard).
+        # Both wraps precede the first region (the loop).
         @check "assume div_by<128>"
         @check "assume div_by<128>"
         @check "make_token"
@@ -242,19 +242,23 @@ end
     TA = ct.TileArray{Float32,1,Int32,spec1d}
     @test @filecheck begin
         @check_label "entry"
-        code_tiled(Tuple{TA, TA, Int32}) do a, b, n
+        code_tiled(Tuple{TA, TA, Int32, Int32}) do a, b, n, m
             sub = @view a[Int32(17):Int32(1040)]
             total = zeros(Float32, (16,))
-            for i in Int32(1):n
-                total = total .+ ct.load(sub, i, (16,))
+            if m > Int32(0)
+                for i in Int32(1):n
+                    total = total .+ ct.load(sub, i, (16,))
+                end
             end
-            for i in Int32(1):n
-                ct.store(b, i, ct.load(sub, i, (16,)) .+ total)
+            if m > Int32(1)
+                for i in Int32(1):n
+                    ct.store(b, i, ct.load(sub, i, (16,)) .+ total)
+                end
             end
             return
         end
-        # Each loop sits in its own guarded region; the second must emit its
-        # own wrap of the offset pointer rather than reuse the first one's.
+        # Each loop sits in its own branch; the second must emit its own wrap
+        # of the offset pointer rather than reuse the first one's.
         @check "assume div_by<64>"
         @check "make_tensor_view"
         @check "for"

@@ -1798,12 +1798,80 @@ end
             code_tiled(Tuple{ct.TileArray{Float32,1,Int32,spec1d}, ct.TileArray{Float32,1,Int32,spec1d}, Int32}) do a, b, n
                 pid = ct.bid(1)
                 acc = zeros(Float32, (16,))
-                @check "for"
+                # The range's stop is clamped, but the loop isn't nested in the
+                # check for an empty range: a `for` doesn't run when lb >= ub.
+                @check "= if"
+                @check_not "= if"
+                @check "for %loopIdx in (%cst_1_i32"
                 for k in Int32(1):n
                     tile = ct.load(a, (pid - Int32(1)) * n + k, (16,))
                     acc = acc + tile
                 end
                 ct.store(b, pid, acc)
+                return
+            end
+        end
+    end
+
+    @testset "for in a branch that does more than guard it" begin
+        # Work besides the loop in the guarded arm.
+        @test @filecheck begin
+            @check_label "entry"
+            code_tiled(Tuple{ct.TileArray{Float32,1,Int32,spec1d}, ct.TileArray{Float32,1,Int32,spec1d}, Int32}) do a, b, n
+                acc = zeros(Float32, (16,))
+                @check "= if"
+                @check "store_view_tko"
+                @check "for"
+                @check "} else {"
+                if n >= Int32(1)
+                    ct.store(b, 2, acc)
+                    k = Int32(1)
+                    while k <= n
+                        acc = acc + ct.load(a, k, (16,))
+                        k += Int32(1)
+                    end
+                end
+                ct.store(b, 1, acc)
+                return
+            end
+        end
+        # An else-arm that yields something else than the loop's initial value.
+        @test @filecheck begin
+            @check_label "entry"
+            code_tiled(Tuple{ct.TileArray{Float32,1,Int32,spec1d}, ct.TileArray{Float32,1,Int32,spec1d}, Int32}) do a, b, n
+                acc = zeros(Float32, (16,))
+                other = ct.load(a, 1, (16,))
+                @check "= if"
+                @check "for"
+                @check "} else {"
+                if n >= Int32(1)
+                    k = Int32(1)
+                    while k <= n
+                        acc = acc + ct.load(a, k, (16,))
+                        k += Int32(1)
+                    end
+                else
+                    acc = other
+                end
+                ct.store(b, 1, acc)
+                return
+            end
+        end
+    end
+
+    @testset "for whose index escapes" begin
+        # Without the guard, `last` would be 1 for an empty range, not 0.
+        @test @filecheck begin
+            @check_label "entry"
+            code_tiled(Tuple{ct.TileArray{Float32,1,Int32,spec1d}, Int32}) do b, n
+                last = Int32(0)
+                @check "= if"
+                @check "for"
+                @check "} else {"
+                for k in Int32(1):n
+                    last = k
+                end
+                ct.store(b, 1, fill(Float32(last), (16,)))
                 return
             end
         end
@@ -1815,7 +1883,11 @@ end
             code_tiled(Tuple{ct.TileArray{Float32,1,Int32,spec1d}, ct.TileArray{Float32,1,Int32,spec1d}, Int32}) do a, b, n
                 pid = ct.bid(1)
                 acc = zeros(Float32, (16,))
+                # The upper bound is `last + step`, so the emptiness check
+                # (`last < start`) doesn't make the loop empty.
+                @check "= if"
                 @check "for"
+                @check "} else {"
                 for k in Int32(1):Int32(2):n
                     tile = ct.load(a, k, (16,))
                     acc = acc + tile

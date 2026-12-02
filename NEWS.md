@@ -29,6 +29,11 @@ releases](https://github.com/JuliaGPU/cuTile.jl/releases).
 
 *Minor changes*:
 
+- A `for` loop over a unit range (`for k in 1:n`) is no longer nested in a
+  branch that checks whether the range is empty, and now compiles like the
+  equivalent `while` loop, which `tileiras` can optimize better: an NVFP4
+  block-scaled matrix multiplication looping this way is 12% faster on an
+  RTX 5080.
 - Loop-invariant code motion no longer moves integer divisions by a divisor
   that may be zero, pointer loads, or view loads without bounds checks out of a
   loop, where they ran even when the loop didn't.
