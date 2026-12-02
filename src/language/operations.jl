@@ -1832,6 +1832,9 @@ carries the result dtype, which must be one tileiras allows for the input dtype
 
 `fast_acc` enables fast accumulation (lower accumulator precision for
 throughput); it is valid only for FP8 inputs and requires Tile IR v13.3+.
+
+The rounding mode and flush-to-zero setting of an enclosing [`@fpmode`](@ref)
+do not apply to the matrix multiplication.
 """
 function Base.muladd(a::Tile{T1, SA}, b::Tile{T2, SB}, acc::Tile{T3, SC};
                              fast_acc::Bool=false) where {T1, T2, T3, SA, SB, SC}
@@ -2306,12 +2309,22 @@ end
 """
     @fpmode [rounding_mode=Rounding.X] [flush_to_zero=bool] begin ... end
 
-Set the floating-point mode for all FP operations in the block.
-Operations that support rounding mode and/or flush-to-zero will use the
-specified values. The mode applies to all operations in the block,
-including those inside inlined function calls.
+Set the floating-point mode for all FP operations in the block, including those
+inside inlined function calls. Nested `@fpmode` blocks inherit unspecified
+fields from the outer scope.
 
-Nested `@fpmode` blocks inherit unspecified fields from the outer scope.
+The mode is advisory: it is passed only to operations that take a rounding mode
+or flush-to-zero setting, and the others ignore it without error. Element-wise
+`+`, binary `-`, `*`, `/`, `fma` and `sqrt` take both settings, `tanh` the
+rounding mode (Tile IR v13.2+), and `exp2`, `rsqrt`, `max` and `min`
+flush-to-zero. Which values are accepted depends on the operation and the
+element type; for example, flush-to-zero generally requires `Float32`, and only
+a few `Float32` operations such as `/` accept `Rounding.Approx`.
+
+Matrix multiplication (`muladd` and `*` on matrix tiles) takes neither setting,
+as Tile IR's `mmaf` has none. Where a matrix product needs a directed rounding
+mode, it has to be written with element-wise operations, e.g. as a sum of outer
+products, which forgoes the tensor cores.
 
 # Examples
 ```julia
@@ -2321,8 +2334,8 @@ ct.@fpmode rounding_mode=ct.Rounding.Approx flush_to_zero=true begin
 end
 
 # Nesting: inner inherits FTZ from outer
-ct.@fpmode rounding_mode=ct.Rounding.Approx flush_to_zero=true begin
-    x = a + b                                        # Approx + FTZ
+ct.@fpmode rounding_mode=ct.Rounding.Zero flush_to_zero=true begin
+    x = a + b                                        # Zero + FTZ
     ct.@fpmode rounding_mode=ct.Rounding.NearestEven begin
         y = c + d                                    # NearestEven + FTZ (inherited)
     end

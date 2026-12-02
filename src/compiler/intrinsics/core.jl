@@ -557,6 +557,9 @@ based on element types:
 `fast_acc` enables fast accumulation (trading accumulator precision for
 throughput). It is only valid for FP8 inputs (see
 [`mma_supports_fast_acc`](@ref)) and requires Tile IR v13.3+.
+
+The rounding mode and flush-to-zero setting of an enclosing `@fpmode` are not
+applied: `mmaf` and `mmai` take neither.
 """
 @intrinsic mma(a::Tile, b::Tile, acc::Tile, fast_acc::Bool=false)
 tfunc(𝕃, ::typeof(Intrinsics.mma), @nospecialize(a), @nospecialize(b), @nospecialize(acc),
