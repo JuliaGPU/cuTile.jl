@@ -616,6 +616,10 @@ end
 # Compilation and module loading run outside the lock.
 const job_results_lock = ReentrantLock()
 
+# Results whose job is being compiled, see `compile_or_lookup`. Kept out of
+# `TileCompilerResults`, which is serialized into package images.
+const compiling = IdDict{TileCompilerResults,Threads.Condition}()
+
 """
     cached_results(job::TileJob, [ci]) -> TileCompilerResults
 
@@ -639,25 +643,46 @@ end
     compile_or_lookup(job::TileJob) -> TileCompilerResults
 
 The compilation results of `job`, compiling on a miss. Distinct jobs compile
-concurrently; the `@device_code_*` hook observes hits as well as misses. No
-CUDA context required.
+concurrently, while concurrent misses for the same job wait for the task that
+compiles it. The `@device_code_*` hook observes hits as well as misses. No CUDA
+context required.
 """
 function compile_or_lookup(job::TileJob)
     # Compile the source of the CodeInstance holding the results: a later lookup
     # may find another one (e.g. once a package image dropped this one's source).
     ci = infer(job)
     res = cached_results(job, ci)
-    cubin = Base.@lock job_results_lock res.cubin
-    if cubin === nothing
-        cubin = compile(job, ci)
-        Base.@lock job_results_lock begin
-            # Another task may have compiled the same job in the meantime.
-            res.cubin === nothing && (res.cubin = cubin)
+    Base.@lock job_results_lock begin
+        while res.cubin === nothing
+            compiled = get(compiling, res, nothing)
+            compiled === nothing && return compile_and_publish!(res, job, ci)
+            # if that compilation fails, we compile the job ourselves
+            wait(compiled)
         end
-    else
-        GPUCompiler.run_compile_hook(job)
     end
+    GPUCompiler.run_compile_hook(job)
     return res
+end
+
+# Called with `job_results_lock` held, which is released while compiling.
+@noinline function compile_and_publish!(res::TileCompilerResults, job::TileJob,
+                                        ci::Core.CodeInstance)
+    compiled = Threads.Condition(job_results_lock)
+    compiling[res] = compiled
+    try
+        unlock(job_results_lock)
+        cubin = try
+            compile(job, ci)
+        finally
+            # an interrupt here would leave us without the lock, unable to wake waiters
+            Base.disable_sigint(() -> lock(job_results_lock))
+        end
+        res.cubin = cubin
+        return res
+    finally
+        delete!(compiling, res)
+        notify(compiled)
+    end
 end
 
 # Caller holds job_results_lock.

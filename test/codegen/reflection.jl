@@ -230,24 +230,89 @@ if ct.tileiras_available()
 
     @testset "concurrent cache misses" begin
         job = ct.tile_job(reflect_vadd, TT3; sm_arch=v"10.0", name="concurrent_vadd")
-        ct.cached_results(job)
-        entered, resume = Channel{Nothing}(1), Channel{Nothing}(1)
-        late = @async GPUCompiler.with_compile_hook(_ -> (put!(entered, nothing); take!(resume))) do
-            ct.compile_or_lookup(job)
+        # infer up front, so that every task finds the same results
+        res = ct.cached_results(job)
+        # every lookup is reported to the hook; the compiling task reports it before
+        # publishing the CUBIN, the others after
+        reports, compiles = Threads.Atomic{Int}(0), Threads.Atomic{Int}(0)
+        function count_compiles(j)
+            j == job || return
+            Threads.atomic_add!(reports, 1)
+            if Base.@lock(ct.job_results_lock, res.cubin) === nothing
+                Threads.atomic_add!(compiles, 1)
+            end
         end
+        entered, resume = Channel{Nothing}(1), Channel{Nothing}(1)
+        function suspend(j)
+            count_compiles(j)
+            j == job && (put!(entered, nothing); take!(resume))
+        end
+        compiler = Threads.@spawn GPUCompiler.with_compile_hook(() -> ct.compile_or_lookup(job), suspend)
+        bind(entered, compiler)
         take!(entered)
-        first_res = try
-            # A different configuration can compile while the first is suspended.
+        waiters = try
+            # a different configuration can compile while the first is suspended
             other = ct.tile_job(reflect_vadd, TT3; sm_arch=v"10.0", name="concurrent_other")
-            @test !isempty(ct.compile_or_lookup(other).cubin)
-            ct.compile_or_lookup(job)
+            other_task = Threads.@spawn ct.compile_or_lookup(other)
+            @test timedwait(() -> istaskdone(other_task), 60) === :ok &&
+                  !isempty(fetch(other_task).cubin)
+
+            # misses for the same job wait for the compilation in progress
+            waiters = map(1:4) do _
+                Threads.@spawn GPUCompiler.with_compile_hook(() -> ct.compile_or_lookup(job),
+                                                             count_compiles)
+            end
+            compiled = Base.@lock ct.job_results_lock ct.compiling[res]
+            @test timedwait(60) do
+                Base.@lock ct.job_results_lock length(compiled.waitq) == length(waiters)
+            end === :ok
+            waiters
         finally
             put!(resume, nothing)
         end
-        first_cubin = first_res.cubin
-        last_res = fetch(late)
-        @test last_res === first_res
-        @test last_res.cubin === first_cubin
+        finished = timedwait(() -> all(istaskdone, [compiler; waiters]), 60) === :ok
+        @test finished
+        if finished
+            @test fetch(compiler) === res
+            @test all(task -> fetch(task) === res, waiters)
+            @test reports[] == 1 + length(waiters)
+            @test compiles[] == 1
+            @test isempty(ct.compiling)
+        end
+    end
+
+    @testset "failed concurrent compilation" begin
+        job = ct.tile_job(reflect_vadd, TT3; sm_arch=v"10.0", name="concurrent_failure")
+        res = ct.cached_results(job)
+        entered, resume = Channel{Nothing}(1), Channel{Nothing}(1)
+        function fail(j)
+            j == job || return
+            put!(entered, nothing)
+            take!(resume)
+            error("injected compilation failure")
+        end
+        compiler = Threads.@spawn GPUCompiler.with_compile_hook(() -> ct.compile_or_lookup(job), fail)
+        bind(entered, compiler)
+        take!(entered)
+        waiters = try
+            waiters = [Threads.@spawn(ct.compile_or_lookup(job)) for _ in 1:4]
+            compiled = Base.@lock ct.job_results_lock ct.compiling[res]
+            @test timedwait(60) do
+                Base.@lock ct.job_results_lock length(compiled.waitq) == length(waiters)
+            end === :ok
+            waiters
+        finally
+            put!(resume, nothing)
+        end
+        # the failure wakes the waiters, which compile the job themselves
+        finished = timedwait(() -> all(istaskdone, [compiler; waiters]), 60) === :ok
+        @test finished
+        if finished
+            @test_throws "injected compilation failure" fetch(compiler)
+            @test all(task -> fetch(task) === res, waiters)
+            @test !isempty(res.cubin)
+            @test isempty(ct.compiling)
+        end
     end
 end
 
