@@ -29,6 +29,9 @@ releases](https://github.com/JuliaGPU/cuTile.jl/releases).
 
 *Minor changes*:
 
+- Loop-invariant code motion no longer moves integer divisions by a divisor
+  that may be zero, pointer loads, or view loads without bounds checks out of a
+  loop, where they ran even when the loop didn't.
 - `CUDA_Tile_jll` is no longer a dependency. `code_tiled` and
   `@device_code_tiled` disassemble with the `tileirdisasm` that ships with CUDA
   13.4 and newer, which `CUDA_Compiler_jll` selects by default on any CUDA 13
