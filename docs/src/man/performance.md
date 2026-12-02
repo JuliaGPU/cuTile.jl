@@ -138,3 +138,29 @@ whose dimensions divide evenly by the tile shape compiles to code without
 tile-boundary handling and with wider vectorized accesses. Views and unusual
 strides weaken those guarantees, which shows up as a different and slower
 specialization rather than as an error.
+
+
+## Register usage and local memory
+
+`tileiras` decides how many registers each thread uses. When a tile
+configuration needs more than are available, values spill to local memory,
+which lives in device memory and is much slower to access. Compiling a kernel
+does not report this; query the compiled kernel instead, as for any CUDA.jl
+kernel:
+
+```julia
+k = @cuda backend=cuTile launch=false kernel(args...)
+CUDA.registers(k)       # registers per thread
+CUDA.memory(k).local    # bytes of local memory per thread
+```
+
+Pass the arguments and compiler options you intend to launch with. Arrays with
+another layout, or arrays that overlap in memory, select another compiled
+kernel, whose resource usage can differ.
+
+Local memory can also hold stack data, but in the kernels `tileiras` generates
+it is a sign of spilling. For example, with 128×128 tiles the FMHA example (at
+its benchmark size, with `tileiras` 13.5) uses 888 bytes of local memory per
+thread on an RTX 5080 and runs about twice as slow as with 64×64 tiles, which
+use none. Smaller tiles reduce register pressure; a lower `occupancy` hint can
+let each thread use more registers.

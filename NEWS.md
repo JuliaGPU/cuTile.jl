@@ -17,6 +17,9 @@ releases](https://github.com/JuliaGPU/cuTile.jl/releases).
   activation passed as an ordinary Julia function.
 - Added a block-scaled matrix multiplication example (MXFP8, MXFP4 and NVFP4),
   with a Python counterpart.
+- `CUDA.registers` and `CUDA.memory` report the register and memory usage of a
+  compiled cuTile kernel, for example to check whether a tile configuration
+  spills registers to local memory.
 
 *Minor changes*:
 

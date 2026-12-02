@@ -32,6 +32,20 @@ end
     @test_throws "Cannot execute" ct.cufunction(device_kernel, tt; sm_arch=other_arch)
 end
 
+@testset "resource usage queries" begin
+    function resource_kernel(a)
+        ct.store(a, 1, fill(1.0f0, (16,)))
+        return
+    end
+    a = CUDA.zeros(Float32, 16)
+    kernel = @cuda backend=cuTile launch=false resource_kernel(a)
+    attr = CUDA.attributes(kernel.fun)
+    @test CUDA.registers(kernel) === attr[CUDA.FUNC_ATTRIBUTE_NUM_REGS] > 0
+    @test CUDA.memory(kernel) === (:local=>attr[CUDA.FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES],
+                                  shared=attr[CUDA.FUNC_ATTRIBUTE_SHARED_SIZE_BYTES],
+                                  constant=attr[CUDA.FUNC_ATTRIBUTE_CONST_SIZE_BYTES])
+end
+
 @testset "linked kernels are cached per context" begin
     context_kernel() = nothing
     ctx = CUDA.context()
