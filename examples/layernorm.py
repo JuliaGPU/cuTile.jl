@@ -159,8 +159,14 @@ def prepare(*, benchmark: bool = False, M: int = None, N: int = None, eps: float
     }
 
 
-def run(data, *, tile_n: int = 1024, tile_m: int = 32, nruns: int = 1, warmup: int = 0):
+# The backward kernel takes a lock once per tile along N, so it is fastest with one tile
+# per row, up to 4096 elements; wider tiles were slower again on an RTX 5080. The final
+# dW/dB reduction launches one block per tile along N, so it gets narrower tiles.
+def run(data, *, tile_n: int = None, tile_m: int = 32, tile_n_dwdb: int = 128,
+        nruns: int = 1, warmup: int = 0):
     """Run both forward and backward passes with timing."""
+    if tile_n is None:
+        tile_n = min(1 << (int(data["N"]) - 1).bit_length(), 4096)
     X, W, B, Y = data["X"], data["W"], data["B"], data["Y"]
     Mean, Rstd = data["Mean"], data["Rstd"]
     DY, DX = data["DY"], data["DX"]
@@ -181,9 +187,9 @@ def run(data, *, tile_n: int = 1024, tile_m: int = 32, nruns: int = 1, warmup: i
         Locks.fill(0)
         ct.launch(stream, (M,), layernorm_bwd_dx_partial_dwdb_kernel,
                   (DX, DY, DW_partial, DB_partial, X, W, Mean, Rstd, Locks, tile_n))
-        num_tiles_n = ceil(N / tile_n)
+        num_tiles_n = ceil(N / tile_n_dwdb)
         ct.launch(stream, (num_tiles_n,), layernorm_bwd_dwdb_kernel,
-                  (DW_partial, DB_partial, FINAL_DW, FINAL_DB, tile_m, tile_n))
+                  (DW_partial, DB_partial, FINAL_DW, FINAL_DB, tile_m, tile_n_dwdb))
 
     # Warmup
     for _ in range(warmup):

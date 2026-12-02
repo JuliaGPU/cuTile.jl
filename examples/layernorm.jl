@@ -233,7 +233,11 @@ function prepare(; benchmark::Bool=false,
     )
 end
 
-function run(data; TILE_N::Int=1024, TILE_M::Int=32, nruns::Int=1, warmup::Int=0)
+# The backward kernel takes a lock once per tile along N, so it is fastest with one tile
+# per row, up to 4096 elements; wider tiles were slower again on an RTX 5080. The final
+# dW/dB reduction launches one block per tile along N, so it gets narrower tiles.
+function run(data; TILE_N::Int=min(nextpow(2, data.N), 4096), TILE_M::Int=32,
+             TILE_N_DWDB::Int=128, nruns::Int=1, warmup::Int=0)
     (; X, W, B, Y, Mean, Rstd, DY, DX, DW_partial, DB_partial, Locks, FINAL_DW, FINAL_DB,
        M, N, eps, GROUP_SIZE_M) = data
 
@@ -246,8 +250,8 @@ function run(data; TILE_N::Int=1024, TILE_M::Int=32, nruns::Int=1, warmup::Int=0
         fill!(DB_partial, 0)
         fill!(Locks, 0)
         @cuda backend=cuTile blocks=M layer_norm_bwd_dx_partial_dwdb(DX, DY, DW_partial, DB_partial, X, W, Mean, Rstd, Locks, ct.Constant(GROUP_SIZE_M), ct.Constant(TILE_N))
-        num_tiles_n = cld(N, TILE_N)
-        @cuda backend=cuTile blocks=num_tiles_n layer_norm_bwd_dwdb(DW_partial, DB_partial, FINAL_DW, FINAL_DB, ct.Constant(TILE_M), ct.Constant(TILE_N))
+        num_tiles_n = cld(N, TILE_N_DWDB)
+        @cuda backend=cuTile blocks=num_tiles_n layer_norm_bwd_dwdb(DW_partial, DB_partial, FINAL_DW, FINAL_DB, ct.Constant(TILE_M), ct.Constant(TILE_N_DWDB))
     end
 
     # Warmup
