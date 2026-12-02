@@ -126,8 +126,19 @@ def fmha_kernel(Q, K, V, Out,
 # Host-side wrapper
 #=============================================================================
 
-def cutile_fmha(Q, K, V, qk_scale=None, input_pos=0, tile_m=128, tile_n=128,
+def default_tiles():
+    # On sm_120, 128x128 tiles spill registers at occupancy 2 and run at less than half
+    # the speed of 64x64 tiles, which TileGym uses on sm_120 and sm_121.
+    major = int(cp.cuda.Device().compute_capability) // 10
+    return (64, 64) if major == 12 else (128, 128)
+
+
+def cutile_fmha(Q, K, V, qk_scale=None, input_pos=0, tile_m=None, tile_n=None,
                 query_group_size=1, causal=False):
+    if tile_m is None:
+        tile_m = default_tiles()[0]
+    if tile_n is None:
+        tile_n = default_tiles()[1]
     Batch, Heads, SeqLen_Q, D_k = Q.shape
     _, KV_Heads, SeqLen_KV, D_v = V.shape
     even_k = (SeqLen_KV % tile_n) == 0
@@ -199,7 +210,7 @@ def ref_fmha(Q, K, V, qk_scale=None, causal=False):
 def prepare(*, benchmark=False,
             batch=None, heads=None, seq_q=None, seq_kv=None,
             d_k=None, d_v=None, query_group_size=1,
-            causal=True, tile_m=128, tile_n=128, dtype=np.float16):
+            causal=True, tile_m=None, tile_n=None, dtype=np.float16):
     if batch is None:
         batch = 8 if benchmark else 2
     if heads is None:
@@ -212,6 +223,10 @@ def prepare(*, benchmark=False,
         d_k = 64
     if d_v is None:
         d_v = 64
+    if tile_m is None:
+        tile_m = default_tiles()[0]
+    if tile_n is None:
+        tile_n = default_tiles()[1]
 
     kv_heads = heads // query_group_size
 
@@ -283,7 +298,7 @@ def metric(data):
 #=============================================================================
 
 def test_fmha(batch, heads, seq_q, seq_kv, d_k, d_v, causal,
-              tile_m=128, tile_n=128, query_group_size=1,
+              tile_m=None, tile_n=None, query_group_size=1,
               dtype=np.float16, name=None):
     name = name or (f"fmha B={batch} H={heads} M={seq_q} N={seq_kv} "
                     f"D={d_k} causal={causal} {dtype.__name__}")
