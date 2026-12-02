@@ -2569,7 +2569,7 @@ end
     # tileiras verifier; they now reject it up front.
     @testset "restricted float arithmetic" begin
         spec_tf32 = ct.ArraySpec{1}(16, true)
-        AT = ct.TileArray{ct.TFloat32,1,spec_tf32}
+        AT = ct.TileArray{ct.TFloat32,1,Int32,spec_tf32}
 
         @test_throws "restricted float" code_tiled(devnull,
             (a, b, c) -> begin

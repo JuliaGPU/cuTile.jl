@@ -394,7 +394,7 @@ end
 # the broadcast path compile into a silent ftof/op/ftof round-trip, and the
 # direct tile operators into an `addf` the tileiras verifier rejects.
 @testset "restricted arithmetic" begin
-    AT = ct.TileArray{Float8_E4M3FN,1,spec1d}
+    AT = ct.TileArray{Float8_E4M3FN,1,Int32,spec1d}
 
     # broadcast (upstream's Float32 round-trip fallback)
     @test_throws "restricted float" code_tiled(devnull,
@@ -431,7 +431,7 @@ end
     # The gate is trait-based (`is_restricted_float`, registered for the whole
     # `Microfloat` supertype), so every variant is covered with no per-type
     # code — not just the two FP8 types DLFP8Types also provides.
-    F4 = ct.TileArray{Float4_E2M1FN,1,spec1d}
+    F4 = ct.TileArray{Float4_E2M1FN,1,Int32,spec1d}
     @test_throws "restricted float" code_tiled(devnull,
         (a, b, c) -> begin
             pid = ct.bid(1)
@@ -445,7 +445,7 @@ end
     # in tileiras — Tile IR cannot compare fp8 natively.
     @test @filecheck begin
         @check_label "entry"
-        code_tiled(Tuple{AT, AT, ct.TileArray{Int32,1,spec1d}}) do a, b, c
+        code_tiled(Tuple{AT, AT, ct.TileArray{Int32,1,Int32,spec1d}}) do a, b, c
             ta = ct.load(a, ct.bid(1), (16,))
             tb = ct.load(b, ct.bid(1), (16,))
             @check "ftof"

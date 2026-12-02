@@ -80,7 +80,7 @@ end
 # tile operators into an `addf` the tileiras verifier rejects.
 @testset "restricted arithmetic" begin
 
-AT = ct.TileArray{Float8_E4M3FN,1,spec1d}
+AT = ct.TileArray{Float8_E4M3FN,1,Int32,spec1d}
 
 # broadcast (upstream's Float32 round-trip fallback)
 @test_throws "restricted float" code_tiled(devnull,
@@ -149,7 +149,7 @@ AT = ct.TileArray{Float8_E4M3FN,1,spec1d}
 # instead, so they lower to `ftof` + `cmpf`.
 @test @filecheck begin
     @check_label "entry"
-    code_tiled(Tuple{AT, AT, ct.TileArray{Int32,1,spec1d}}) do a, b, c
+    code_tiled(Tuple{AT, AT, ct.TileArray{Int32,1,Int32,spec1d}}) do a, b, c
         ta = ct.load(a, ct.bid(1), (16,))
         tb = ct.load(b, ct.bid(1), (16,))
         @check "ftof"
@@ -170,21 +170,17 @@ function compiles_cmp(f)
             tb = ct.load(b, pid, (16,))
             ct.store(c, pid, ifelse.(f.(ta, tb), Int32(1), Int32(0)))
             return
-        end, Tuple{AT, AT, ct.TileArray{Int32,1,spec1d}}))
+        end, Tuple{AT, AT, ct.TileArray{Int32,1,Int32,spec1d}}))
 end
 @test compiles_cmp(<=)
 @test compiles_cmp(==)
-# `isless` forwards to `isless(::Float32, ::Float32)`, whose Base definition
-# does not compile under broadcast for any float tile yet (its `isnan` guard
-# trips a scalar-vs-tile shape mismatch in cmpf). The gate's upcast is what
-# gets FP8 to exactly that point; this flips when the underlying issue is fixed.
-@test_broken compiles_cmp(isless)
+@test compiles_cmp(isless)
 
 # Explicit conversion is the sanctioned escape hatch, in both directions: it
 # passes through the gate to the constructor overlays and lowers to one `ftof`.
 @test @filecheck begin
     @check_label "entry"
-    code_tiled(Tuple{AT, ct.TileArray{Float32,1,spec1d}}) do a, b
+    code_tiled(Tuple{AT, ct.TileArray{Float32,1,Int32,spec1d}}) do a, b
         pid = ct.bid(1)
         @check "ftof"
         @check_not "ftof"
@@ -194,7 +190,7 @@ end
 end
 @test @filecheck begin
     @check_label "entry"
-    code_tiled(Tuple{ct.TileArray{Float32,1,spec1d}, AT}) do a, b
+    code_tiled(Tuple{ct.TileArray{Float32,1,Int32,spec1d}, AT}) do a, b
         pid = ct.bid(1)
         @check "ftof"
         @check_not "ftof"
@@ -207,7 +203,7 @@ end
 # lowers to a plain `select` — no conversion in sight.
 @test @filecheck begin
     @check_label "entry"
-    code_tiled(Tuple{AT, AT, ct.TileArray{Int32,1,spec1d}, AT}) do a, b, m, c
+    code_tiled(Tuple{AT, AT, ct.TileArray{Int32,1,Int32,spec1d}, AT}) do a, b, m, c
         pid = ct.bid(1)
         mask = ct.load(m, pid, (16,)) .> Int32(0)
         @check "select"
@@ -225,7 +221,7 @@ end
         pid = ct.bid(1)
         ct.store(b, pid, map(x -> Float32(x), ct.load(a, pid, (16,))))
         return
-    end, Tuple{AT, ct.TileArray{Float32,1,spec1d}})
+    end, Tuple{AT, ct.TileArray{Float32,1,Int32,spec1d}})
 
 # The gate only applies inside kernels, so host arithmetic is untouched.
 @test Float8_E4M3FN(1.0f0) + Float8_E4M3FN(1.0f0) == Float8_E4M3FN(2.0f0)
