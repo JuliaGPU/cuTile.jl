@@ -20,6 +20,7 @@ const FPMODE_OPS = IdDict{Any, @NamedTuple{rm::Bool, ftz::Bool}}(
     Intrinsics.fma    => (rm=true,  ftz=true),
     Intrinsics.sqrt   => (rm=true,  ftz=true),
     Intrinsics.tanh   => (rm=true,  ftz=false),
+    Intrinsics.exp    => (rm=true,  ftz=false),
     Intrinsics.exp2   => (rm=false, ftz=true),
     Intrinsics.rsqrt  => (rm=false, ftz=true),
     Intrinsics.maxf   => (rm=false, ftz=true),

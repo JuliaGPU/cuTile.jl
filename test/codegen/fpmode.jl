@@ -464,6 +464,42 @@ end
     end
 end
 
+@testset "exp only takes approximate rounding" begin
+    TA = ct.TileArray{Float32,1,Int32,spec1d}
+    function exps(a, b, c, d)
+        t = ct.load(a, 1, (16,))
+        p = ct.@fpmode rounding_mode=ct.Rounding.Approx begin
+            exp.(t)
+        end
+        q = exp.(t)
+        r = ct.@fpmode rounding_mode=ct.Rounding.Zero begin
+            exp.(t)
+        end
+        ct.store(b, 1, p); ct.store(c, 1, q); ct.store(d, 1, r)
+        return
+    end
+
+    # the approximate `exp` isn't merged with the full-precision ones
+    @test @filecheck begin
+        @check_label "entry"
+        @check " = exp {{.*}} rounding<approx>"
+        @check " = exp %"
+        @check_not "rounding"
+        code_tiled(exps, Tuple{TA,TA,TA,TA}; bytecode_version=v"13.3")
+    end
+
+    # only `Float32` has an approximate `exp`, and only from v13.3
+    for (T, version) in ((Float16, v"13.3"), (Float64, v"13.3"), (Float32, v"13.2"))
+        TT = ct.TileArray{T,1,Int32,spec1d}
+        @test @filecheck begin
+            @check_label "entry"
+            @check " = exp %"
+            @check_not "rounding"
+            code_tiled(exps, Tuple{TT,TT,TT,TT}; bytecode_version=version)
+        end
+    end
+end
+
 @testset "if-converted branch with a scope" begin
     TA = ct.TileArray{Float32,1,Int32,spec1d}
     f(x) = x > 0f0 ? (ct.@fpmode rounding_mode=ct.Rounding.Zero begin x * x end) : x + x
