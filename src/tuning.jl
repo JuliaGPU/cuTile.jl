@@ -149,7 +149,7 @@ function prepare(f, configs)
     next = Threads.Atomic{Int}(1)
     work() = try
         CUDACore.context!(ctx) do
-            with(dry_run => true) do
+            with(launch_mode => LaunchMode(true, launch_mode[].observed)) do
                 while (i = Threads.atomic_add!(next, 1)) <= n
                     try
                         f(configs[i])

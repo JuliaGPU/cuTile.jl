@@ -13,6 +13,10 @@ function tuning_increment(a::ct.TileArray{Float32,1}, tile::Int)
 end
 
 const tuning_n = 2^16
+
+# Runs `f` with its launches as dry runs, reporting their kernels to `observed` if
+# given, as `tuned` does to identify a launch.
+dry_run(f, observed=nothing) = with(f, cuTile.launch_mode => cuTile.LaunchMode(true, observed))
 copy_launch(a, b, tile) =
     @cuda backend=cuTile blocks=cld(tuning_n, tile) tuning_copy(a, b, ct.Constant(tile))
 
@@ -130,7 +134,7 @@ end
 @testset "dry run" begin
     a = CUDA.zeros(Float32, tuning_n)
     launch() = @cuda backend=cuTile blocks=cld(tuning_n, 1024) tuning_increment(a, ct.Constant(1024))
-    with(cuTile.dry_run => true) do
+    dry_run() do
         launch()
     end
     @test all(iszero, Array(a))
@@ -138,7 +142,7 @@ end
     @test all(==(1), Array(a))
 
     # the grid is still checked
-    with(cuTile.dry_run => true) do
+    dry_run() do
         @test_throws "24-bit limit" @cuda backend=cuTile blocks=2^24 tuning_increment(a, ct.Constant(1024))
     end
 
@@ -149,7 +153,7 @@ end
     other = CuStream()
     owner = a.data[].stream
     sums = CUDA.fill(-1f0, tuning_n)
-    with(cuTile.dry_run => true) do
+    dry_run() do
         CUDACore.kernel_launch(kernel, call; blocks=cld(tuning_n, 1024), stream=other)
         ct.@. a = a + 1f0
         sum!(sums, ct.Tiled(a))
@@ -166,4 +170,45 @@ end
     @test_throws "unknown search strategy :random" ct.autotune(identity, (tile=(1,),); strategy=:random)
     @test_throws "samples must be at least 1" ct.autotune(identity, (tile=(1,),); samples=0)
     @test_throws "tolerance must be nonnegative" ct.autotune(identity, (tile=(1,),); tolerance=-0.1)
+end
+
+@testset "launches are observed" begin
+    a = CUDA.rand(Float32, tuning_n)
+    b = CUDA.zeros(Float32, tuning_n)
+    conv = ct.cuTileconvert
+    kernel = @cuda backend=cuTile launch=false tuning_copy(a, b, ct.Constant(1024))
+    observed = ct.TileKernel[]
+    dry_run(observed) do
+        copy_launch(a, b, 1024)
+        kernel(conv(a), conv(b), conv(ct.Constant(1024)); blocks=cld(tuning_n, 1024))
+        copy_launch(a, b, 256)
+    end
+    @test length(observed) == 3
+    digests = map(ct.kernel_digest, observed)
+    @test digests[1] == digests[2] != digests[3]
+    @test all(iszero, Array(b))
+
+    # once per launch, whichever route it takes
+    CUDACore = CUDA.CUDACore
+    call = CUDACore.KernelCall(tuning_copy, a, b, ct.Constant(1024); backend=ct.TileBackend())
+    kernel = CUDACore.kernel_compile(call)
+    for launch in (() -> CUDACore.kernel_launch(kernel, call; blocks=cld(tuning_n, 1024)),
+                   () -> (ct.@. b = a + 1f0),
+                   () -> sum!(b, ct.Tiled(a)))
+        observed = ct.TileKernel[]
+        dry_run(launch, observed)
+        @test length(observed) == 1
+    end
+    @test all(iszero, Array(b))
+
+    # the digest is only computed when asked for, without compiling the kernel again
+    a = CUDA.rand(Float32, tuning_n)
+    observed = ct.TileKernel[]
+    dry_run(() -> @cuda(backend=cuTile, blocks=cld(tuning_n, 128), tuning_increment(a, ct.Constant(128))),
+            observed)
+    tt = Tuple{map(Core.Typeof, (conv(a), conv(ct.Constant(128))))...}
+    results = ct.cached_results(ct.tile_job(tuning_increment, tt))
+    @test results.cubin !== nothing && results.digest === nothing
+    @test_throws "no kernels executed" ct.@device_code_tiled io=devnull ct.kernel_digest(only(observed))
+    @test results.digest !== nothing
 end
