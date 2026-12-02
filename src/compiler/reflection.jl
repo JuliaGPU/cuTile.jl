@@ -104,7 +104,7 @@ function emit_julia(@nospecialize(f), @nospecialize(argtypes); world::UInt)
     mi = kernel_method_instance(f, argtypes, world)
     cache = inference_cache(world)
     inferred = const_argtypes === nothing ? infer(cache, mi) :
-                                            infer(cache, mi, collect(Any, const_argtypes))
+                                            infer(cache, mi, const_argtypes)
     return emit_julia(mi, inferred)
 end
 

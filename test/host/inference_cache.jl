@@ -26,7 +26,7 @@
         job = ct.tile_job(mi, world; const_argtypes, sm_arch=v"10.0", bytecode_version=v"13.2")
         seeded_ci = ct.infer(job)
         @test seeded_ci isa Core.CodeInstance && seeded_ci !== ci
-        @test seeded_ci === ct.infer(cache, mi, collect(Any, const_argtypes))
+        @test seeded_ci === ct.infer(cache, mi, const_argtypes)
         @test ct.infer(cache, mi) === ci
 
         ir, rt = ct.emit_julia(job)
