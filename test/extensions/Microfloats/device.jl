@@ -51,7 +51,7 @@ function undef_e4m3(b::ct.TileArray{Float32,1}, c::Bool)
     if c
         t = convert(ct.Tile{Float8_E4M3FN}, ct.load(b, ct.bid(1), (16,)))
     end
-    c && ct.store(b, ct.bid(1), convert(ct.Tile{Float32}, t .+ t))
+    c && ct.store(b, ct.bid(1), convert(ct.Tile{Float32}, t) .+ convert(ct.Tile{Float32}, t))
     return
 end
 function fill_e8m0_literal(b::ct.TileArray{Float32,1})
