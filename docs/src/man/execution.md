@@ -230,3 +230,45 @@ disables it, `JULIA_OBJCACHE_PATH` relocates it, and `JULIA_OBJCACHE_CAPACITY`
 sets its size in bytes (default 512 MiB), with least-recently-used eviction
 beyond that. The former `cache_dir` and `cache_size_bytes` preferences no longer
 apply; cuTile warns at load time if they are still set.
+
+### Precompiling kernels
+
+The first launch of a kernel in a session infers and compiles it, which takes
+on the order of a second for a kernel with loops and matrix multiplications.
+The object cache only saves the `tileiras` step of that. A package that
+defines kernels can move the rest to precompilation, with a
+[PrecompileTools.jl](https://github.com/JuliaLang/PrecompileTools.jl) workload
+that launches them once:
+
+```julia
+module MyKernels
+
+using CUDA, cuTile, PrecompileTools
+import cuTile as ct
+
+function vadd(a, b, c, tile)
+    bid = ct.bid(1)
+    ct.store(c; index=bid, tile=ct.load(a; index=bid, shape=(tile,)) +
+                                ct.load(b; index=bid, shape=(tile,)))
+    return
+end
+
+@setup_workload begin
+    # launching needs a GPU; without one, the package still precompiles
+    if CUDA.functional()
+        a = CUDA.rand(Float32, 1024); b = similar(a); c = similar(a)
+        @compile_workload begin
+            @cuda backend=cuTile blocks=1 vadd(a, b, c, ct.Constant(1024))
+        end
+    end
+end
+
+end
+```
+
+The package image then holds the inferred kernel and its CUBIN, so the first
+launch in a session takes about as long as any other. Compiled kernels are only
+reused for the exact argument types the workload launched them with (see
+[What makes a distinct kernel](@ref)), and the CUBIN only for the GPU
+architecture it was built for: on another GPU, the first launch still compiles
+the kernel's binary, but reuses its inferred code.
