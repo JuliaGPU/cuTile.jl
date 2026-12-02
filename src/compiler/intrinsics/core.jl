@@ -992,7 +992,8 @@ and per-operand `identities`; lowers to `cuda_tile.scan`.
 The output shape matches the input shape.
 """
 @intrinsic scan(tiles, axis, f, identities, reverse)
-function tfunc(𝕃, ::typeof(Intrinsics.scan), @nospecialize(tiles), @nospecialize args...)
+function tfunc(𝕃, ::typeof(Intrinsics.scan), @nospecialize(tiles), @nospecialize(axis),
+               @nospecialize(f), @nospecialize(identities), @nospecialize(reverse))
     tuple_type = CC.widenconst(tiles)
     tuple_type isa DataType && tuple_type <: Tuple || return nothing
     result_params = Any[]

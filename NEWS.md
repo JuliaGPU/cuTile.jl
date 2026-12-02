@@ -26,7 +26,7 @@ releases](https://github.com/JuliaGPU/cuTile.jl/releases).
   macOS can no longer disassemble Tile IR. Kernel compilation is unaffected.
 - A `rounding_mode` or `flush_to_zero` given to `@fpmode` that isn't a
   compile-time constant is now reported as an error in the kernel, pointing at
-  the `@fpmode` line, as is a jump into an `@fpmode` block with `@goto`.
+  the `@fpmode` line.
 - `x .^ 2.0f0`, which is computed as `x .* x`, uses the default floating-point
   mode inside an `@fpmode` block, as `^` doesn't honour `@fpmode`.
 

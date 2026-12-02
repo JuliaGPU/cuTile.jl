@@ -39,83 +39,87 @@ kernel arguments in `const_argtypes` may be used as settings.
 function resolve_fpmodes!(sci::StructuredIRCode, mode::FPMode;
                           const_argtypes::Union{Vector{Any}, Nothing}=nothing)
     markers = Tuple{Block, Instruction}[]
-    resolve_fpmodes!(sci, sci.entry, FPMode[mode], markers, const_argtypes)
+    resolve_fpmodes!(sci, sci.entry, [0 => mode], markers, const_argtypes)
     for (block, inst) in markers
         delete!(block, inst)
     end
     return sci
 end
 
-function resolve_fpmodes!(sci::StructuredIRCode, block::Block, stack::Vector{FPMode},
-                          markers, const_argtypes)
+# `scopes` holds the active scopes, innermost last, each as the SSA index of its
+# `fpmode_begin` and its mode.
+function resolve_fpmodes!(sci::StructuredIRCode, block::Block,
+                          scopes::Vector{Pair{Int, FPMode}}, markers, const_argtypes)
     for inst in instructions(block)
         stmt = inst[:stmt]
         if stmt isa ControlFlowOp
-            # The code after a branch is only in the scopes that every arm
-            # continuing there is still in. An arm can leave a scope without
-            # reaching its end, by returning from a function the scope is in,
-            # and once inlined, the other arm may hold the end instead.
-            exits = Vector{FPMode}[]
+            # The code after a branch is only in those of the scopes active
+            # before it that every arm continuing there is still in. An arm can
+            # leave a scope without reaching its end, by returning from a
+            # function the scope is in, and once inlined, another arm may hold
+            # the end instead.
+            kept = length(scopes)
             for region in blocks(stmt)
-                region_stack = copy(stack)
-                resolve_fpmodes!(sci, region, region_stack, markers, const_argtypes)
-                stmt isa IfOp && region.terminator isa YieldOp && push!(exits, region_stack)
+                region_scopes = copy(scopes)
+                resolve_fpmodes!(sci, region, region_scopes, markers, const_argtypes)
+                if stmt isa IfOp && region.terminator isa YieldOp
+                    n = 0
+                    while n < min(kept, length(region_scopes)) && region_scopes[n+1] === scopes[n+1]
+                        n += 1
+                    end
+                    kept = n
+                end
             end
-            isempty(exits) || resize!(stack, common_prefix_length(exits))
+            resize!(scopes, kept)
             continue
         end
         call = resolve_call(block, inst)
         call === nothing && continue
         func, ops = call
         if func === Intrinsics.fpmode_begin
-            parent = stack[end]
+            parent = last(scopes[end])
             rm = fpmode_setting(sci, inst, ops[1], const_argtypes)
             ftz = fpmode_setting(sci, inst, ops[2], const_argtypes)
             rm isa Union{Rounding.T, Nothing} && ftz isa Union{Bool, Nothing} ||
                 fpmode_error(sci, inst, "invalid `@fpmode` setting: rounding_mode=$rm, flush_to_zero=$ftz")
-            push!(stack, FPMode(rm === nothing ? parent.rounding_mode :
-                                    convert_enum(RoundingMode, Integer(rm)),
-                                something(ftz, parent.flush_to_zero)))
+            mode = FPMode(rm === nothing ? parent.rounding_mode :
+                              convert_enum(RoundingMode, Integer(rm)),
+                          something(ftz, parent.flush_to_zero))
+            push!(scopes, inst.ssa_idx => mode)
             push!(markers, (block, inst))
         elseif func === Intrinsics.fpmode_end
             # Jumping into a scope, e.g. with `@goto`, skips its beginning.
-            length(stack) > 1 || fpmode_error(sci, inst, "unbalanced `@fpmode` scope")
-            pop!(stack)
+            length(scopes) > 1 || fpmode_error(sci, inst, "unbalanced `@fpmode` scope")
+            pop!(scopes)
             push!(markers, (block, inst))
         else
             spec = get(FPMODE_OPS, func, nothing)
             spec === nothing && continue
-            mode = stack[end]
+            mode = last(scopes[end])
             push!(stmt.args, FPMode(spec.rm ? mode.rounding_mode : nothing,
                                     spec.ftz && mode.flush_to_zero))
         end
     end
 end
 
-function common_prefix_length(stacks)
-    n = minimum(length, stacks)
-    while !all(s -> view(s, 1:n) == view(first(stacks), 1:n), stacks)
-        n -= 1
-    end
-    return n
-end
-
 # The value of a setting of `fpmode_begin`, which must be a compile-time
 # constant. Constant kernel arguments aren't part of the IR's argument types.
 function fpmode_setting(sci::StructuredIRCode, inst::Instruction, @nospecialize(op),
                         const_argtypes)
-    # A setting selected by a branch on a constant, `flag ? a : b`
-    while op isa SSAValue
-        d = def(sci, op)
-        d !== nothing && d[:stmt] isa PiNode || break
+    while true
+        if op isa Argument && const_argtypes !== nothing && op.n <= length(const_argtypes)
+            argtype = const_argtypes[op.n]
+            argtype isa CC.Const && return argtype.val
+        end
+        val = IRStructurizer.const_value(sci, op)
+        val === nothing || return something(val)
+        # A setting selected by a branch on a constant, `flag ? a : b`, is
+        # narrowed by a `PiNode` whose type doesn't carry the value.
+        d = op isa SSAValue ? def(sci, op) : nothing
+        d !== nothing && d[:stmt] isa PiNode ||
+            fpmode_error(sci, inst, "`@fpmode` settings must be compile-time constants")
         op = d[:stmt].val
     end
-    if op isa Argument && const_argtypes !== nothing && op.n <= length(const_argtypes)
-        argtype = const_argtypes[op.n]
-        argtype isa CC.Const && return argtype.val
-    end
-    return @something IRStructurizer.const_value(sci, op) fpmode_error(
-        sci, inst, "`@fpmode` settings must be compile-time constants")
 end
 
 fpmode_error(sci::StructuredIRCode, inst::Instruction, msg::String) =

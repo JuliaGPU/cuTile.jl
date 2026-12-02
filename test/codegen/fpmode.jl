@@ -350,6 +350,58 @@ end
         end
     end
 
+    # each arm returns from a scope of its own, with equal modes
+    function rz_product_or_quotient2(x, y, c)
+        ct.@fpmode rounding_mode=ct.Rounding.Zero begin
+            c && return x .* y
+        end
+        ct.@fpmode rounding_mode=ct.Rounding.Zero begin
+            return x ./ y
+        end
+    end
+    @test @filecheck begin
+        @check_label "entry"
+        @check "mulf {{.*}} rounding<zero>"
+        @check "divf {{.*}} rounding<zero>"
+        @check "subf"
+        @check_not "rounding"
+        code_tiled(Tuple{TA,TA,TA,Int32}) do a, b, c, n
+            ta = ct.load(a, 1, (16,)); tb = ct.load(b, 1, (16,))
+            p = rz_product_or_quotient2(ta, tb, n > ct.bid(1))
+            ct.store(c, 1, p .- tb)
+            return
+        end
+    end
+
+    # ... called from within another scope
+    function rz_product_or_quotient3(x, y, c)
+        if c
+            ct.@fpmode rounding_mode=ct.Rounding.Zero begin
+                return x .* y
+            end
+        else
+            ct.@fpmode rounding_mode=ct.Rounding.Zero begin
+                return x ./ y
+            end
+        end
+    end
+    @test @filecheck begin
+        @check_label "entry"
+        @check "mulf {{.*}} rounding<zero> flush_to_zero"
+        @check "divf {{.*}} rounding<zero> flush_to_zero"
+        @check "subf {{.*}}  flush_to_zero"
+        @check "addf"
+        @check_not "flush_to_zero"
+        code_tiled(Tuple{TA,TA,TA,Int32}) do a, b, c, n
+            ta = ct.load(a, 1, (16,)); tb = ct.load(b, 1, (16,))
+            r = ct.@fpmode flush_to_zero=true begin
+                rz_product_or_quotient3(ta, tb, n > ct.bid(1)) .- tb
+            end
+            ct.store(c, 1, r .+ tb)
+            return
+        end
+    end
+
     # returning from inside a loop in the scope
     function rz_quotients(x, y, n)
         acc = x
@@ -540,6 +592,24 @@ end
         @check_label "entry"
         @check "mulf {{.*}} rounding<zero>"
         code_tiled(selected_val, Tuple{TA,Val{true}})
+    end
+
+    # a setting narrowed to a constant by a branch
+    @test @filecheck begin
+        @check_label "entry"
+        @check "mulf"
+        @check_not "flush_to_zero"
+        code_tiled(Tuple{TA,Int32}) do a, n
+            t = ct.load(a, 1, (16,))
+            flag = ifelse(n > ct.bid(1), nothing, false)
+            if flag === nothing
+                t = ct.@fpmode flush_to_zero=flag begin
+                    t .* t
+                end
+            end
+            ct.store(a, 1, t)
+            return
+        end
     end
 
     @test_throws "invalid `@fpmode` setting" code_tiled(Tuple{TA}) do a

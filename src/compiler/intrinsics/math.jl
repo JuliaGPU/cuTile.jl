@@ -181,7 +181,7 @@ are broadcast to a common shape.
 @intrinsic maxf(x::T, y::T, propagate_nan::Bool) where {T<:AbstractFloat}
 @intrinsic maxf(x::Tile{T}, y::Tile{T}, propagate_nan::Bool) where {T<:AbstractFloat}
 tfunc(𝕃, ::typeof(Intrinsics.maxf), @nospecialize(x), @nospecialize(y),
-      @nospecialize(rest...)) = CC.widenconst(x)
+      @nospecialize(propagate_nan)) = CC.widenconst(x)
 function emit_intrinsic!(ctx::CGCtx, ::typeof(Intrinsics.maxf), args)
     flush_to_zero = fpmode_operand(args).flush_to_zero
     propagate_nan = @something get_constant(ctx, args[3]) throw(IRError("maxf: propagate_nan must be a compile-time constant"))
@@ -200,7 +200,7 @@ are broadcast to a common shape.
 @intrinsic minf(x::T, y::T, propagate_nan::Bool) where {T<:AbstractFloat}
 @intrinsic minf(x::Tile{T}, y::Tile{T}, propagate_nan::Bool) where {T<:AbstractFloat}
 tfunc(𝕃, ::typeof(Intrinsics.minf), @nospecialize(x), @nospecialize(y),
-      @nospecialize(rest...)) = CC.widenconst(x)
+      @nospecialize(propagate_nan)) = CC.widenconst(x)
 function emit_intrinsic!(ctx::CGCtx, ::typeof(Intrinsics.minf), args)
     flush_to_zero = fpmode_operand(args).flush_to_zero
     propagate_nan = @something get_constant(ctx, args[3]) throw(IRError("minf: propagate_nan must be a compile-time constant"))
