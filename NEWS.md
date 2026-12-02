@@ -23,6 +23,11 @@ releases](https://github.com/JuliaGPU/cuTile.jl/releases).
   GPU, select a compiler through the `CUDA_Compiler_jll` `version` preference;
   macOS can no longer disassemble Tile IR. Kernel compilation is unaffected.
 
+*Bug fixes*:
+
+- Indexing an `eachtile` view with integers of different types, such as a
+  `ct.bid` (an `Int32`) and an `Int` loop counter, no longer fails to compile.
+
 
 ## v1.0 (August 2026)
 

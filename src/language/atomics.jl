@@ -339,7 +339,7 @@ for op in (:add, :max, :min, :or, :and, :xor)
         end
     end
 
-    @eval @inline function $fname(tiles::TiledView{A}, index::NTuple{N, <:Integer},
+    @eval @inline function $fname(tiles::TiledView{A}, index::Tuple{Vararg{Integer, N}},
                                   tile::Tile; check_bounds::Bool=true) where {A, N}
         N == ndims(tiles) || throw(ArgumentError("eachtile: expected $(ndims(tiles)) tile indices, got $N"))
         update = atomic_red_update(eltype(A), tile, $bitwise)
