@@ -27,7 +27,9 @@ end
 # C = A @ B where A is (M, K), B is (K, N), C is (M, N)
 function matmul_kernel(A::ct.TileArray{T,2}, B::ct.TileArray{T,2}, C::ct.TileArray{T,2},
                        tm::Int, tn::Int, tk::Int) where {T}
-    ct.@compiler_options num_ctas=ct.ByTarget(v"10.0" => 2)
+    # On sm_120, targeting two CTAs per SM is faster with the default tile sizes in `run`,
+    # but slower with larger tiles (e.g. TF32 with tk=64).
+    ct.@compiler_options num_ctas=ct.ByTarget(v"10.0" => 2) occupancy=ct.ByTarget(v"12.0" => 2)
     # Use 1D grid with swizzle for better cache locality
     bid = ct.bid(1)
     M = size(A, 1)
@@ -76,7 +78,9 @@ function prepare(; benchmark::Bool=false,
     )
 end
 
-function run(data; tm::Int=64, tn::Int=64, tk::Int=64, nruns::Int=1, warmup::Int=0)
+# `tk` makes tiles span 128 bytes along K: 64 elements for 2-byte types, 32 for Float32 (TF32)
+function run(data; tm::Int=128, tn::Int=128, tk::Int=eltype(data.A) === Float32 ? 32 : 64,
+             nruns::Int=1, warmup::Int=0)
     (; A, B, C, M, N, K) = data
     grid = cld(M, tm) * cld(N, tn)
 

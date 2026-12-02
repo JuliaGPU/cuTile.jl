@@ -49,6 +49,8 @@ function fused_moe_kernel(A::ct.TileArray{T, 2}, B::ct.TileArray{T, 3},
                           sorted_expert_ids::ct.TileArray{Int32, 1},
                           num_token_replicas::Int, mul_routed_weight::Bool,
                           TILE_M::Int, TILE_N::Int, TILE_K::Int) where {T}
+    # On sm_120, targeting two CTAs per SM is faster with the default tile sizes
+    ct.@compiler_options occupancy=ct.ByTarget(v"12.0" => 2)
     M = size(sorted_token_ids, 1)
     K = size(B, 1)
     N = size(B, 2)

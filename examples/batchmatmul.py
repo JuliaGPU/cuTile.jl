@@ -9,7 +9,8 @@ import cuda.tile as ct
 import nvtx
 from math import ceil
 
-@ct.kernel
+# On sm_120, targeting two CTAs per SM is faster with the default tile sizes in `run`
+@ct.kernel(occupancy=ct.ByTarget(sm_120=2))
 def batchmatmul_cutile_kernel(A, B, C, tm: ct.Constant[int], tn: ct.Constant[int], tk: ct.Constant[int]):
     """CuTile kernel for batch matrix multiplication
     A has shape (Batch, M, K), B has shape (Batch, K, N) and C has shape (Batch, M, N)
@@ -67,9 +68,12 @@ def prepare(*, benchmark: bool = False, Batch: int = None, M: int = None, K: int
     }
 
 
-def run(data, *, tm: int = 128, tn: int = 128, tk: int = 64, nruns: int = 1, warmup: int = 0):
+# `tk` makes tiles span 128 bytes along K (see matmul.py)
+def run(data, *, tm: int = 128, tn: int = 128, tk: int = None, nruns: int = 1, warmup: int = 0):
     """Run batch matmul kernel with timing."""
     A, B, C = data["A"], data["B"], data["C"]
+    if tk is None:
+        tk = 32 if A.dtype == np.float32 else 64
     Batch, M, N = data["Batch"], data["M"], data["N"]
 
     grid = (Batch, ceil(M / tm), ceil(N / tn))

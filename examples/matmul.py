@@ -23,7 +23,9 @@ def swizzle_2d(M, N, tm, tn, GROUP_SIZE_M):
     return bid_m, bid_n
 
 
-@ct.kernel(num_ctas=ct.ByTarget(sm_100=2))
+# On sm_120, targeting two CTAs per SM is faster with the default tile sizes in `run`,
+# but slower with larger tiles (e.g. TF32 with tk=64).
+@ct.kernel(num_ctas=ct.ByTarget(sm_100=2), occupancy=ct.ByTarget(sm_120=2))
 def matmul_cutile_kernel(A, B, C, tm: ct.Constant[int], tn: ct.Constant[int], tk: ct.Constant[int]):
     GROUP_SIZE_M = 8
     M = A.shape[0]
@@ -68,9 +70,12 @@ def prepare(*, benchmark: bool = False, M: int = None, N: int = None, K: int = N
     }
 
 
-def run(data, *, tm: int = 64, tn: int = 64, tk: int = 64, nruns: int = 1, warmup: int = 0):
+# `tk` makes tiles span 128 bytes along K: 64 elements for 2-byte types, 32 for float32 (TF32)
+def run(data, *, tm: int = 128, tn: int = 128, tk: int = None, nruns: int = 1, warmup: int = 0):
     """Run matmul kernel with timing."""
     A, B, C = data["A"], data["B"], data["C"]
+    if tk is None:
+        tk = 32 if A.dtype == np.float32 else 64
     M, N = data["M"], data["N"]
 
     grid_m = ceil(M / tm)
