@@ -13,6 +13,8 @@ releases](https://github.com/JuliaGPU/cuTile.jl/releases).
 - Added support for `Float8_E5M3FNU` from Microfloats.jl, an unsigned 8-bit
   float used as the block scale of FP4 `ct.muladd_scaled`
   ([#334](https://github.com/JuliaGPU/cuTile.jl/pull/334)).
+- Added a fused GEMM example: `act.(A * B .+ bias')` in one kernel, with the
+  activation passed as an ordinary Julia function.
 
 *Minor changes*:
 
