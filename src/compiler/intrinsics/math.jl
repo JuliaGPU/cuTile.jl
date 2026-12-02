@@ -57,7 +57,7 @@ active `@fpmode` scope supplies `flush_to_zero`.
 @intrinsic exp2(x::Tile{<:AbstractFloat})
 tfunc(𝕃, ::typeof(Intrinsics.exp2), @nospecialize(x)) = CC.widenconst(x)
 function emit_intrinsic!(ctx::CGCtx, ::typeof(Intrinsics.exp2), args)
-    flush_to_zero = current_fpmode(ctx).flush_to_zero
+    flush_to_zero = fpmode_operand(args).flush_to_zero
     emit_unop!(ctx, args, encode_Exp2Op!; flush_to_zero)
 end
 
@@ -66,7 +66,10 @@ end
 
 Element-wise natural exponential (`e^x`); lowers to `cuda_tile.exp`.
 
-Also invocable with a scalar, promoted to a 0-D tile before codegen.
+Also invocable with a scalar, promoted to a 0-D tile before codegen. An
+`@fpmode` scope with `rounding_mode=Rounding.Approx` selects the approximate
+`exp` for `Float32` on Tile IR v13.3+; other rounding modes, element types and
+bytecode versions use the full-precision one.
 """
 @intrinsic exp(x::AbstractFloat)
 @intrinsic exp(x::Tile{<:AbstractFloat})
@@ -77,7 +80,13 @@ function emit_intrinsic!(ctx::CGCtx, ::typeof(Intrinsics.exp), args)
     source = emit_value!(ctx, args[1])
     source === nothing && throw(IRError("Cannot resolve operand for exp()"))
 
-    result = encode_ExpOp!(cb, source.type_id, source.v)
+    # `exp` only computes in full precision or approximately, so other modes,
+    # like an unavailable approximation, fall back to full precision.
+    approx = fpmode_operand(args).rounding_mode === RoundingMode.Approx &&
+             eltype(CC.widenconst(source.jltype)) === Float32 &&
+             bytecode_version(ctx) >= v"13.3"
+    result = encode_ExpOp!(cb, source.type_id, source.v;
+                           rounding_mode=approx ? RoundingMode.Approx : RoundingMode.Full)
 
     CGVal(result, source.type_id, source.jltype)
 end
@@ -122,7 +131,7 @@ function emit_intrinsic!(ctx::CGCtx, ::typeof(Intrinsics.fma), args)
     # broadcast function, where the literal addend is 0-D)
     a, b, c = broadcast_match_shapes!(cb, ctx.tt, a, b, c)
 
-    result_v = encode_FmaOp!(cb, a.type_id, a.v, b.v, c.v; fpmode_kwargs(ctx)...)
+    result_v = encode_FmaOp!(cb, a.type_id, a.v, b.v, c.v; fpmode_kwargs(fpmode_operand(args))...)
 
     CGVal(result_v, a.type_id, a.jltype)
 end
@@ -170,7 +179,7 @@ function emit_intrinsic!(ctx::CGCtx, ::typeof(Intrinsics.log), args)
 end
 
 """
-    Intrinsics.maxf(x::Tile{T}, y::Tile{T}) -> Tile{T}  where {T<:AbstractFloat}
+    Intrinsics.maxf(x::Tile{T}, y::Tile{T}, propagate_nan::Bool) -> Tile{T}  where {T<:AbstractFloat}
 
 Element-wise floating-point maximum; lowers to `cuda_tile.maxf`.
 
@@ -178,20 +187,18 @@ Also invocable with scalars, promoted to 0-D tiles before codegen. The
 active `@fpmode` scope supplies `flush_to_zero`. Mismatched-shape operands
 are broadcast to a common shape.
 """
-@intrinsic maxf(x::T, y::T, propagate_nan::Bool=false) where {T<:AbstractFloat}
-@intrinsic maxf(x::Tile{T}, y::Tile{T}, propagate_nan::Bool=false) where {T<:AbstractFloat}
+@intrinsic maxf(x::T, y::T, propagate_nan::Bool) where {T<:AbstractFloat}
+@intrinsic maxf(x::Tile{T}, y::Tile{T}, propagate_nan::Bool) where {T<:AbstractFloat}
 tfunc(𝕃, ::typeof(Intrinsics.maxf), @nospecialize(x), @nospecialize(y),
-      @nospecialize(rest...)) = CC.widenconst(x)
+      @nospecialize(propagate_nan)) = CC.widenconst(x)
 function emit_intrinsic!(ctx::CGCtx, ::typeof(Intrinsics.maxf), args)
-    flush_to_zero = current_fpmode(ctx).flush_to_zero
-    propagate_nan = length(args) >= 3 ?
-        (@something get_constant(ctx, args[3]) throw(IRError("maxf: propagate_nan must be a compile-time constant"))) :
-        false
+    flush_to_zero = fpmode_operand(args).flush_to_zero
+    propagate_nan = @something get_constant(ctx, args[3]) throw(IRError("maxf: propagate_nan must be a compile-time constant"))
     emit_binop!(ctx, args, encode_MaxFOp!; flush_to_zero, propagate_nan)
 end
 
 """
-    Intrinsics.minf(x::Tile{T}, y::Tile{T}) -> Tile{T}  where {T<:AbstractFloat}
+    Intrinsics.minf(x::Tile{T}, y::Tile{T}, propagate_nan::Bool) -> Tile{T}  where {T<:AbstractFloat}
 
 Element-wise floating-point minimum; lowers to `cuda_tile.minf`.
 
@@ -199,15 +206,13 @@ Also invocable with scalars, promoted to 0-D tiles before codegen. The
 active `@fpmode` scope supplies `flush_to_zero`. Mismatched-shape operands
 are broadcast to a common shape.
 """
-@intrinsic minf(x::T, y::T, propagate_nan::Bool=false) where {T<:AbstractFloat}
-@intrinsic minf(x::Tile{T}, y::Tile{T}, propagate_nan::Bool=false) where {T<:AbstractFloat}
+@intrinsic minf(x::T, y::T, propagate_nan::Bool) where {T<:AbstractFloat}
+@intrinsic minf(x::Tile{T}, y::Tile{T}, propagate_nan::Bool) where {T<:AbstractFloat}
 tfunc(𝕃, ::typeof(Intrinsics.minf), @nospecialize(x), @nospecialize(y),
-      @nospecialize(rest...)) = CC.widenconst(x)
+      @nospecialize(propagate_nan)) = CC.widenconst(x)
 function emit_intrinsic!(ctx::CGCtx, ::typeof(Intrinsics.minf), args)
-    flush_to_zero = current_fpmode(ctx).flush_to_zero
-    propagate_nan = length(args) >= 3 ?
-        (@something get_constant(ctx, args[3]) throw(IRError("minf: propagate_nan must be a compile-time constant"))) :
-        false
+    flush_to_zero = fpmode_operand(args).flush_to_zero
+    propagate_nan = @something get_constant(ctx, args[3]) throw(IRError("minf: propagate_nan must be a compile-time constant"))
     emit_binop!(ctx, args, encode_MinFOp!; flush_to_zero, propagate_nan)
 end
 
@@ -316,7 +321,7 @@ active `@fpmode` scope supplies `flush_to_zero`.
 @intrinsic rsqrt(x::Tile{<:AbstractFloat})
 tfunc(𝕃, ::typeof(Intrinsics.rsqrt), @nospecialize(x)) = CC.widenconst(x)
 function emit_intrinsic!(ctx::CGCtx, ::typeof(Intrinsics.rsqrt), args)
-    flush_to_zero = current_fpmode(ctx).flush_to_zero
+    flush_to_zero = fpmode_operand(args).flush_to_zero
     emit_unop!(ctx, args, encode_RSqrtOp!; flush_to_zero)
 end
 
@@ -361,7 +366,7 @@ attributes.
 @intrinsic sqrt(x::Tile{<:AbstractFloat})
 tfunc(𝕃, ::typeof(Intrinsics.sqrt), @nospecialize(x)) = CC.widenconst(x)
 function emit_intrinsic!(ctx::CGCtx, ::typeof(Intrinsics.sqrt), args)
-    emit_unop!(ctx, args, encode_SqrtOp!; fpmode_kwargs(ctx)...)
+    emit_unop!(ctx, args, encode_SqrtOp!; fpmode_kwargs(fpmode_operand(args))...)
 end
 
 """
@@ -391,12 +396,5 @@ to `cuda_tile.tanh`; earlier bytecode versions ignore the attribute.
 @intrinsic tanh(x::Tile{<:AbstractFloat})
 tfunc(𝕃, ::typeof(Intrinsics.tanh), @nospecialize(x)) = CC.widenconst(x)
 function emit_intrinsic!(ctx::CGCtx, ::typeof(Intrinsics.tanh), args)
-    # `tanh` only honours `rounding_mode` (no flush_to_zero), so reuse the
-    # generic fpmode kwargs and let the encoder ignore unsupported keys.
-    mode = current_fpmode(ctx)
-    if mode.rounding_mode !== nothing
-        emit_unop!(ctx, args, encode_TanHOp!; rounding_mode=mode.rounding_mode)
-    else
-        emit_unop!(ctx, args, encode_TanHOp!)
-    end
+    emit_unop!(ctx, args, encode_TanHOp!; fpmode_kwargs(fpmode_operand(args))...)
 end

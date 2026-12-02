@@ -34,14 +34,21 @@ function broadcast_match_shapes!(cb, tt, a::CGVal, b::CGVal, c::CGVal)
     return (a, b, c)
 end
 
-# Build rounding_mode/flush_to_zero kwargs from the active @fpmode scope.
-function fpmode_kwargs(ctx::CGCtx)
-    mode = current_fpmode(ctx)
+# The `FPMode` that `resolve_fpmodes!` appended to a floating-point operation.
+fpmode_operand(args) = args[end]::FPMode
+
+# Encoder kwargs for an `FPMode`.
+function fpmode_kwargs(mode::FPMode)
     kwargs = NamedTuple()
     mode.rounding_mode !== nothing && (kwargs = (; kwargs..., rounding_mode=mode.rounding_mode))
     mode.flush_to_zero && (kwargs = (; kwargs..., flush_to_zero=true))
     kwargs
 end
+
+# Constant-fold a floating-point operation, only in the default mode: the host
+# rounds to nearest even and keeps subnormals.
+fold_fp(ctx::CGCtx, op, args) =
+    fpmode_operand(args) == FPMode() ? try_const_fold(ctx, op, view_first2(args)) : nothing
 
 # Constant-fold scalar operations at codegen time.
 # Returns a CGVal if all operands are compile-time constants and `op` is
@@ -484,7 +491,7 @@ attributes. Mismatched-shape operands are broadcast to a common shape.
 @intrinsic addf(a::Tile{T}, b::Tile{T}) where {T<:AbstractFloat}
 tfunc(𝕃, ::typeof(Intrinsics.addf), @nospecialize(x), @nospecialize(y)) = CC.widenconst(x)
 function emit_intrinsic!(ctx::CGCtx, ::typeof(Intrinsics.addf), args)
-    @something try_const_fold(ctx, +, args) emit_binop!(ctx, args, encode_AddFOp!; fpmode_kwargs(ctx)...)
+    @something fold_fp(ctx, +, args) emit_binop!(ctx, args, encode_AddFOp!; fpmode_kwargs(fpmode_operand(args))...)
 end
 
 """
@@ -558,7 +565,7 @@ attributes. Mismatched-shape operands are broadcast to a common shape.
 @intrinsic divf(a::Tile{T}, b::Tile{T}) where {T<:AbstractFloat}
 tfunc(𝕃, ::typeof(Intrinsics.divf), @nospecialize(x), @nospecialize(y)) = CC.widenconst(x)
 function emit_intrinsic!(ctx::CGCtx, ::typeof(Intrinsics.divf), args)
-    @something try_const_fold(ctx, /, args) emit_binop!(ctx, args, encode_DivFOp!; fpmode_kwargs(ctx)...)
+    @something fold_fp(ctx, /, args) emit_binop!(ctx, args, encode_DivFOp!; fpmode_kwargs(fpmode_operand(args))...)
 end
 
 """
@@ -574,7 +581,7 @@ attributes. Mismatched-shape operands are broadcast to a common shape.
 @intrinsic mulf(a::Tile{T}, b::Tile{T}) where {T<:AbstractFloat}
 tfunc(𝕃, ::typeof(Intrinsics.mulf), @nospecialize(x), @nospecialize(y)) = CC.widenconst(x)
 function emit_intrinsic!(ctx::CGCtx, ::typeof(Intrinsics.mulf), args)
-    @something try_const_fold(ctx, *, args) emit_binop!(ctx, args, encode_MulFOp!; fpmode_kwargs(ctx)...)
+    @something fold_fp(ctx, *, args) emit_binop!(ctx, args, encode_MulFOp!; fpmode_kwargs(fpmode_operand(args))...)
 end
 
 """
@@ -604,7 +611,7 @@ attributes. Mismatched-shape operands are broadcast to a common shape.
 @intrinsic subf(a::Tile{T}, b::Tile{T}) where {T<:AbstractFloat}
 tfunc(𝕃, ::typeof(Intrinsics.subf), @nospecialize(x), @nospecialize(y)) = CC.widenconst(x)
 function emit_intrinsic!(ctx::CGCtx, ::typeof(Intrinsics.subf), args)
-    @something try_const_fold(ctx, -, args) emit_binop!(ctx, args, encode_SubFOp!; fpmode_kwargs(ctx)...)
+    @something fold_fp(ctx, -, args) emit_binop!(ctx, args, encode_SubFOp!; fpmode_kwargs(fpmode_operand(args))...)
 end
 
 

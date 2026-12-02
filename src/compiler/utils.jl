@@ -247,13 +247,16 @@ tile_shape(tv::CGVal) = RowMajorShape(extract_tile_shape(tv.jltype))
 """
     FPMode
 
-Active floating-point mode within an `@fpmode` scope. Tracks rounding mode
-and flush-to-zero settings that apply to FP operations during codegen.
+Rounding mode and flush-to-zero setting of a floating-point operation, as set
+by the `@fpmode` scope it is in. `resolve_fpmodes!` appends it to each
+operation as a literal operand. A `nothing` rounding mode is the operation's
+default.
 """
 struct FPMode
     rounding_mode::Union{RoundingMode.T, Nothing}
     flush_to_zero::Bool
 end
+FPMode() = FPMode(nothing, false)
 
 #=============================================================================
  CGCtx: Compilation context
@@ -307,9 +310,6 @@ mutable struct CGCtx
 
     # Compilation cache (needed for combiner compilation)
     cache::CacheView
-
-    # Active floating-point mode stack (pushed/popped by @fpmode via fpmode_begin/end)
-    fpmode_stack::Vector{FPMode}
 
     # Debug info emitter (DebugInfoEmitter or nothing)
     debug_emitter::Any
@@ -383,7 +383,6 @@ function CGCtx(; cb::CodeBuilder, sci::StructuredIRCode,
         type_cache,
         sm_arch,
         cache,
-        FPMode[],                        # fpmode_stack
         debug_emitter,
         linkage_name,
         nothing,                         # divby_info  — set by run_passes!
@@ -399,16 +398,6 @@ end
 
 bytecode_version(ctx::CGCtx) = bytecode_version(ctx.tt)
 
-"""
-    current_fpmode(ctx::CGCtx) -> FPMode
-
-Return the active floating-point mode, or a default (no rounding, no FTZ)
-if no `@fpmode` scope is active.
-"""
-function current_fpmode(ctx::CGCtx)
-    isempty(ctx.fpmode_stack) && return FPMode(nothing, false)
-    return ctx.fpmode_stack[end]
-end
 
 
 #=============================================================================

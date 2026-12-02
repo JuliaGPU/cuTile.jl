@@ -2311,15 +2311,18 @@ end
 
 Set the floating-point mode for all FP operations in the block, including those
 inside inlined function calls. Nested `@fpmode` blocks inherit unspecified
-fields from the outer scope.
+fields from the outer scope. The settings must be compile-time constants, such
+as literals or `Constant` kernel arguments.
 
 The mode is advisory: it is passed only to operations that take a rounding mode
 or flush-to-zero setting, and the others ignore it without error. Element-wise
 `+`, binary `-`, `*`, `/`, `fma` and `sqrt` take both settings, `tanh` the
-rounding mode (Tile IR v13.2+), and `exp2`, `rsqrt`, `max` and `min`
-flush-to-zero. Which values are accepted depends on the operation and the
-element type; for example, flush-to-zero generally requires `Float32`, and only
-a few `Float32` operations such as `/` accept `Rounding.Approx`.
+rounding mode (Tile IR v13.2+), `exp` only `Rounding.Approx` (`Float32`, Tile
+IR v13.3+), and `exp2`, `rsqrt`, `max` and `min` flush-to-zero. Which values
+are accepted depends on the operation and the element type; for example,
+flush-to-zero generally requires `Float32`, and only a few `Float32` operations
+such as `/` accept `Rounding.Approx`. Reductions and scans (`sum`, `maximum`,
+`accumulate`, `reduce`, ...) apply the mode to their combiner.
 
 Matrix multiplication (`muladd` and `*` on matrix tiles) takes neither setting,
 as Tile IR's `mmaf` has none. Where a matrix product needs a directed rounding

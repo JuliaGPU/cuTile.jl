@@ -150,20 +150,24 @@ without any, no toolchain or device is needed.
 """
 function code_structured(job::TileJob; optimize::Bool=true)
     ir, rettype = emit_julia(job)
-    code_structured(ir, rettype; optimize, job.config.alias_groups)
+    code_structured(ir, rettype; optimize, job.config.alias_groups,
+                    const_argtypes=const_argtypes_vector(job))
 end
 function code_structured(@nospecialize(f), @nospecialize(argtypes);
                          world::UInt=Base.get_world_counter(), optimize::Bool=true, kwargs...)
     isempty(kwargs) || return code_structured(tile_job(f, argtypes; world, kwargs...); optimize)
     ir, rettype = emit_julia(f, argtypes; world)
-    code_structured(ir, rettype; optimize)
+    _, const_argtypes = unwrap_argtypes(f, Base.to_tuple_type(argtypes))
+    code_structured(ir, rettype; optimize,
+                    const_argtypes=const_argtypes === nothing ? nothing : collect(Any, const_argtypes))
 end
 function code_structured(ir::CC.IRCode, rettype; optimize::Bool=true,
-                         alias_groups::AliasGroups=())
+                         alias_groups::AliasGroups=(),
+                         const_argtypes::Union{Vector{Any}, Nothing}=nothing)
     sci, rettype, _ = emit_structured(ir, rettype)
     if optimize
         sci = copy(sci)
-        run_passes!(sci; alias_groups)
+        run_passes!(sci; alias_groups, const_argtypes)
     end
     [sci => rettype]
 end

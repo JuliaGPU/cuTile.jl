@@ -8,8 +8,8 @@
 #
 # Usage:
 #   rules = RewriteRule[
-#       @rewrite Intrinsics.addf(one_use(Intrinsics.mulf(~x, ~y)), ~z) =>
-#               Intrinsics.fma(~x, ~y, ~z)
+#       @rewrite Intrinsics.addf(one_use(Intrinsics.mulf(~x, ~y, ~m)), ~z, ~m) =>
+#               Intrinsics.fma(~x, ~y, ~z, ~m)
 #       @rewrite Core.Intrinsics.slt_int(~x, ~y) =>
 #               Intrinsics.cmpi(~x, ~y, $(ComparisonPredicate.LessThan), $(Signedness.Signed))
 #   ]
