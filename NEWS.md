@@ -34,6 +34,10 @@ releases](https://github.com/JuliaGPU/cuTile.jl/releases).
   record searches the space first and saves the winner. Records are found by
   the code the launch compiles to, are kept per package, and can be shipped
   with a package.
+- The matmul, batched matmul, fused GEMM, FMHA, MoE and layer-norm examples
+  choose their tile sizes and hints with `ct.@tuned`, and ship tuning records
+  for the RTX 5080; `examples/benchmarks.jl --search` tunes the launches that
+  have no applicable record.
 
 *Minor changes*:
 

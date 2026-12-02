@@ -1,0 +1,335 @@
+capability = "12.0.0"
+config = "(tm = 128, tn = 128, tk = 64, occupancy = 2)"
+cutile = "1.1.0"
+date = "2026-12-02T19:05:51"
+default_time = 0.000709241
+device = "NVIDIA GeForce RTX 5080"
+index = 1
+kernels = "fused_gemm_kernel"
+tileiras = "13.5.37"
+time = 0.000709241
+
+[[trials]]
+config = "(tm = 128, tn = 128, tk = 64, occupancy = 2)"
+samples = 10
+time = 0.000709241
+[[trials]]
+config = "(tm = 64, tn = 128, tk = 64, occupancy = 2)"
+samples = 10
+time = 0.000777007
+[[trials]]
+config = "(tm = 256, tn = 128, tk = 64, occupancy = 2)"
+samples = 3
+time = 0.001182593
+[[trials]]
+config = "(tm = 128, tn = 64, tk = 64, occupancy = 2)"
+samples = 10
+time = 0.000748484
+[[trials]]
+config = "(tm = 64, tn = 64, tk = 64, occupancy = 2)"
+samples = 10
+time = 0.00077269
+[[trials]]
+config = "(tm = 256, tn = 64, tk = 64, occupancy = 2)"
+samples = 10
+time = 0.000825698
+[[trials]]
+config = "(tm = 128, tn = 256, tk = 64, occupancy = 2)"
+samples = 3
+time = 0.00124003
+[[trials]]
+config = "(tm = 64, tn = 256, tk = 64, occupancy = 2)"
+samples = 10
+time = 0.000766868
+[[trials]]
+config = "(tm = 256, tn = 256, tk = 64, occupancy = 2)"
+samples = 1
+time = 0.005899158
+[[trials]]
+config = "(tm = 128, tn = 128, tk = 32, occupancy = 2)"
+samples = 10
+time = 0.000740249
+[[trials]]
+config = "(tm = 64, tn = 128, tk = 32, occupancy = 2)"
+samples = 10
+time = 0.000775845
+[[trials]]
+config = "(tm = 256, tn = 128, tk = 32, occupancy = 2)"
+samples = 1
+time = 0.002436648
+[[trials]]
+config = "(tm = 128, tn = 64, tk = 32, occupancy = 2)"
+samples = 10
+time = 0.000737063
+[[trials]]
+config = "(tm = 64, tn = 64, tk = 32, occupancy = 2)"
+samples = 3
+time = 0.000897832
+[[trials]]
+config = "(tm = 256, tn = 64, tk = 32, occupancy = 2)"
+samples = 10
+time = 0.000733015
+[[trials]]
+config = "(tm = 128, tn = 256, tk = 32, occupancy = 2)"
+samples = 1
+time = 0.002241255
+[[trials]]
+config = "(tm = 64, tn = 256, tk = 32, occupancy = 2)"
+samples = 10
+time = 0.000742723
+[[trials]]
+config = "(tm = 256, tn = 256, tk = 32, occupancy = 2)"
+samples = 1
+time = 0.008690888
+[[trials]]
+config = "(tm = 128, tn = 128, tk = 16, occupancy = 2)"
+samples = 10
+time = 0.000732163
+[[trials]]
+config = "(tm = 64, tn = 128, tk = 16, occupancy = 2)"
+samples = 10
+time = 0.000850935
+[[trials]]
+config = "(tm = 256, tn = 128, tk = 16, occupancy = 2)"
+samples = 1
+time = 0.003869226
+[[trials]]
+config = "(tm = 128, tn = 64, tk = 16, occupancy = 2)"
+samples = 10
+time = 0.000750488
+[[trials]]
+config = "(tm = 64, tn = 64, tk = 16, occupancy = 2)"
+samples = 3
+time = 0.000931115
+[[trials]]
+config = "(tm = 256, tn = 64, tk = 16, occupancy = 2)"
+samples = 10
+time = 0.000715683
+[[trials]]
+config = "(tm = 128, tn = 256, tk = 16, occupancy = 2)"
+samples = 1
+time = 0.003212985
+[[trials]]
+config = "(tm = 64, tn = 256, tk = 16, occupancy = 2)"
+samples = 10
+time = 0.000771968
+[[trials]]
+config = "(tm = 256, tn = 256, tk = 16, occupancy = 2)"
+samples = 1
+time = 0.012975138
+[[trials]]
+config = "(tm = 128, tn = 128, tk = 64, occupancy = 1)"
+samples = 10
+time = 0.000810129
+[[trials]]
+config = "(tm = 64, tn = 128, tk = 64, occupancy = 1)"
+samples = 10
+time = 0.000854682
+[[trials]]
+config = "(tm = 256, tn = 128, tk = 64, occupancy = 1)"
+samples = 3
+time = 0.001002808
+[[trials]]
+config = "(tm = 128, tn = 64, tk = 64, occupancy = 1)"
+samples = 3
+time = 0.000953246
+[[trials]]
+config = "(tm = 64, tn = 64, tk = 64, occupancy = 1)"
+samples = 3
+time = 0.001040508
+[[trials]]
+config = "(tm = 256, tn = 64, tk = 64, occupancy = 1)"
+samples = 3
+time = 0.000969355
+[[trials]]
+config = "(tm = 128, tn = 256, tk = 64, occupancy = 1)"
+samples = 3
+time = 0.001401781
+[[trials]]
+config = "(tm = 64, tn = 256, tk = 64, occupancy = 1)"
+samples = 3
+time = 0.000943478
+[[trials]]
+config = "(tm = 256, tn = 256, tk = 64, occupancy = 1)"
+samples = 1
+time = 0.002870667
+[[trials]]
+config = "(tm = 128, tn = 128, tk = 32, occupancy = 1)"
+samples = 10
+time = 0.000820158
+[[trials]]
+config = "(tm = 64, tn = 128, tk = 32, occupancy = 1)"
+samples = 3
+time = 0.000979094
+[[trials]]
+config = "(tm = 256, tn = 128, tk = 32, occupancy = 1)"
+samples = 10
+time = 0.000838101
+[[trials]]
+config = "(tm = 128, tn = 64, tk = 32, occupancy = 1)"
+samples = 3
+time = 0.000970588
+[[trials]]
+config = "(tm = 64, tn = 64, tk = 32, occupancy = 1)"
+samples = 3
+time = 0.001109036
+[[trials]]
+config = "(tm = 256, tn = 64, tk = 32, occupancy = 1)"
+samples = 3
+time = 0.000904435
+[[trials]]
+config = "(tm = 128, tn = 256, tk = 32, occupancy = 1)"
+samples = 1
+time = 0.001720965
+[[trials]]
+config = "(tm = 64, tn = 256, tk = 32, occupancy = 1)"
+samples = 3
+time = 0.000918852
+[[trials]]
+config = "(tm = 256, tn = 256, tk = 32, occupancy = 1)"
+samples = 1
+time = 0.003950368
+[[trials]]
+config = "(tm = 128, tn = 128, tk = 16, occupancy = 1)"
+samples = 10
+time = 0.000832892
+[[trials]]
+config = "(tm = 64, tn = 128, tk = 16, occupancy = 1)"
+samples = 3
+time = 0.001133651
+[[trials]]
+config = "(tm = 256, tn = 128, tk = 16, occupancy = 1)"
+samples = 10
+time = 0.00082692
+[[trials]]
+config = "(tm = 128, tn = 64, tk = 16, occupancy = 1)"
+samples = 3
+time = 0.001039436
+[[trials]]
+config = "(tm = 64, tn = 64, tk = 16, occupancy = 1)"
+samples = 3
+time = 0.001308868
+[[trials]]
+config = "(tm = 256, tn = 64, tk = 16, occupancy = 1)"
+samples = 3
+time = 0.000938037
+[[trials]]
+config = "(tm = 128, tn = 256, tk = 16, occupancy = 1)"
+samples = 1
+time = 0.002145196
+[[trials]]
+config = "(tm = 64, tn = 256, tk = 16, occupancy = 1)"
+samples = 3
+time = 0.000950601
+[[trials]]
+config = "(tm = 256, tn = 256, tk = 16, occupancy = 1)"
+samples = 1
+time = 0.00650165
+[[trials]]
+config = "(tm = 128, tn = 128, tk = 64, occupancy = 4)"
+samples = 1
+time = 0.002294945
+[[trials]]
+config = "(tm = 64, tn = 128, tk = 64, occupancy = 4)"
+samples = 3
+time = 0.000951702
+[[trials]]
+config = "(tm = 256, tn = 128, tk = 64, occupancy = 4)"
+samples = 1
+time = 0.009360185
+[[trials]]
+config = "(tm = 128, tn = 64, tk = 64, occupancy = 4)"
+samples = 3
+time = 0.001151104
+[[trials]]
+config = "(tm = 64, tn = 64, tk = 64, occupancy = 4)"
+samples = 3
+time = 0.00109511
+[[trials]]
+config = "(tm = 256, tn = 64, tk = 64, occupancy = 4)"
+samples = 1
+time = 0.006050661
+[[trials]]
+config = "(tm = 128, tn = 256, tk = 64, occupancy = 4)"
+samples = 1
+time = 0.005828015
+[[trials]]
+config = "(tm = 64, tn = 256, tk = 64, occupancy = 4)"
+samples = 1
+time = 0.001992852
+[[trials]]
+config = "(tm = 256, tn = 256, tk = 64, occupancy = 4)"
+samples = 1
+time = 0.015710293
+[[trials]]
+config = "(tm = 128, tn = 128, tk = 32, occupancy = 4)"
+samples = 1
+time = 0.002974881
+[[trials]]
+config = "(tm = 64, tn = 128, tk = 32, occupancy = 4)"
+samples = 10
+time = 0.000737353
+[[trials]]
+config = "(tm = 256, tn = 128, tk = 32, occupancy = 4)"
+samples = 1
+time = 0.009555909
+[[trials]]
+config = "(tm = 128, tn = 64, tk = 32, occupancy = 4)"
+samples = 3
+time = 0.000910456
+[[trials]]
+config = "(tm = 64, tn = 64, tk = 32, occupancy = 4)"
+samples = 10
+time = 0.00072996
+[[trials]]
+config = "(tm = 256, tn = 64, tk = 32, occupancy = 4)"
+samples = 1
+time = 0.005589721
+[[trials]]
+config = "(tm = 128, tn = 256, tk = 32, occupancy = 4)"
+samples = 1
+time = 0.00812293
+[[trials]]
+config = "(tm = 64, tn = 256, tk = 32, occupancy = 4)"
+samples = 1
+time = 0.00359688
+[[trials]]
+config = "(tm = 256, tn = 256, tk = 32, occupancy = 4)"
+samples = 1
+time = 0.023516443
+[[trials]]
+config = "(tm = 128, tn = 128, tk = 16, occupancy = 4)"
+samples = 1
+time = 0.007189391
+[[trials]]
+config = "(tm = 64, tn = 128, tk = 16, occupancy = 4)"
+samples = 1
+time = 0.002091085
+[[trials]]
+config = "(tm = 256, tn = 128, tk = 16, occupancy = 4)"
+samples = 1
+time = 0.017836844
+[[trials]]
+config = "(tm = 128, tn = 64, tk = 16, occupancy = 4)"
+samples = 10
+time = 0.000811302
+[[trials]]
+config = "(tm = 64, tn = 64, tk = 16, occupancy = 4)"
+samples = 3
+time = 0.000912359
+[[trials]]
+config = "(tm = 256, tn = 64, tk = 16, occupancy = 4)"
+samples = 1
+time = 0.007569239
+[[trials]]
+config = "(tm = 128, tn = 256, tk = 16, occupancy = 4)"
+samples = 1
+time = 0.017033107
+[[trials]]
+config = "(tm = 64, tn = 256, tk = 16, occupancy = 4)"
+samples = 1
+time = 0.005337132
+[[trials]]
+config = "(tm = 256, tn = 256, tk = 16, occupancy = 4)"
+samples = 1
+time = 0.031954801

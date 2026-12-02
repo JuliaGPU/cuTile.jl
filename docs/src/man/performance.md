@@ -31,9 +31,10 @@ compiled in 4.0 s, timed in 3.5 s
       81.12   33.5×        1  tm = 256, tn = 256, tk = 16, occupancy = 4
 ```
 
-This is the `Float32` matmul example at 4096³ on an RTX 5080, with the kernels already
-in the disk cache; compiling all 81 from scratch took 10–20 s. The first configuration
-of the space, which the example uses by default, came 10th at 1.03×.
+This is the kernel of the `Float32` matmul example at 4096³ on an RTX 5080, with the
+kernels already in the disk cache; compiling all 81 from scratch took 10–20 s. The
+first configuration of the space, the example's hand-picked default, came 10th at
+1.03×.
 
 A field can also hold several compiler hints at once, as a `NamedTuple` that is splatted
 into `@cuda`. An empty one leaves the kernel's own `@compiler_options` in effect:
@@ -235,6 +236,18 @@ Records made on a GPU with the same name come first, then those from other GPUs;
 each, the store comes before the shipped records, so that a user's own search takes
 precedence. As the search space is part of what identifies a record, changing it, even
 only the order of its values, also takes new records.
+
+The examples in the repository work this way. Their launches are tuned, with records for
+an RTX 5080 in `examples/tuning`, and their `run` functions take `search=true`, which
+the benchmark runner passes when asked:
+
+```bash
+julia --project=examples examples/benchmarks.jl --search matmul fmha
+```
+
+This searches the launches that have no applicable record, as on a GPU of another
+compute capability, keeps the new records in the global scratch space (see
+`ct.tuning_store(Main)`), and reports the times with them.
 
 
 ## Kernel configuration
