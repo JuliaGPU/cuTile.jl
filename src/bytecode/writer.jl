@@ -239,8 +239,17 @@ function with_region(f::Function, cb::CodeBuilder, arg_type_ids::Vector{TypeId})
     cb.buf = UInt8[]
     cb.num_ops = 0
 
-    # Execute the callback to populate the block
-    f(block_args)
+    # Execute the callback to populate the block. If it throws, e.g. for a
+    # kernel diagnostic, emission resumes in the parent block; the output is
+    # discarded then, but the builder has to be back in the parent's state.
+    try
+        f(block_args)
+    catch
+        cb.buf = parent_buf
+        cb.num_ops = parent_num_ops
+        cb.next_value_id = parent_next_value_id
+        rethrow()
+    end
 
     # Capture block body
     block_body = cb.buf

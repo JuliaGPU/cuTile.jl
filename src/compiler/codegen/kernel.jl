@@ -395,8 +395,17 @@ function emit_subprogram!(ctx::CGCtx, func, arg_types::Vector,
     end
     sci, _, _ = emit_structured(emit_julia(ctx.cache, mi)...)
 
-    # 2b. Run the pass pipeline on subprogram IR
-    sub_divby, sub_bounds = run_passes!(sci; fpmode)
+    # 2b. Run the pass pipeline on subprogram IR. Its diagnostics (an invalid
+    # `@fpmode` setting) join the kernel's, and the statement compiling the
+    # subprogram is poisoned without a diagnostic of its own.
+    sub_divby, sub_bounds = try
+        run_passes!(sci; fpmode)
+    catch e
+        e isa CodegenErrors || rethrow()
+        append!(ctx.errors, e.errors)
+        ctx.touched_poison = true
+        throw(IRError("subprogram failed to compile"))
+    end
 
     # 3. Create sub-context
     sub_ctx = CGCtx(; cb=ctx.cb, sci,

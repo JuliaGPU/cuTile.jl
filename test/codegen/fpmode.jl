@@ -660,6 +660,28 @@ end
         return
     end
 
+    # ... reported along with the kernel's other errors
+    err = try
+        code_tiled(Tuple{TA}) do a
+            t = ct.load(a, 1, (16,))
+            u = t .÷ t
+            r = reduce(t; dims=1, init=0f0) do x, y
+                ct.@fpmode flush_to_zero=(x > y) begin
+                    x + y
+                end
+            end
+            ct.store(a, 1, u .+ r)
+            return
+        end
+    catch err
+        err
+    end
+    @test err isa cuTile.CodegenErrors
+    msg = sprint(showerror, err)
+    @test occursin("2 errors", msg)
+    @test occursin("Unsupported function call", msg)
+    @test occursin("`@fpmode` settings must be compile-time constants", msg)
+
     @test_throws "invalid `@fpmode` setting" code_tiled(Tuple{TA}) do a
         t = ct.load(a, 1, (16,))
         r = ct.@fpmode flush_to_zero=1 begin
