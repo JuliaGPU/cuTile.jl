@@ -160,3 +160,15 @@ end
     @test_throws "v13.3+" cuTile.encode_MakeStridedViewOp!(
         make_builder(v"13.2"), cuTile.TypeId(5), cuTile.Value(2))
 end
+
+@testset "Signed varint encoding" begin
+    enc(x) = cuTile.encode_signed_varint!(UInt8[], x)
+    @test enc(0) == UInt8[0x00]
+    @test enc(-1) == UInt8[0x01]
+    @test enc(1) == UInt8[0x02]
+    # zigzag needs one bit more than the input type has
+    @test enc(typemax(Int64)) == UInt8[0xfe; fill(0xff, 8); 0x01]
+    @test enc(typemin(Int64)) == UInt8[fill(0xff, 9); 0x01]
+    @test enc(typemin(Int64) + 1) == UInt8[0xfd; fill(0xff, 8); 0x01]
+    @test enc(typemax(Int32)) == UInt8[0xfe, 0xff, 0xff, 0xff, 0x0f]
+end
