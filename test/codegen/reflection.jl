@@ -229,42 +229,31 @@ if ct.tileiras_available()
     end
 
     @testset "concurrent cache misses" begin
-        job = ct.tile_job(reflect_vadd, TT3; sm_arch=v"10.0", name="concurrent_vadd")
-        # infer up front, so that every task finds the same results
-        res = ct.cached_results(job)
-        # every lookup is reported to the hook; the compiling task reports it before
-        # publishing the CUBIN, the others after
-        reports, compiles = Threads.Atomic{Int}(0), Threads.Atomic{Int}(0)
-        function count_compiles(j)
-            j == job || return
-            Threads.atomic_add!(reports, 1)
-            if Base.@lock(ct.job_results_lock, res.cubin) === nothing
-                Threads.atomic_add!(compiles, 1)
-            end
-        end
+        # `compile` suspends the first call until resumed
+        res = ct.TileCompilerResults()
+        cubin = UInt8[1]
+        compiles = Threads.Atomic{Int}(0)
         entered, resume = Channel{Nothing}(1), Channel{Nothing}(1)
-        function suspend(j)
-            count_compiles(j)
-            j == job && (put!(entered, nothing); take!(resume))
+        function compile()
+            if Threads.atomic_add!(compiles, 1) == 0
+                put!(entered, nothing)
+                take!(resume)
+            end
+            return cubin
         end
-        compiler = Threads.@spawn GPUCompiler.with_compile_hook(() -> ct.compile_or_lookup(job), suspend)
+        compiler = Threads.@spawn ct.ensure_cubin!(compile, res)
         bind(entered, compiler)
         take!(entered)
         waiters = try
-            # a different configuration can compile while the first is suspended
-            other = ct.tile_job(reflect_vadd, TT3; sm_arch=v"10.0", name="concurrent_other")
-            other_task = Threads.@spawn ct.compile_or_lookup(other)
-            @test timedwait(() -> istaskdone(other_task), 60) === :ok &&
-                  !isempty(fetch(other_task).cubin)
+            # other results compile meanwhile
+            other = Threads.@spawn ct.ensure_cubin!(() -> UInt8[2], ct.TileCompilerResults())
+            @test timedwait(() -> istaskdone(other), 60) === :ok && fetch(other).cubin == [2]
 
-            # misses for the same job wait for the compilation in progress
-            waiters = map(1:4) do _
-                Threads.@spawn GPUCompiler.with_compile_hook(() -> ct.compile_or_lookup(job),
-                                                             count_compiles)
-            end
+            # misses for the same results wait for the compilation in progress
+            waiters = [Threads.@spawn(ct.ensure_cubin!(compile, res)) for _ in 1:4]
             compiled = Base.@lock ct.job_results_lock ct.compiling[res]
             @test timedwait(60) do
-                Base.@lock ct.job_results_lock length(compiled.waitq) == length(waiters)
+                Base.@lock ct.job_results_lock !isempty(compiled)
             end === :ok
             waiters
         finally
@@ -275,44 +264,76 @@ if ct.tileiras_available()
         if finished
             @test fetch(compiler) === res
             @test all(task -> fetch(task) === res, waiters)
-            @test reports[] == 1 + length(waiters)
+            @test res.cubin === cubin
             @test compiles[] == 1
             @test isempty(ct.compiling)
         end
     end
 
     @testset "failed concurrent compilation" begin
-        job = ct.tile_job(reflect_vadd, TT3; sm_arch=v"10.0", name="concurrent_failure")
-        res = ct.cached_results(job)
+        res = ct.TileCompilerResults()
+        attempts = Threads.Atomic{Int}(0)
         entered, resume = Channel{Nothing}(1), Channel{Nothing}(1)
-        function fail(j)
-            j == job || return
-            put!(entered, nothing)
-            take!(resume)
-            error("injected compilation failure")
+        function compile()
+            if Threads.atomic_add!(attempts, 1) == 0
+                put!(entered, nothing)
+                take!(resume)
+                error("injected compilation failure")
+            end
+            return UInt8[1]
         end
-        compiler = Threads.@spawn GPUCompiler.with_compile_hook(() -> ct.compile_or_lookup(job), fail)
+        compiler = Threads.@spawn ct.ensure_cubin!(compile, res)
         bind(entered, compiler)
         take!(entered)
         waiters = try
-            waiters = [Threads.@spawn(ct.compile_or_lookup(job)) for _ in 1:4]
+            waiters = [Threads.@spawn(ct.ensure_cubin!(compile, res)) for _ in 1:4]
             compiled = Base.@lock ct.job_results_lock ct.compiling[res]
             @test timedwait(60) do
-                Base.@lock ct.job_results_lock length(compiled.waitq) == length(waiters)
+                Base.@lock ct.job_results_lock !isempty(compiled)
             end === :ok
             waiters
         finally
             put!(resume, nothing)
         end
-        # the failure wakes the waiters, which compile the job themselves
+        # the failure wakes the waiters, one of which compiles the results again
         finished = timedwait(() -> all(istaskdone, [compiler; waiters]), 60) === :ok
         @test finished
         if finished
             @test_throws "injected compilation failure" fetch(compiler)
             @test all(task -> fetch(task) === res, waiters)
-            @test !isempty(res.cubin)
+            @test attempts[] == 2
             @test isempty(ct.compiling)
         end
+    end
+
+    @testset "concurrent lookups" begin
+        job = ct.tile_job(reflect_vadd, TT3; sm_arch=v"10.0", name="concurrent_vadd")
+        # infer up front, so that every task finds the same results
+        res = ct.cached_results(job)
+        reports = Threads.Atomic{Int}(0)
+        tasks = GPUCompiler.with_compile_hook(j -> j == job && Threads.atomic_add!(reports, 1)) do
+            [Threads.@spawn(ct.compile_or_lookup(job)) for _ in 1:4]
+        end
+        finished = timedwait(() -> all(istaskdone, tasks), 60) === :ok
+        @test finished
+        if finished
+            @test all(task -> fetch(task) === res, tasks)
+            @test !isempty(res.cubin)
+            # every lookup is reported once, including the one that compiled
+            @test reports[] == length(tasks)
+        end
+
+        # the hook runs before the compilation is claimed, so it can look up the job
+        reentrant = ct.tile_job(reflect_vadd, TT3; sm_arch=v"10.0", name="reentrant_vadd")
+        nested = Ref{Any}(nothing)
+        function lookup_again(j)
+            j == reentrant || return
+            nested[] = GPUCompiler.with_compile_hook(() -> ct.compile_or_lookup(j), nothing)
+        end
+        task = Threads.@spawn GPUCompiler.with_compile_hook(() -> ct.compile_or_lookup(reentrant),
+                                                            lookup_again)
+        @test timedwait(() -> istaskdone(task), 60) === :ok
+        @test istaskdone(task) && fetch(task) === nested[] && !isempty(nested[].cubin)
     end
 end
 

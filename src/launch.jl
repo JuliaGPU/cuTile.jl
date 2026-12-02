@@ -616,7 +616,7 @@ end
 # Compilation and module loading run outside the lock.
 const job_results_lock = ReentrantLock()
 
-# Results whose job is being compiled, see `compile_or_lookup`. Kept out of
+# Results whose CUBIN is being compiled, see `ensure_cubin!`. Kept out of
 # `TileCompilerResults`, which is serialized into package images.
 const compiling = IdDict{TileCompilerResults,Threads.Condition}()
 
@@ -652,27 +652,36 @@ function compile_or_lookup(job::TileJob)
     # may find another one (e.g. once a package image dropped this one's source).
     ci = infer(job)
     res = cached_results(job, ci)
+    # Report before claiming the compilation, which other lookups of this job wait
+    # for: the hook may look up the job itself.
+    GPUCompiler.run_compile_hook(job)
+    return ensure_cubin!(res) do
+        compile_unhooked(job, ci)
+    end
+end
+
+# The results `res`, with the CUBIN `compile()` returns unless one is published
+# already. Concurrent calls for the same results wait for the one compiling it,
+# and compile it themselves if that fails.
+function ensure_cubin!(compile, res::TileCompilerResults)
     Base.@lock job_results_lock begin
         while res.cubin === nothing
             compiled = get(compiling, res, nothing)
-            compiled === nothing && return compile_and_publish!(res, job, ci)
-            # if that compilation fails, we compile the job ourselves
+            compiled === nothing && return compile_and_publish!(compile, res)
             wait(compiled)
         end
     end
-    GPUCompiler.run_compile_hook(job)
     return res
 end
 
 # Called with `job_results_lock` held, which is released while compiling.
-@noinline function compile_and_publish!(res::TileCompilerResults, job::TileJob,
-                                        ci::Core.CodeInstance)
+@noinline function compile_and_publish!(compile, res::TileCompilerResults)
     compiled = Threads.Condition(job_results_lock)
     compiling[res] = compiled
     try
         unlock(job_results_lock)
         cubin = try
-            compile(job, ci)
+            compile()
         finally
             # an interrupt here would leave us without the lock, unable to wake waiters
             Base.disable_sigint(() -> lock(job_results_lock))

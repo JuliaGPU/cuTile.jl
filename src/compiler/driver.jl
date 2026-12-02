@@ -261,9 +261,14 @@ the object cache). Reports the job to the `@device_code_*` hook. Uncached;
 `compile_or_lookup` caches for launches.
 """
 function compile(job::TileJob, ci::Core.CodeInstance=infer(job))
+    GPUCompiler.run_compile_hook(job)
+    return compile_unhooked(job, ci)
+end
+
+# `compile` without reporting the job to the hook.
+function compile_unhooked(job::TileJob, ci::Core.CodeInstance)
     (; sm_arch, bytecode_version) = job.config.target
     validate_tileiras_target(bytecode_version)
-    GPUCompiler.run_compile_hook(job)
     (; bytecode, opt_level) = emit_tile(job, ci)
     dump_bytecode(job.source, bytecode)
     return assemble(bytecode, sm_arch, opt_level)
