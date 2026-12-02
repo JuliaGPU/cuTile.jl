@@ -27,6 +27,12 @@ releases](https://github.com/JuliaGPU/cuTile.jl/releases).
 - `ct.autotune(f, space)` selects the fastest configuration of a launch, such as
   its tile sizes and compiler hints, from a search space: it compiles the
   configurations concurrently, then times those that compiled.
+- `ct.@tuned(space...) do cfg … end` launches with the configuration a tuning
+  record names, or else the first one; with `miss=:search` a launch without a
+  record searches the space first and saves the winner, and with `miss=:error`
+  it throws, for tests that check that shipped records still apply. Records are
+  found by the code the launch compiles to, are kept per package, and can be
+  shipped with a package.
 
 *Minor changes*:
 
