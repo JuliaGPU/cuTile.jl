@@ -920,7 +920,7 @@ end
 # `(argument index, field path)` of each TileArray in arguments of types `TT`,
 # in flattening order. Argument index 2 is the first argument (1 is the kernel
 # function), matching `Argument(i)` in the kernel's IR.
-function array_leaves(TT)
+function array_leaves(@nospecialize(TT))
     leaves = Tuple{Int, Tuple{Vararg{Int}}}[]
     for (i, T) in enumerate(TT)
         collect_array_leaves!(leaves, T, i + 1, ())

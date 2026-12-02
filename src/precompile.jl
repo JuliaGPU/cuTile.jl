@@ -36,6 +36,97 @@ import REPL
         return
     end
 
+    # The kernels below cover the compiler paths that vec_add doesn't reach: loops,
+    # branches, MMA, reductions, conversions and masking. Most of the compiler's
+    # native code is the same for any kernel that uses these features, so a user's
+    # first kernel doesn't have to compile it.
+    function matmul(A::TileArray{T,2}, B::TileArray{T,2}, C::TileArray{T,2},
+                    tm, tn, tk) where {T}
+        bid = cuTile.bid(1)
+        num_bid_m = cld(size(A, 1), Int32(tm))
+        bid_m = rem(bid - Int32(1), num_bid_m) + Int32(1)
+        bid_n = fld(bid - Int32(1), num_bid_m) + Int32(1)
+        acc = zeros(Float32, tm, tn)
+        for k in Int32(1):cuTile.num_tiles(A, 2, (tm, tk))
+            a = cuTile.load(A; index=(bid_m, k), shape=(tm, tk),
+                            padding_mode=cuTile.PaddingMode.Zero)
+            b = cuTile.load(B; index=(k, bid_n), shape=(tk, tn),
+                            padding_mode=cuTile.PaddingMode.Zero)
+            if T === Float32
+                a = convert(cuTile.Tile{cuTile.TFloat32}, a)
+                b = convert(cuTile.Tile{cuTile.TFloat32}, b)
+            end
+            acc = muladd(a, b, acc)
+        end
+        cuTile.store(C; index=(bid_m, bid_n), tile=convert(cuTile.Tile{T}, acc))
+        return
+    end
+
+    function softmax(out::TileArray{T,2}, inp::TileArray{T,2}, n::Int32,
+                     tile) where {T}
+        col = cuTile.bid(1)
+        while col <= size(inp, 2)
+            x = cuTile.load(inp; index=(Int32(1), col), shape=(tile, 1),
+                            padding_mode=cuTile.PaddingMode.NegInf)
+            x = convert(cuTile.Tile{Float32}, x)
+            rows = reshape(cuTile.arange(tile), (tile, 1))
+            x = ifelse.(rows .<= n, x, -Inf32)
+            if n > Int32(0)
+                cuTile.@fpmode flush_to_zero=true begin
+                    x = exp2.((x .- maximum(x; dims=1)) .* 1.442695f0)  # log2(e)
+                end
+            end
+            y = x ./ sum(x; dims=1)
+            cuTile.store(out; index=(Int32(1), col), tile=convert(cuTile.Tile{T}, y))
+            col += cuTile.num_blocks(1)
+        end
+        return
+    end
+
+    # Fused attention: 4D loads with a dimension order, causal masking, an online
+    # softmax and two MMAs per iteration.
+    function attention(Q::TileArray{T,4}, K::TileArray{T,4}, V::TileArray{T,4},
+                       O::TileArray{T,4}, scale::Float32, D, H, TM, TN) where {T}
+        bid_x = cuTile.bid(1)
+        batch = cld(cuTile.bid(2), Int32(H))
+        head = mod1(cuTile.bid(2), Int32(H))
+        offs_m = reshape((bid_x - Int32(1)) * Int32(TM) .+ cuTile.arange(TM), (1, TM))
+        offs_n = reshape(cuTile.arange(TN), (TN, 1))
+        m_i = fill(-Inf32, (1, TM))
+        l_i = zeros(Float32, (1, TM))
+        acc = zeros(Float32, (D, TM))
+        q = reshape(cuTile.load(Q; index=(Int32(1), bid_x, head, batch),
+                                shape=(D, TM, 1, 1)), (D, TM))
+        seqlen = size(K, 2)
+        for j in Int32(0):cld(min(bid_x * Int32(TM), seqlen), Int32(TN)) - Int32(1)
+            k = reshape(cuTile.load(K; index=(j + Int32(1), Int32(1), head, batch),
+                                    shape=(TN, D, 1, 1), order=(2, 1, 3, 4),
+                                    padding_mode=cuTile.PaddingMode.Zero), (TN, D))
+            qk = muladd(k, q, zeros(Float32, (TN, TM)))
+            offs_k = j * Int32(TN) .+ offs_n
+            mask = (offs_k .<= offs_m) .& (offs_k .<= seqlen)
+            qk = ifelse.(mask, qk, -Inf32)
+            m_ij = max.(m_i, maximum(qk; dims=1) .* scale)
+            cuTile.@fpmode flush_to_zero=true begin
+                p = exp2.(qk .* scale .- m_ij)
+                alpha = exp2.(m_i .- m_ij)
+                l_i = l_i .* alpha .+ sum(p; dims=1)
+                acc = acc .* alpha
+            end
+            v = reshape(cuTile.load(V; index=(Int32(1), j + Int32(1), head, batch),
+                                    shape=(D, TN, 1, 1),
+                                    padding_mode=cuTile.PaddingMode.Zero), (D, TN))
+            acc = muladd(v, convert(cuTile.Tile{T}, p), acc)
+            m_i = m_ij
+        end
+        cuTile.@fpmode rounding_mode=cuTile.Rounding.Approx begin
+            acc = acc ./ l_i
+        end
+        cuTile.store(O; index=(Int32(1), bid_x, head, batch),
+                     tile=reshape(convert(cuTile.Tile{T}, acc), (D, TM, 1, 1)))
+        return
+    end
+
     # Drive the host-side `compile_or_lookup` so the precompile workload reaches
     # `tileiras` → CUBIN without needing a CUDA context. The runtime path
     # tacks `link` on top to load the CUBIN onto the GPU.
@@ -61,6 +152,11 @@ import REPL
                        TileArray{T, 1, Int32, spec1d},
                        Constant{Int, 1024}}
             precompile_kernel(vadd_1d, tt)
+            # The launch path's generated functions, whose generators would
+            # otherwise be compiled on the first launch.
+            precompile(alias_groups, Tuple(tt.parameters))
+            precompile(Tuple{typeof(Core.kwcall), NamedTuple{(:blocks,), Tuple{Int}},
+                             TileKernel{typeof(vadd_1d), tt}, tt.parameters...})
         end
 
         # 2D vec_add: multi-dim block IDs and shapes.
@@ -79,6 +175,31 @@ import REPL
                        TileArray{Float32, 1, Int32, spec1d},
                        Constant{Int, 1024}}
             precompile_kernel(vadd_gather, tt)
+        end
+
+        spec2d_tc = ArraySpec{2}(128, true)
+        for T in (Float32, Float16)
+            tt = Tuple{TileArray{T, 2, Int32, spec2d_tc},
+                       TileArray{T, 2, Int32, spec2d_tc},
+                       TileArray{T, 2, Int32, spec2d_tc},
+                       Constant{Int, 64}, Constant{Int, 64}, Constant{Int, 32}}
+            precompile_kernel(matmul, tt)
+        end
+
+        let tt = Tuple{TileArray{Float16, 2, Int32, spec2d_tc},
+                       TileArray{Float16, 2, Int32, spec2d_tc},
+                       Int32, Constant{Int, 128}}
+            precompile_kernel(softmax, tt)
+        end
+
+        spec4d = ArraySpec{4}(128, true)
+        let tt = Tuple{TileArray{Float16, 4, Int32, spec4d},
+                       TileArray{Float16, 4, Int32, spec4d},
+                       TileArray{Float16, 4, Int32, spec4d},
+                       TileArray{Float16, 4, Int32, spec4d},
+                       Float32, Constant{Int, 64}, Constant{Int, 8},
+                       Constant{Int, 64}, Constant{Int, 64}}
+            precompile_kernel(attention, tt)
         end
     end
 
