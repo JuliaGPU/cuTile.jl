@@ -233,27 +233,54 @@ function prepare(; benchmark::Bool=false,
     )
 end
 
-# The backward kernel takes a lock once per tile along N, so it is fastest with one tile
-# per row, up to 4096 elements; wider tiles were slower again on an RTX 5080. The final
-# dW/dB reduction launches one block per tile along N, so it gets narrower tiles.
-function run(data; TILE_N::Int=min(nextpow(2, data.N), 4096), TILE_M::Int=32,
-             TILE_N_DWDB::Int=128, nruns::Int=1, warmup::Int=0)
+# Both main kernels loop over a row of N elements, and the backward one takes a lock once
+# per tile, so by default a tile spans the row, up to 4096 elements; wider tiles were
+# slower again on an RTX 5080. Tuning can pick another width and compiler hints. The
+# final dW/dB reduction launches one block per tile along N, so it gets narrow tiles; it
+# takes about 10 µs, too little for tuning to time reliably, so its tiles are fixed.
+#
+# Tuning choices are remembered per call site for the session, so `key` holds the values
+# that the kernels take as constants, besides the problem size.
+function run(data; search::Bool=false, nruns::Int=1, warmup::Int=0)
     (; X, W, B, Y, Mean, Rstd, DY, DX, DW_partial, DB_partial, Locks, FINAL_DW, FINAL_DB,
        M, N, eps, GROUP_SIZE_M) = data
+    tile_ns = unique((min(nextpow(2, N), 4096), 1024, 2048, 4096))
+    hint_sets = ((;), (occupancy=1,), (occupancy=2,), (occupancy=4,))
+    TILE_M, TILE_N_DWDB = 32, 128
 
     function run_fwd()
-        @cuda backend=cuTile blocks=M layer_norm_fwd(X, W, B, Y, Mean, Rstd, ct.Constant(eps), ct.Constant(TILE_N))
+        ct.@tuned(search=search, shipped=joinpath(@__DIR__, "tuning"),
+                  key=(eps, nextpow.(2, (M, N))...),
+                  tile_n=tile_ns, hints=hint_sets) do (; tile_n, hints)
+            @cuda backend=cuTile blocks=M hints... layer_norm_fwd(
+                X, W, B, Y, Mean, Rstd, ct.Constant(eps), ct.Constant(tile_n))
+        end
     end
 
-    function run_bwd()
+    function reset_partials!()
         fill!(DW_partial, 0)
         fill!(DB_partial, 0)
         fill!(Locks, 0)
-        @cuda backend=cuTile blocks=M layer_norm_bwd_dx_partial_dwdb(DX, DY, DW_partial, DB_partial, X, W, Mean, Rstd, Locks, ct.Constant(GROUP_SIZE_M), ct.Constant(TILE_N))
-        num_tiles_n = cld(N, TILE_N_DWDB)
-        @cuda backend=cuTile blocks=num_tiles_n layer_norm_bwd_dwdb(DW_partial, DB_partial, FINAL_DW, FINAL_DB, ct.Constant(TILE_M), ct.Constant(TILE_N_DWDB))
     end
 
+    function run_bwd()
+        # The kernel accumulates into the partial gradients: reset them here for the
+        # launch, and through `setup` before every launch of a search.
+        reset_partials!()
+        ct.@tuned(search=search, shipped=joinpath(@__DIR__, "tuning"),
+                  key=(GROUP_SIZE_M, nextpow.(2, (M, N))...), setup=cfg -> reset_partials!(),
+                  tile_n=tile_ns, hints=hint_sets) do (; tile_n, hints)
+            @cuda backend=cuTile blocks=M hints... layer_norm_bwd_dx_partial_dwdb(
+                DX, DY, DW_partial, DB_partial, X, W, Mean, Rstd, Locks,
+                ct.Constant(GROUP_SIZE_M), ct.Constant(tile_n))
+        end
+        @cuda backend=cuTile blocks=cld(N, TILE_N_DWDB) layer_norm_bwd_dwdb(
+            DW_partial, DB_partial, FINAL_DW, FINAL_DB, ct.Constant(TILE_M), ct.Constant(TILE_N_DWDB))
+    end
+
+    # the first calls compile, and search if asked to
+    run_fwd()
+    run_bwd()
     # Warmup
     CUDA.@sync for _ in 1:warmup
         run_fwd()
@@ -316,11 +343,11 @@ function verify(data, result)
     @assert isapprox(expected_DB, Array(result.FINAL_DB); rtol=1e-2) "dB mismatch"
 end
 
-function test_layernorm(M, N, TILE_N; TILE_M::Int=32, eps::Float32=1f-5, name=nothing)
-    name = something(name, "layernorm ($M x $N), tile_n=$TILE_N, tile_m=$TILE_M")
+function test_layernorm(M, N; eps::Float32=1f-5, name=nothing)
+    name = something(name, "layernorm ($M x $N)")
     println("--- $name ---")
     data = prepare(; M, N, eps)
-    result = run(data; TILE_N, TILE_M)
+    result = run(data)
     verify(data, result)
     println("  fwd passed, bwd passed")
 end
@@ -344,9 +371,9 @@ end
 function main()
     println("=== cuTile LayerNorm Examples (fwd+bwd) ===\n")
 
-    test_layernorm(256, 256, 256)
-    test_layernorm(512, 512, 512)
-    test_layernorm(1024, 1024, 1024)
+    test_layernorm(256, 256)
+    test_layernorm(512, 512)
+    test_layernorm(1024, 1024)
 
     println("\n=== All layernorm examples completed ===")
 end

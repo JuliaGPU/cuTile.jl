@@ -12,6 +12,10 @@ using CUDA
 const NRUNS = 20
 const WARMUP = 5
 
+# With `--search`, examples whose launches are tuned (see their `run`) search for the
+# fastest configuration where they have no tuning record, and record it.
+const SEARCH = "--search" in ARGS
+
 #=============================================================================
  Benchmark Utilities
 =============================================================================#
@@ -102,7 +106,9 @@ function run_benchmark(name::String)
     end
 
     # Run cuTile
-    result = @invokelatest mod.run(data; nruns=NRUNS, warmup=WARMUP)
+    tuned = @invokelatest hasmethod(mod.run, Tuple{Any}, (:search,))
+    kwargs = SEARCH && tuned ? (; search=true) : (;)
+    result = @invokelatest mod.run(data; nruns=NRUNS, warmup=WARMUP, kwargs...)
 
     # Extract times from result
     if hasproperty(result, :times)
@@ -142,6 +148,7 @@ function main(args...)
     println("Configuration:")
     println("  Runs: $NRUNS (+ $WARMUP warmup)")
     println("  GPU: ", CUDA.name(CUDA.device()))
+    println("  Searching for tuned configurations: ", SEARCH ? "yes" : "no")
 
     for name in discover_benchmarks(args...)
         println("\nBenchmarking $name...")
@@ -185,5 +192,5 @@ function main(args...)
 end
 
 if abspath(PROGRAM_FILE) == @__FILE__
-    main(ARGS...)
+    main(filter(!=("--search"), ARGS)...)
 end

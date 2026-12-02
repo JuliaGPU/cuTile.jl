@@ -35,6 +35,18 @@ This is the `Float32` matmul example at 4096³ on an RTX 5080, with the kernels 
 in the disk cache; compiling all 81 from scratch took 10–20 s. The first configuration
 of the space, which the example uses by default, came 10th at 1.03×.
 
+A field can also hold several compiler hints at once, as a `NamedTuple` that is splatted
+into `@cuda`. An empty one leaves the kernel's own `@compiler_options` in effect:
+
+```julia
+space = (tm=(128, 64), tn=(128, 64),
+         hints=((;), (occupancy=2,), (occupancy=2, num_worker_warps=8)))
+result = ct.autotune(space) do (; tm, tn, hints)
+    @cuda backend=cuTile blocks=cld(M, tm) * cld(N, tn) hints... matmul(
+        A, B, C, ct.Constant(tm), ct.Constant(tn), ct.Constant(32))
+end
+```
+
 The search compiles every configuration first, concurrently, and then times them in
 turns, dropping the configurations that fall far behind. Configurations within 2% of
 the fastest count as equally fast, and the earliest of them in the space wins, so put
@@ -221,7 +233,8 @@ A shipped record applies wherever cuTile generates the same code for the launch,
 practice with the same cuTile minor version, on a GPU of the same compute capability.
 Records made on a GPU with the same name come first, then those from other GPUs; within
 each, the store comes before the shipped records, so that a user's own search takes
-precedence.
+precedence. As the search space is part of what identifies a record, changing it, even
+only the order of its values, also takes new records.
 
 
 ## Kernel configuration
