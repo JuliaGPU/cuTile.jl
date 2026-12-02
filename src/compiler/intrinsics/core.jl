@@ -890,7 +890,7 @@ function emit_reduce!(ctx::CGCtx, args)
     results = encode_ReduceOp!(cb, reduced_tile_types, operand_values,
                                axis, identities, scalar_tile_types) do block_args
         swapped = swap_pairs(block_args)
-        emit_subprogram!(ctx, func, body_arg_types, swapped, body_type_ids)
+        emit_subprogram!(ctx, func, body_arg_types, swapped, body_type_ids; fpmode=fpmode_operand(args))
     end
 
     # Julia semantics: reintroduce reduced dimension as size 1 via ReshapeOp
@@ -1014,11 +1014,7 @@ function emit_intrinsic!(ctx::CGCtx, ::typeof(Intrinsics.scan), args)
 
     identity_vals = resolve_constant_tuple(ctx, args[4], "scan identities")
 
-    reverse = false
-    if length(args) >= 5
-        reverse_val = @something get_constant(ctx, args[5]) false
-        reverse = reverse_val === true
-    end
+    reverse = (@something get_constant(ctx, args[5]) false) === true
 
     # Get shapes from the first tile (already in Tile IR order)
     input_shape = tile_shape(tile_tvs[1])
@@ -1065,7 +1061,7 @@ function emit_intrinsic!(ctx::CGCtx, ::typeof(Intrinsics.scan), args)
     results = encode_ScanOp!(cb, output_tile_types, operand_values,
                              axis, reverse, identities, scalar_tile_types) do block_args
         swapped = swap_pairs(block_args)
-        emit_subprogram!(ctx, func, body_arg_types, swapped, body_type_ids)
+        emit_subprogram!(ctx, func, body_arg_types, swapped, body_type_ids; fpmode=fpmode_operand(args))
     end
 
     # Return multi-value CGVal (tuple)

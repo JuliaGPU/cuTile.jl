@@ -57,7 +57,7 @@ active `@fpmode` scope supplies `flush_to_zero`.
 @intrinsic exp2(x::Tile{<:AbstractFloat})
 tfunc(𝕃, ::typeof(Intrinsics.exp2), @nospecialize(x)) = CC.widenconst(x)
 function emit_intrinsic!(ctx::CGCtx, ::typeof(Intrinsics.exp2), args)
-    flush_to_zero = current_fpmode(ctx).flush_to_zero
+    flush_to_zero = fpmode_operand(args).flush_to_zero
     emit_unop!(ctx, args, encode_Exp2Op!; flush_to_zero)
 end
 
@@ -122,7 +122,7 @@ function emit_intrinsic!(ctx::CGCtx, ::typeof(Intrinsics.fma), args)
     # broadcast function, where the literal addend is 0-D)
     a, b, c = broadcast_match_shapes!(cb, ctx.tt, a, b, c)
 
-    result_v = encode_FmaOp!(cb, a.type_id, a.v, b.v, c.v; fpmode_kwargs(ctx)...)
+    result_v = encode_FmaOp!(cb, a.type_id, a.v, b.v, c.v; fpmode_kwargs(fpmode_operand(args))...)
 
     CGVal(result_v, a.type_id, a.jltype)
 end
@@ -183,10 +183,8 @@ are broadcast to a common shape.
 tfunc(𝕃, ::typeof(Intrinsics.maxf), @nospecialize(x), @nospecialize(y),
       @nospecialize(rest...)) = CC.widenconst(x)
 function emit_intrinsic!(ctx::CGCtx, ::typeof(Intrinsics.maxf), args)
-    flush_to_zero = current_fpmode(ctx).flush_to_zero
-    propagate_nan = length(args) >= 3 ?
-        (@something get_constant(ctx, args[3]) throw(IRError("maxf: propagate_nan must be a compile-time constant"))) :
-        false
+    flush_to_zero = fpmode_operand(args).flush_to_zero
+    propagate_nan = @something get_constant(ctx, args[3]) throw(IRError("maxf: propagate_nan must be a compile-time constant"))
     emit_binop!(ctx, args, encode_MaxFOp!; flush_to_zero, propagate_nan)
 end
 
@@ -204,10 +202,8 @@ are broadcast to a common shape.
 tfunc(𝕃, ::typeof(Intrinsics.minf), @nospecialize(x), @nospecialize(y),
       @nospecialize(rest...)) = CC.widenconst(x)
 function emit_intrinsic!(ctx::CGCtx, ::typeof(Intrinsics.minf), args)
-    flush_to_zero = current_fpmode(ctx).flush_to_zero
-    propagate_nan = length(args) >= 3 ?
-        (@something get_constant(ctx, args[3]) throw(IRError("minf: propagate_nan must be a compile-time constant"))) :
-        false
+    flush_to_zero = fpmode_operand(args).flush_to_zero
+    propagate_nan = @something get_constant(ctx, args[3]) throw(IRError("minf: propagate_nan must be a compile-time constant"))
     emit_binop!(ctx, args, encode_MinFOp!; flush_to_zero, propagate_nan)
 end
 
@@ -316,7 +312,7 @@ active `@fpmode` scope supplies `flush_to_zero`.
 @intrinsic rsqrt(x::Tile{<:AbstractFloat})
 tfunc(𝕃, ::typeof(Intrinsics.rsqrt), @nospecialize(x)) = CC.widenconst(x)
 function emit_intrinsic!(ctx::CGCtx, ::typeof(Intrinsics.rsqrt), args)
-    flush_to_zero = current_fpmode(ctx).flush_to_zero
+    flush_to_zero = fpmode_operand(args).flush_to_zero
     emit_unop!(ctx, args, encode_RSqrtOp!; flush_to_zero)
 end
 
@@ -361,7 +357,7 @@ attributes.
 @intrinsic sqrt(x::Tile{<:AbstractFloat})
 tfunc(𝕃, ::typeof(Intrinsics.sqrt), @nospecialize(x)) = CC.widenconst(x)
 function emit_intrinsic!(ctx::CGCtx, ::typeof(Intrinsics.sqrt), args)
-    emit_unop!(ctx, args, encode_SqrtOp!; fpmode_kwargs(ctx)...)
+    emit_unop!(ctx, args, encode_SqrtOp!; fpmode_kwargs(fpmode_operand(args))...)
 end
 
 """
@@ -391,12 +387,5 @@ to `cuda_tile.tanh`; earlier bytecode versions ignore the attribute.
 @intrinsic tanh(x::Tile{<:AbstractFloat})
 tfunc(𝕃, ::typeof(Intrinsics.tanh), @nospecialize(x)) = CC.widenconst(x)
 function emit_intrinsic!(ctx::CGCtx, ::typeof(Intrinsics.tanh), args)
-    # `tanh` only honours `rounding_mode` (no flush_to_zero), so reuse the
-    # generic fpmode kwargs and let the encoder ignore unsupported keys.
-    mode = current_fpmode(ctx)
-    if mode.rounding_mode !== nothing
-        emit_unop!(ctx, args, encode_TanHOp!; rounding_mode=mode.rounding_mode)
-    else
-        emit_unop!(ctx, args, encode_TanHOp!)
-    end
+    emit_unop!(ctx, args, encode_TanHOp!; fpmode_kwargs(fpmode_operand(args))...)
 end

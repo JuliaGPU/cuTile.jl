@@ -19,7 +19,7 @@
 #   1. The Julia-inferred `IR_FLAG_EFFECT_FREE` bit on the instruction
 #      (carried through the SCI from `IRCode.stmts.flag`). This is the
 #      authoritative source — it incorporates every `efunc` override
-#      (RNG, atomics, asserts, fpmode_*, stores, print_tko all set
+#      (RNG, atomics, asserts, stores, print_tko all set
 #      `effect_free=ALWAYS_FALSE`, so the bit is off).
 #   2. `classify_memory_op == MEM_NONE`. Loads have no observable
 #      side effect in Julia's sense (the load itself doesn't write),
@@ -114,7 +114,7 @@ return value is a function of its operands alone.
 Two checks:
 - Julia inference's `IR_FLAG_EFFECT_FREE` bit on the instruction. This
   catches every `efunc(...) = effect_free=ALWAYS_FALSE` override (RNG
-  state ops, atomics, asserts, fpmode_*, stores, print_tko, ...) — no
+  state ops, atomics, asserts, stores, print_tko, ...) — no
   per-pass skip lists needed.
 - `classify_memory_op == MEM_NONE`. A load's `effect_free` bit is set
   (the load itself writes nothing), but its return value depends on

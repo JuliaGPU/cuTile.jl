@@ -24,18 +24,19 @@ const PRINT_FUSION_RULES = RewriteRule[
 =============================================================================#
 
 # mul+add/sub → fma to reduce register pressure.
-# Mirrors cuTile Python's fuse_mul_addsub in rewrite_patterns.py.
-# RM/FTZ are applied by the ambient @fpmode scope during codegen, not per-op.
+# Mirrors cuTile Python's fuse_mul_addsub in rewrite_patterns.py, which only
+# fuses a multiply and an add/sub with the same rounding mode and flush-to-zero
+# setting: the repeated `~m` binds the `FPMode` operand of both.
 
 const FMA_RULES = RewriteRule[
-    @rewrite Intrinsics.addf(one_use(Intrinsics.mulf(~x, ~y)), ~z) =>
-            Intrinsics.fma(~x, ~y, ~z)
-    @rewrite Intrinsics.addf(~z, one_use(Intrinsics.mulf(~x, ~y))) =>
-            Intrinsics.fma(~x, ~y, ~z)
-    @rewrite Intrinsics.subf(one_use(Intrinsics.mulf(~x, ~y)), ~z) =>
-            Intrinsics.fma(~x, ~y, Intrinsics.negf(~z))
-    @rewrite Intrinsics.subf(~z, one_use(Intrinsics.mulf(~x, ~y))) =>
-            Intrinsics.fma(Intrinsics.negf(~x), ~y, ~z)
+    @rewrite Intrinsics.addf(one_use(Intrinsics.mulf(~x, ~y, ~m)), ~z, ~m) =>
+            Intrinsics.fma(~x, ~y, ~z, ~m)
+    @rewrite Intrinsics.addf(~z, one_use(Intrinsics.mulf(~x, ~y, ~m)), ~m) =>
+            Intrinsics.fma(~x, ~y, ~z, ~m)
+    @rewrite Intrinsics.subf(one_use(Intrinsics.mulf(~x, ~y, ~m)), ~z, ~m) =>
+            Intrinsics.fma(~x, ~y, Intrinsics.negf(~z), ~m)
+    @rewrite Intrinsics.subf(~z, one_use(Intrinsics.mulf(~x, ~y, ~m)), ~m) =>
+            Intrinsics.fma(Intrinsics.negf(~x), ~y, ~z, ~m)
 ]
 
 fma_fusion_pass!(sci::StructuredIRCode) = rewrite_patterns!(sci, FMA_RULES)
@@ -222,6 +223,8 @@ const COMPARISON_RULES = RewriteRule[
 # (centered_tx .^ 2.0f0). Uses a guard with == so it matches any float type
 # (Float16, BFloat16, Float32, Float64, TFloat32). Integer-literal exponents
 # (x .^ 2) are already handled by Julia's literal_pow → x*x → mulf(x, x).
+# `pow` doesn't honour `@fpmode`, so the multiply gets the default mode rather
+# than that of the enclosing scope.
 
 function is_pow_two(match, driver)
     c = const_value(driver.constants, match.bindings[:exp])
@@ -229,7 +232,7 @@ function is_pow_two(match, driver)
 end
 
 const POWER_RULES = RewriteRule[
-    @rewrite(Intrinsics.pow(~x, ~exp) => Intrinsics.mulf(~x, ~x), is_pow_two)
+    @rewrite(Intrinsics.pow(~x, ~exp) => Intrinsics.mulf(~x, ~x, $(FPMode())), is_pow_two)
 ]
 
 #=============================================================================
@@ -255,24 +258,33 @@ const NORMALIZATION_RULES = RewriteRule[
 =============================================================================#
 
 """
-    run_passes!(sci::StructuredIRCode; alias_groups=()) -> (DivByInfo, BoundsInfo)
+    run_passes!(sci::StructuredIRCode; alias_groups=(), const_argtypes=nothing,
+                fpmode=FPMode()) -> (DivByInfo, BoundsInfo)
 
 Run the full pass pipeline on a StructuredIRCode. Called for both
 kernel and subprogram compilation. `alias_groups` lists the kernel arrays the
-launch found overlapping; see `AliasGroups`. Returns the divisibility / bounds
+launch found overlapping; see `AliasGroups`. `const_argtypes` holds the
+kernel's constant arguments, and `fpmode` the mode a subprogram inherits from
+the operation it is compiled for. Returns the divisibility / bounds
 dataflow results; the caller stores them on the `CGCtx` so consumer-op
 codegen (`make_tensor_view`, `load_ptr_tko`, `store_ptr_tko`) can
 derive per-operand `AssumePredicate` chains on demand via
 `op_predicates` (analysis/assume.jl).
 """
 Base.@nospecializeinfer function run_passes!(sci::StructuredIRCode;
-                                             @nospecialize(alias_groups::AliasGroups=()))
+                                             @nospecialize(alias_groups::AliasGroups=()),
+                                             @nospecialize(const_argtypes::Union{Vector{Any}, Nothing}=nothing),
+                                             fpmode::FPMode=FPMode())
     lower_throws!(sci)
     resolve_boundscheck!(sci)
     canonicalize!(sci)
     # No current rewrite rule makes a branch condition newly constant, so the
     # fold only needs to run here, before normalization and token threading.
     fold_constant_branches!(sci)
+    # Before if-conversion, the rewrites, CSE and LICM, which merge, move or
+    # fuse floating-point operations, and after the fold, so that settings in
+    # discarded branches don't matter.
+    resolve_fpmodes!(sci, fpmode; const_argtypes)
     # After the fold, so that arms holding a constant branch (`@boundscheck`)
     # can be flattened.
     if_convert!(sci)

@@ -131,6 +131,83 @@ end
     end
 end
 
+@testset "FMA fusion respects scopes" begin
+    TA = ct.TileArray{Float32,1,Int32,spec1d}
+
+    # multiply inside the scope, add outside
+    @test @filecheck begin
+        @check_label "entry"
+        @check_not "fma"
+        @check "mulf {{.*}} rounding<zero>"
+        @check "addf"
+        @check_not "rounding"
+        code_tiled(Tuple{TA,TA,TA}) do a, b, c
+            ta = ct.load(a, 1, (16,)); tb = ct.load(b, 1, (16,)); tc = ct.load(c, 1, (16,))
+            p = ct.@fpmode rounding_mode=ct.Rounding.Zero begin
+                ta .* tb
+            end
+            ct.store(c, 1, p .+ tc)
+            return
+        end
+    end
+
+    # multiply outside the scope, add inside
+    @test @filecheck begin
+        @check_label "entry"
+        @check_not "fma"
+        @check "mulf"
+        @check_not "flush_to_zero"
+        @check "addf {{.*}} flush_to_zero"
+        code_tiled(Tuple{TA,TA,TA}) do a, b, c
+            ta = ct.load(a, 1, (16,)); tb = ct.load(b, 1, (16,)); tc = ct.load(c, 1, (16,))
+            p = ta .* tb
+            r = ct.@fpmode flush_to_zero=true begin
+                p .+ tc
+            end
+            ct.store(c, 1, r)
+            return
+        end
+    end
+
+    # multiply outside the scope, subtraction in a branch inside it
+    @test @filecheck begin
+        @check_label "entry"
+        @check_not "fma"
+        @check "mulf"
+        @check_not "rounding"
+        @check "if"
+        @check "subf {{.*}} rounding<zero>"
+        code_tiled(Tuple{TA,TA,TA}) do a, b, c
+            ta = ct.load(a, 1, (16,)); tb = ct.load(b, 1, (16,)); tc = ct.load(c, 1, (16,))
+            p = ta .* tb
+            ct.@fpmode rounding_mode=ct.Rounding.Zero begin
+                if ct.bid(1) == 1
+                    ct.store(c, 1, tc .- p)
+                end
+            end
+            return
+        end
+    end
+
+    # both in the same scope, with a nested scope in between
+    @test @filecheck begin
+        @check_label "entry"
+        @check "fma {{.*}} rounding<zero>"
+        code_tiled(Tuple{TA,TA,TA}) do a, b, c
+            ta = ct.load(a, 1, (16,)); tb = ct.load(b, 1, (16,)); tc = ct.load(c, 1, (16,))
+            r = ct.@fpmode rounding_mode=ct.Rounding.Zero begin
+                p = ta .* tb
+                q = ct.@fpmode flush_to_zero=true begin
+                    tc .+ tc
+                end
+                q .- p
+            end
+            ct.store(c, 1, r)
+            return
+        end
+    end
+end
+
 @testset "subprogram propagation (reduction)" begin
     @test @filecheck begin
         @check_label "entry"
@@ -148,6 +225,195 @@ end
             return nothing
         end
     end
+end
+
+@testset "modes survive CSE, LICM and FMA fusion" begin
+    TA = ct.TileArray{Float32,1,Int32,spec1d}
+    TB = ct.TileArray{Float32,2,Int32,spec2d}
+
+    # CSE keeps the same product in two scopes apart
+    @test @filecheck begin
+        @check_label "entry"
+        @check "mulf {{.*}} rounding<zero>"
+        @check "mulf"
+        @check_not "rounding"
+        code_tiled(Tuple{TA,TA,TA,TA}) do a, b, c, d
+            ta = ct.load(a, 1, (16,)); tb = ct.load(b, 1, (16,))
+            p = ct.@fpmode rounding_mode=ct.Rounding.Zero begin
+                ta .* tb
+            end
+            q = ta .* tb
+            ct.store(c, 1, p); ct.store(d, 1, q)
+            return
+        end
+    end
+
+    # ... and two reductions whose combiners inherit different modes
+    @test @filecheck begin
+        @check_label "entry"
+        @check "reduce"
+        @check "addf {{.*}} rounding<zero>"
+        @check "reduce"
+        @check "addf"
+        @check_not "rounding"
+        code_tiled(Tuple{TB,TB,TB}) do a, c, d
+            ta = ct.load(a, (1,1), (4,16))
+            p = ct.@fpmode rounding_mode=ct.Rounding.Zero begin
+                sum(ta; dims=2)
+            end
+            q = sum(ta; dims=2)
+            ct.store(c, (1,1), p); ct.store(d, (1,1), q)
+            return
+        end
+    end
+
+    # LICM hoists a loop-invariant operation together with its mode
+    @test @filecheck begin
+        @check_label "entry"
+        @check "divf {{.*}} rounding<zero>"
+        @check "for"
+        @check "divf {{.*}} rounding<zero>"
+        code_tiled(Tuple{TA,TA,TA,Int32}) do a, b, c, n
+            ta = ct.load(a, 1, (16,)); tb = ct.load(b, 1, (16,))
+            acc = ct.load(c, 1, (16,))
+            for i in Int32(1):n
+                acc = ct.@fpmode rounding_mode=ct.Rounding.Zero begin
+                    acc ./ (ta ./ tb)
+                end
+            end
+            ct.store(c, 1, acc)
+            return
+        end
+    end
+
+    # distinct scopes with the same mode fuse
+    @test @filecheck begin
+        @check_label "entry"
+        @check "fma {{.*}} rounding<zero>"
+        code_tiled(Tuple{TA,TA,TA}) do a, b, c
+            ta = ct.load(a, 1, (16,)); tb = ct.load(b, 1, (16,)); tc = ct.load(c, 1, (16,))
+            p = ct.@fpmode rounding_mode=ct.Rounding.Zero begin
+                ta .* tb
+            end
+            r = ct.@fpmode rounding_mode=ct.Rounding.Zero begin
+                p .+ tc
+            end
+            ct.store(c, 1, r)
+            return
+        end
+    end
+end
+
+@testset "scope ends at an early return" begin
+    TA = ct.TileArray{Float32,1,Int32,spec1d}
+    @test @filecheck begin
+        @check_label "entry"
+        @check "mulf {{.*}} rounding<zero>"
+        @check "addf"
+        @check_not "rounding"
+        code_tiled(Tuple{TA,TA}) do a, c
+            t = ct.load(a, 1, (16,))
+            if ct.bid(1) == 1
+                ct.@fpmode rounding_mode=ct.Rounding.Zero begin
+                    ct.store(c, 1, t .* t)
+                    return
+                end
+            end
+            ct.store(c, 1, t .+ t)
+            return
+        end
+    end
+end
+
+@testset "scan combiner refines the inherited mode" begin
+    @test @filecheck begin
+        @check_label "entry"
+        @check "scan"
+        @check "reverse=true"
+        @check "addf {{.*}} rounding<zero> flush_to_zero"
+        code_tiled(Tuple{ct.TileArray{Float32,1,Int32,spec1d}}) do a
+            t = ct.load(a, 1, (16,))
+            r = ct.@fpmode flush_to_zero=true begin
+                accumulate(t; dims=1, init=0f0, rev=true) do x, y
+                    ct.@fpmode rounding_mode=ct.Rounding.Zero begin
+                        x + y
+                    end
+                end
+            end
+            ct.store(a, 1, r)
+            return
+        end
+    end
+end
+
+@testset "scan combiner inherits the mode" begin
+    @test @filecheck begin
+        @check_label "entry"
+        @check "scan"
+        @check "addf {{.*}} flush_to_zero"
+        code_tiled(Tuple{ct.TileArray{Float32,1,Int32,spec1d}}) do a
+            t = ct.load(a, 1, (16,))
+            r = ct.@fpmode flush_to_zero=true begin
+                cumsum(t; dims=1)
+            end
+            ct.store(a, 1, r)
+            return
+        end
+    end
+end
+
+@testset "constants are only folded in the default mode" begin
+    # rounded to nearest, 1 + 2^-23 + 2^-24 would give 1 + 2^-22
+    @test @filecheck begin
+        @check_label "entry"
+        @check "addf {{.*}} rounding<zero>"
+        code_tiled(Tuple{}) do
+            r = ct.@fpmode rounding_mode=ct.Rounding.Zero begin
+                ct.Tile(nextfloat(1f0)) + ct.Tile(Float32(0x1p-24))
+            end
+            Base.donotdelete(r)
+            return
+        end
+    end
+end
+
+@testset "x^2 rewritten to a multiply keeps the default mode" begin
+    TA = ct.TileArray{Float32,1,Int32,spec1d}
+    @test @filecheck begin
+        @check_label "entry"
+        @check "mulf"
+        @check_not "flush_to_zero"
+        @check "mulf {{.*}} flush_to_zero"
+        code_tiled(Tuple{TA,TA,TA,TA}) do a, b, c, d
+            ta = ct.load(a, 1, (16,)); tb = ct.load(b, 1, (16,))
+            p, q = ct.@fpmode flush_to_zero=true begin
+                ta .^ 2.0f0, ta .* tb
+            end
+            ct.store(c, 1, p); ct.store(d, 1, q)
+            return
+        end
+    end
+end
+
+@testset "settings must be constant" begin
+    TA = ct.TileArray{Float32,1,Int32,spec1d}
+    kernel(a, c, flag) = begin
+        t = ct.load(a, 1, (16,))
+        r = ct.@fpmode flush_to_zero=flag begin
+            t .* t
+        end
+        ct.store(c, 1, r)
+        return
+    end
+
+    @test @filecheck begin
+        @check_label "entry"
+        @check "mulf {{.*}} flush_to_zero"
+        code_tiled(kernel, Tuple{TA,TA,ct.Constant{Bool,true}})
+    end
+    sci, _ = only(cuTile.code_structured(kernel, Tuple{TA,TA,ct.Constant{Bool,true}}))
+    @test occursin("FPMode(nothing, true)", sprint(show, sci))
+    @test_throws "compile-time constants" code_tiled(kernel, Tuple{TA,TA,Bool})
 end
 
 end

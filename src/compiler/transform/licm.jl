@@ -7,8 +7,10 @@
 # incorporating every `efunc(...) = effect_free=ALWAYS_FALSE` override). This is
 # the analogue of LLVM LICM's `!I.mayHaveSideEffects()` and MLIR LICM's
 # `isMemoryEffectFree(op)` — pin anything that can be observed from outside its
-# operands, not just memory writes. Stores, atomics, asserts, fpmode_*,
-# print_tko, RNG state ops are all rejected without a per-pass skip list.
+# operands, not just memory writes. Stores, atomics, asserts, print_tko, RNG
+# state ops are all rejected without a per-pass skip list. Floating-point
+# operations carry their `@fpmode` as an operand (`resolve_fpmodes!`), so they
+# can be hoisted out of a scope.
 #
 # Loads carry `IR_FLAG_EFFECT_FREE` (the load itself doesn't write), but
 # token-threading installs a token operand pointing at the latest store, so
