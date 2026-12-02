@@ -28,6 +28,7 @@ tile_job
 @device_code_tiled
 @device_code_structured
 @device_code_ptx
+@device_code
 ```
 
 `@device_code_typed` and `@device_code_warntype` are shared with GPUCompiler;

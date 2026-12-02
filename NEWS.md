@@ -20,6 +20,12 @@ releases](https://github.com/JuliaGPU/cuTile.jl/releases).
 - `CUDA.registers` and `CUDA.memory` report the register and memory usage of a
   compiled cuTile kernel, for example to check whether a tile configuration
   spills registers to local memory.
+- `ct.@device_code dir=...` writes every compilation stage of the kernels an
+  expression compiles to files, like `CUDA.@device_code` does for LLVM-based
+  kernels: typed and structured IR, the Tile IR bytecode with the `tileiras`
+  command that assembles it, its disassembly, the CUBIN, PTX and SASS. The
+  bytecode serves as a reproducer for `tileiras` problems; `debuginfo=false`
+  leaves source locations, which include absolute file paths, out of it.
 
 *Minor changes*:
 

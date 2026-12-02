@@ -252,7 +252,7 @@ code_sass(@nospecialize(f), @nospecialize(argtypes); kwargs...) =
 =============================================================================#
 
 export @device_code_tiled
-public @device_code_structured, @device_code_ptx
+public @device_code, @device_code_structured, @device_code_ptx
 
 # The Julia-level stages are inspected with GPUCompiler's macros, which cover
 # every backend through the shared hook; cuTile only adds its own stages.
@@ -319,4 +319,126 @@ evaluating the expression. Unstable, like [`code_ptx`](@ref).
 macro device_code_ptx(ex...)
     hook = tile_hook((io, job) -> code_ptx(io, job))
     emit_hooked_compilation(hook, ex...)
+end
+
+"""
+    @device_code dir=... [debuginfo=true] expression
+
+Write every compilation stage of each kernel compiled while evaluating the
+expression to files in the directory `dir`, for kernels that came from a cache
+too. Analogous to GPUCompiler's `@device_code`, which covers the LLVM back-ends.
+Each kernel yields:
+
+| File | Contents |
+|:-----|:---------|
+| `<name>.typed.jl` | typed Julia IR, as [`code_typed`](@ref) |
+| `<name>.structured.jl` | structured IR, as [`code_structured`](@ref) |
+| `<name>.tile` | Tile IR bytecode, the input to `tileiras` |
+| `<name>.txt` | the kernel's signature, the `tileiras` command that assembles `<name>.tile` as cuTile does, and the `tileiras` version |
+| `<name>.mlir` | Tile IR, disassembled from `<name>.tile` with `tileirdisasm` (CUDA 13.4 and newer) |
+| `<name>.cubin` | the assembled kernel |
+| `<name>.ptx`, `<name>.sass` | as [`code_ptx`](@ref) and [`code_sass`](@ref) |
+| `<name>.err` | the errors of stages that failed, if any |
+
+A stage that fails, such as `tileiras` crashing, is recorded in `<name>.err`
+and does not stop the others, so the bytecode is available to report the
+problem with. Kernels that share a name are numbered: `<name>.2.tile`, and so
+on.
+
+The stages are generated again from the job of the launch, with its target,
+constant arguments and compilation hints. By default the bytecode records the
+Julia source location of every operation, including absolute file paths; set
+`debuginfo=false` to omit them from `<name>.tile` and `<name>.mlir`, e.g. before
+sharing those files. Check that the problem still reproduces without them, as
+`tileiras` then assembles a different input. The typed IR always records
+source locations.
+
+See [Dumping device code](@ref) for how a compiled kernel takes its arguments.
+
+# Example
+```julia
+ct.@device_code dir="repro" debuginfo=false @cuda backend=cuTile blocks=grid vadd(a, b, c)
+```
+"""
+macro device_code(ex...)
+    emit_hooked_compilation(dump_tile_job, ex...)
+end
+
+const DUMP_EXTENSIONS = (".typed.jl", ".structured.jl", ".tile", ".txt", ".mlir",
+                         ".cubin", ".ptx", ".sass", ".err")
+
+function dump_tile_job(job::TileJob; dir::AbstractString, debuginfo::Bool=true)
+    (; sm_arch, bytecode_version) = job.config.target
+    mkpath(dir)
+    # An explicit kernel name may hold any character.
+    name = sanitize_name(job.config.name)
+    base, n = name, 1
+    while any(ext -> ispath(joinpath(dir, base * ext)), DUMP_EXTENSIONS)
+        n += 1
+        base = "$name.$n"
+    end
+    path(ext) = joinpath(dir, base * ext)
+
+    errors = IOBuffer()
+    function stage(f, what)
+        try
+            f()
+        catch err
+            err isa InterruptException && rethrow()
+            println(errors, "# ", what)
+            showerror(errors, err)
+            println(errors, "\n")
+            nothing
+        end
+    end
+
+    stage("typed IR") do
+        write(path(".typed.jl"), sprint(println, only(code_typed(job))))
+    end
+    stage("structured IR") do
+        write(path(".structured.jl"), sprint(println, first(only(code_structured(job)))))
+    end
+    tile = stage("Tile IR bytecode") do
+        emitted = emit_tile(job; debuginfo)
+        write(path(".tile"), emitted.bytecode)
+        emitted
+    end
+    if tile !== nothing
+        stage("tileiras command") do
+            f, tt = job_signature(job)
+            args = tileiras_args("$base.tile", "$base.cubin", sm_arch, tile.opt_level)
+            write(path(".txt"), """
+                $f($(join(tt.parameters, ", ")))
+
+                $(join(["tileiras"; args], " "))
+
+                $(rstrip(tileir_toolchain().compiler_identity))
+                """)
+        end
+        # Debug printing on, so that the file shows what `<name>.tile` holds.
+        stage("Tile IR disassembly") do
+            write(path(".mlir"), disassemble_tileir(tile.bytecode, bytecode_version;
+                                                    debuginfo=true))
+        end
+        cubin = stage("tileiras") do
+            validate_tileiras_target(bytecode_version)
+            assembled, _ = run_tileiras(tile.bytecode, sm_arch, tile.opt_level)
+            write(path(".cubin"), assembled)
+            assembled
+        end
+        if cubin !== nothing
+            stage("PTX") do
+                write(path(".ptx"), extract_ptx(cubin))
+            end
+            stage("SASS") do
+                write(path(".sass"), disassemble_cubin(cubin))
+            end
+        end
+    end
+
+    if position(errors) > 0
+        write(path(".err"), take!(errors))
+        @warn "Some compilation stages of $name failed; see $(path(".err"))"
+    end
+    return
 end

@@ -254,6 +254,55 @@ ct.tileir_disassembler_available() && @testset "reflection macros" begin
         String(take!(buf))
     end
 
+    # @device_code: every stage, with or without source locations in the bytecode
+    mktempdir() do dir
+        ct.@device_code dir=dir @cuda backend=cuTile blocks=cld(n, 16) reflect_vadd(a, b, c)
+        ct.@device_code dir=dir debuginfo=false @cuda backend=cuTile opt_level=2 blocks=cld(n, 16) reflect_vadd(a, b, c)
+        stages = [".cubin", ".mlir", ".ptx", ".sass", ".structured.jl", ".tile", ".txt", ".typed.jl"]
+        @test sort(readdir(dir)) == sort(["reflect_vadd" .* stages; "reflect_vadd.2" .* stages])
+
+        tt = Tuple{map(Core.Typeof, ct.cuTileconvert.((a, b, c)))...}
+        job = ct.tile_job(reflect_vadd, tt)
+        @test read(joinpath(dir, "reflect_vadd.tile")) == ct.emit_tile(job).bytecode
+        @test @filecheck begin
+            @check "entry @reflect_vadd"
+            @check "di_loc"
+            print(read(joinpath(dir, "reflect_vadd.mlir"), String))
+        end
+        @test @filecheck begin
+            @check "entry @reflect_vadd"
+            @check_not "di_file"
+            @check_not "di_loc"
+            print(read(joinpath(dir, "reflect_vadd.2.mlir"), String))
+        end
+        @test occursin("StructuredIRCode", read(joinpath(dir, "reflect_vadd.structured.jl"), String))
+        @test occursin(".entry", read(joinpath(dir, "reflect_vadd.ptx"), String))
+        @test !isempty(read(joinpath(dir, "reflect_vadd.sass"), String))
+
+        txt = read(joinpath(dir, "reflect_vadd.2.txt"), String)
+        @test startswith(txt, "reflect_vadd(")
+        gpu = ct.format_sm_arch(job.config.target.sm_arch)
+        @test occursin("\ntileiras reflect_vadd.2.tile -o reflect_vadd.2.cubin " *
+                       "--gpu-name $gpu -O2 --lineinfo\n", txt)
+        @test endswith(txt, rstrip(ct.tileir_toolchain().compiler_identity) * "\n")
+    end
+
+    # @device_code: a failing stage is recorded, and the stages before it are kept
+    function reflect_badshape(a::ct.TileArray{Float32,1})
+        ct.store(a, ct.bid(1), ct.load(a, ct.bid(1), (3,)))
+        return
+    end
+    mktempdir() do dir
+        @test_logs (:warn, r"reflect_badshape failed") @test_throws "power of 2" ct.@device_code dir=dir @cuda backend=cuTile reflect_badshape(a)
+        @test sort(readdir(dir)) == ["reflect_badshape.err", "reflect_badshape.structured.jl",
+                                     "reflect_badshape.typed.jl"]
+        @test @filecheck begin
+            @check "# Tile IR bytecode"
+            @check "power of 2"
+            print(read(joinpath(dir, "reflect_badshape.err"), String))
+        end
+    end
+
     # @device_code_sass has source location annotations
     @test @filecheck begin
         @check "{{^}}; {{.*}}core.jl:{{[0-9]+}}"

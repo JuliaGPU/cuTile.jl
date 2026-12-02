@@ -219,15 +219,17 @@ function emit_structured(ir::CC.IRCode, rettype)
 end
 
 """
-    emit_tile(job::TileJob, sci, rettype, kernel_meta) -> (; bytecode, opt_level)
-    emit_tile(job::TileJob, [ci]) -> (; bytecode, opt_level)
+    emit_tile(job::TileJob, sci, rettype, kernel_meta; debuginfo=true) -> (; bytecode, opt_level)
+    emit_tile(job::TileJob, [ci]; debuginfo=true) -> (; bytecode, opt_level)
 
 Tile IR phase: generate bytecode from StructuredIRCode, resolving the job's
 hints against the kernel's `@compiler_options`. Also returns the resolved
 `tileiras` optimization level, which is a flag to the assembler rather than
 part of the bytecode. The one-argument form runs the preceding stages first.
+With `debuginfo=false`, the bytecode carries no source locations.
 """
-function emit_tile(job::TileJob, sci::StructuredIRCode, rettype, kernel_meta::Dict{Symbol,Any})
+function emit_tile(job::TileJob, sci::StructuredIRCode, rettype, kernel_meta::Dict{Symbol,Any};
+                   debuginfo::Bool=true)
     (; target, params, name) = job.config
     hint(key, explicit) = resolve_hint(explicit, kernel_meta, key, target.sm_arch)
     # One struct rather than three hints that are each `nothing` or an `Int`:
@@ -243,15 +245,15 @@ function emit_tile(job::TileJob, sci::StructuredIRCode, rettype, kernel_meta::Di
                      name, sm_arch=target.sm_arch, hints,
                      cache=inference_cache(job),
                      const_argtypes=const_argtypes_vector(job),
-                     alias_groups=job.config.alias_groups)
+                     alias_groups=job.config.alias_groups, debuginfo)
     end
     return (; bytecode, opt_level)
 end
 
-function emit_tile(job::TileJob, ci::Core.CodeInstance=infer(job))
+function emit_tile(job::TileJob, ci::Core.CodeInstance=infer(job); debuginfo::Bool=true)
     ir, rettype = emit_julia(job, ci)
     sci, rettype, kernel_meta = emit_structured(ir, rettype)
-    return emit_tile(job, sci, rettype, kernel_meta)
+    return emit_tile(job, sci, rettype, kernel_meta; debuginfo)
 end
 
 """
