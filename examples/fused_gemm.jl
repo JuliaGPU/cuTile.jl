@@ -37,6 +37,35 @@ function fused_gemm_kernel(C::ct.TileArray{T}, A, B, bias, act,
 end
 
 #=============================================================================
+ Host-side wrapper
+=============================================================================#
+
+# C = act.(A * B .+ bias') with the given tile sizes and `occupancy` compiler hint (see
+# the Performance chapter of the manual).
+function fused_gemm!(C, A, B, bias, act, tm, tn, tk; occupancy::Int=2)
+    M, N = size(C)
+    # Unlike matmul.jl, no block swizzle: on an RTX 5080 it gains under 2% here.
+    @cuda backend=cuTile blocks=(cld(M, tm), cld(N, tn)) occupancy=occupancy fused_gemm_kernel(
+        C, A, B, bias, act, ct.Constant(tm), ct.Constant(tn), ct.Constant(tk))
+    return C
+end
+
+# The same with the tile sizes and occupancy that tuning found for this GPU, or else
+# the first of each. Two CTAs per SM is about 12% faster than the compiler's default on
+# an RTX 5080 (sm_120) at the benchmark shape. With `miss=:search`, a launch without a
+# tuning record first tries every combination and records the fastest.
+function fused_gemm!(C, A, B, bias, act; miss::Symbol=:default)
+    M, N = size(C)
+    K = size(A, 2)
+    ct.@tuned(miss=miss,
+              key=nextpow.(2, (M, N, K)),
+              tm=(128, 64, 256), tn=(128, 64, 256), tk=(64, 32, 16),
+              occupancy=(2, 1, 4)) do (; tm, tn, tk, occupancy)
+        fused_gemm!(C, A, B, bias, act, tm, tn, tk; occupancy)
+    end
+end
+
+#=============================================================================
  Example harness
 =============================================================================#
 
@@ -59,27 +88,20 @@ function prepare(; benchmark::Bool=false,
     )
 end
 
-# `occupancy` is a compiler hint (see the Performance chapter of the manual).
-# Two CTAs per SM is about 12% faster than the default on an RTX 5080 (sm_120)
-# at the benchmark shape.
-function run(data; tm::Int=128, tn::Int=128, tk::Int=64, occupancy::Int=2,
-             nruns::Int=1, warmup::Int=0)
-    (; A, B, bias, C, act, M, N) = data
-    # Unlike matmul.jl, no block swizzle: on an RTX 5080 it gains under 2% here.
-    grid = (cld(M, tm), cld(N, tn))
-    launch() = @cuda backend=cuTile blocks=grid occupancy=occupancy fused_gemm_kernel(
-        C, A, B, bias, act, ct.Constant(tm), ct.Constant(tn), ct.Constant(tk))
+function run(data; miss::Symbol=:default, nruns::Int=1, warmup::Int=0)
+    (; A, B, bias, C, act) = data
 
-    launch()
+    # the first call compiles, and searches if asked to
+    fused_gemm!(C, A, B, bias, act; miss)
     CUDA.@sync for _ in 1:warmup
-        launch()
+        fused_gemm!(C, A, B, bias, act; miss)
     end
 
     times = Float64[]
     NVTX.@range "cuTile" begin
         for i in 1:nruns
             NVTX.@range "run $i" begin
-                t = CUDA.@elapsed launch()
+                t = CUDA.@elapsed fused_gemm!(C, A, B, bias, act; miss)
                 push!(times, t * 1000)  # ms
             end
         end
@@ -139,11 +161,16 @@ end
  Main
 =============================================================================#
 
-function test_fused_gemm(M, N, K, tm, tn, tk; T=Float16, S=T, act=gelu, name=nothing)
-    name = something(name, "act.(A * B .+ bias'), ($M x $K) @ ($K x $N), $S → $T, act=$act, tiles=$tm x $tn x $tk")
+function test_fused_gemm(M, N, K, tiles=nothing; T=Float16, S=T, act=gelu, name=nothing)
+    name = something(name, "act.(A * B .+ bias'), ($M x $K) @ ($K x $N), $S → $T, act=$act, " *
+                           (tiles === nothing ? "tuned tiles" : "tiles=$(join(tiles, " x "))"))
     println("--- $name ---")
     data = prepare(; M, N, K, T, S, act)
-    result = run(data; tm, tn, tk)
+    result = if tiles === nothing
+        run(data)
+    else
+        (; C=fused_gemm!(data.C, data.A, data.B, data.bias, data.act, tiles...))
+    end
     verify(data, result)
     println("  passed")
 end
@@ -151,11 +178,12 @@ end
 function main()
     println("--- cuTile Fused GEMM Examples ---\n")
 
-    test_fused_gemm(256, 256, 256, 64, 64, 64)
-    test_fused_gemm(256, 256, 256, 64, 64, 64; act=silu)
-    test_fused_gemm(300, 200, 100, 64, 64, 32; act=x -> max(x, zero(x)), name="ReLU as a closure, ragged sizes")
-    test_fused_gemm(512, 256, 384, 128, 128, 64; S=ct.BFloat16, T=ct.BFloat16)
-    test_fused_gemm(256, 512, 256, 64, 128, 64; T=Float32, S=Float16, act=tanh)
+    test_fused_gemm(256, 256, 256)
+    test_fused_gemm(256, 256, 256, (64, 64, 64))
+    test_fused_gemm(256, 256, 256, (64, 64, 64); act=silu)
+    test_fused_gemm(300, 200, 100, (64, 64, 32); act=x -> max(x, zero(x)), name="ReLU as a closure, ragged sizes")
+    test_fused_gemm(512, 256, 384, (128, 128, 64); S=ct.BFloat16, T=ct.BFloat16)
+    test_fused_gemm(256, 512, 256, (64, 128, 64); T=Float32, S=Float16, act=tanh)
 
     println("\n--- All fused GEMM examples completed ---")
 end

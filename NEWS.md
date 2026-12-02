@@ -33,6 +33,9 @@ releases](https://github.com/JuliaGPU/cuTile.jl/releases).
   it throws, for tests that check that shipped records still apply. Records are
   found by the code the launch compiles to, are kept per package, and can be
   shipped with a package.
+- The matmul, batched matmul, fused GEMM, FMHA, MoE and layer-norm examples
+  choose their tile sizes and hints with `ct.@tuned`;
+  `examples/benchmarks.jl --search` tunes their launches on the GPU at hand.
 
 *Minor changes*:
 

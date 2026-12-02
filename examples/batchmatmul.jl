@@ -14,7 +14,7 @@ import cuTile as ct
 # Grid: (M_tiles, N_tiles, Batch)
 function batch_matmul_kernel(A::ct.TileArray{T,3}, B::ct.TileArray{T,3}, C::ct.TileArray{T,3},
                              tm::Int, tn::Int, tk::Int) where {T}
-    # On sm_120, targeting two CTAs per SM is faster with the default tile sizes in `run`
+    # On sm_120, targeting two CTAs per SM is faster with the default tile sizes of `batch_matmul!`
     ct.@compiler_options occupancy=ct.ByTarget(v"12.0" => 2)
 
     # Grid dimensions (1-indexed)
@@ -59,6 +59,35 @@ function batch_matmul_kernel(A::ct.TileArray{T,3}, B::ct.TileArray{T,3}, C::ct.T
 end
 
 #=============================================================================
+ Host-side wrapper
+=============================================================================#
+
+# C[:, :, b] = A[:, :, b] * B[:, :, b] with the given tile sizes. `hints` are compiler
+# hints for the launch, overriding the kernel's `@compiler_options`.
+function batch_matmul!(C, A, B, tm, tn, tk; hints...)
+    M, N, Batch = size(C)
+    @cuda backend=cuTile blocks=(cld(M, tm), cld(N, tn), Batch) hints... batch_matmul_kernel(
+        A, B, C, ct.Constant(tm), ct.Constant(tn), ct.Constant(tk))
+    return C
+end
+
+# The same with the tile sizes and hints that tuning found for this GPU, or else the
+# first of each: 128x128 output tiles that span 128 bytes along K (see matmul.jl), and the
+# kernel's own hints. With `miss=:search`, a launch without a tuning record first tries
+# every combination and records the fastest.
+function batch_matmul!(C, A, B; miss::Symbol=:default)
+    M, N, Batch = size(C)
+    K = size(A, 2)
+    tk = eltype(A) === Float32 ? (32, 16, 64) : (64, 32, 16)
+    ct.@tuned(miss=miss,
+              key=nextpow.(2, (M, N, K, Batch)),
+              tm=(128, 64, 256), tn=(128, 64, 256), tk=tk,
+              hints=((;), (occupancy=1,), (occupancy=2,), (occupancy=4,))) do (; tm, tn, tk, hints)
+        batch_matmul!(C, A, B, tm, tn, tk; hints...)
+    end
+end
+
+#=============================================================================
  Example harness
 =============================================================================#
 
@@ -76,21 +105,20 @@ function prepare(; benchmark::Bool=false,
     )
 end
 
-# `tk` makes tiles span 128 bytes along K (see matmul.jl)
-function run(data; tm::Int=128, tn::Int=128, tk::Int=eltype(data.A) === Float32 ? 32 : 64,
-             nruns::Int=1, warmup::Int=0)
-    (; A, B, C, M, N, Batch) = data
-    grid = (cld(M, tm), cld(N, tn), Batch)
+function run(data; miss::Symbol=:default, nruns::Int=1, warmup::Int=0)
+    (; A, B, C) = data
 
+    # the first call compiles, and searches if asked to
+    batch_matmul!(C, A, B; miss)
     CUDA.@sync for _ in 1:warmup
-        @cuda backend=cuTile blocks=grid batch_matmul_kernel(A, B, C, ct.Constant(tm), ct.Constant(tn), ct.Constant(tk))
+        batch_matmul!(C, A, B; miss)
     end
 
     times = Float64[]
     NVTX.@range "cuTile" begin
         for i in 1:nruns
             NVTX.@range "run $i" begin
-                t = CUDA.@elapsed @cuda backend=cuTile blocks=grid batch_matmul_kernel(A, B, C, ct.Constant(tm), ct.Constant(tn), ct.Constant(tk))
+                t = CUDA.@elapsed batch_matmul!(C, A, B; miss)
                 push!(times, t * 1000)  # ms
             end
         end
@@ -154,11 +182,16 @@ end
  Main
 =============================================================================#
 
-function test_batch_matmul(::Type{T}, M, K, N, Batch, tm, tn, tk; name=nothing) where T
-    name = something(name, "batch_matmul ($M x $K x $Batch) @ ($K x $N x $Batch), $T, tiles=$tm x $tn x $tk")
+function test_batch_matmul(::Type{T}, M, K, N, Batch, tiles=nothing; name=nothing) where T
+    name = something(name, "batch_matmul ($M x $K x $Batch) @ ($K x $N x $Batch), $T, " *
+                           (tiles === nothing ? "tuned tiles" : "tiles=$(join(tiles, " x "))"))
     println("--- $name ---")
     data = prepare(; M, K, N, Batch, T)
-    result = run(data; tm, tn, tk)
+    result = if tiles === nothing
+        run(data)
+    else
+        (; C=batch_matmul!(data.C, data.A, data.B, tiles...))
+    end
     verify(data, result)
     println("  passed")
 end
@@ -166,9 +199,10 @@ end
 function main()
     println("--- cuTile Batch Matrix Multiplication Examples ---\n")
 
-    test_batch_matmul(Float32, 256, 128, 256, 4, 32, 32, 32)
-    test_batch_matmul(Float32, 512, 256, 512, 4, 64, 64, 64)
-    test_batch_matmul(Float16, 512, 256, 1024, 4, 128, 256, 64)
+    test_batch_matmul(Float32, 256, 128, 256, 4)
+    test_batch_matmul(Float32, 256, 128, 256, 4, (32, 32, 32))
+    test_batch_matmul(Float32, 512, 256, 512, 4, (64, 64, 64))
+    test_batch_matmul(Float16, 512, 256, 1024, 4, (128, 256, 64))
 
     println("\n--- All batch matmul examples completed ---")
 end
