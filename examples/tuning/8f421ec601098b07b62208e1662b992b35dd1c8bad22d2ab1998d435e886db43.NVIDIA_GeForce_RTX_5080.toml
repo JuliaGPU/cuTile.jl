@@ -1,0 +1,59 @@
+capability = "12.0.0"
+config = "(tile_n = 4096, hints = (occupancy = 2,))"
+cutile = "1.1.0"
+date = "2026-12-02T19:13:30"
+default_time = 0.00018156075
+device = "NVIDIA GeForce RTX 5080"
+index = 7
+kernels = "layer_norm_fwd"
+tileiras = "13.5.37"
+time = 0.0001608656
+
+[[trials]]
+config = "(tile_n = 4096, hints = NamedTuple())"
+samples = 10
+time = 0.00018156075
+[[trials]]
+config = "(tile_n = 1024, hints = NamedTuple())"
+samples = 3
+time = 0.00024208433333333332
+[[trials]]
+config = "(tile_n = 2048, hints = NamedTuple())"
+samples = 10
+time = 0.00017945925
+[[trials]]
+config = "(tile_n = 4096, hints = (occupancy = 1,))"
+samples = 10
+time = 0.0001804902
+[[trials]]
+config = "(tile_n = 1024, hints = (occupancy = 1,))"
+samples = 3
+time = 0.00024198433333333334
+[[trials]]
+config = "(tile_n = 2048, hints = (occupancy = 1,))"
+samples = 10
+time = 0.00017857879999999999
+[[trials]]
+config = "(tile_n = 4096, hints = (occupancy = 2,))"
+samples = 10
+time = 0.0001608656
+[[trials]]
+config = "(tile_n = 1024, hints = (occupancy = 2,))"
+samples = 10
+time = 0.00017179400000000002
+[[trials]]
+config = "(tile_n = 2048, hints = (occupancy = 2,))"
+samples = 10
+time = 0.000159483
+[[trials]]
+config = "(tile_n = 4096, hints = (occupancy = 4,))"
+samples = 10
+time = 0.0001803258
+[[trials]]
+config = "(tile_n = 1024, hints = (occupancy = 4,))"
+samples = 10
+time = 0.0001604528
+[[trials]]
+config = "(tile_n = 2048, hints = (occupancy = 4,))"
+samples = 10
+time = 0.0001785746

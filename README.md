@@ -88,6 +88,9 @@ julia --project=examples examples/benchmarks.jl  # Julia
 uv run python examples/benchmarks.py             # Python (for comparison)
 ```
 
+The Julia examples use the tuning records they ship (made on an RTX 5080) where these
+apply; pass `--search` to tune the launches that have no applicable record first.
+
 Results comparing cuTile.jl against cuTile Python on an RTX 5080 (`tileiras` 13.2.51, 20
 runs, 5 warmup, min time reported):
 

@@ -26,9 +26,23 @@ releases](https://github.com/JuliaGPU/cuTile.jl/releases).
   command that assembles it, its disassembly, the CUBIN, PTX and SASS. The
   bytecode serves as a reproducer for `tileiras` problems; `debuginfo=false`
   leaves source locations, which include absolute file paths, out of it.
+- `ct.autotune(f, space)` selects the fastest configuration of a launch, such as
+  its tile sizes and compiler hints, from a search space: it compiles the
+  configurations concurrently, then times those that compiled.
+- `ct.@tuned(space...) do cfg … end` launches with the configuration a tuning
+  record names, or else the first one; with `search=true` a launch without a
+  record searches the space first and saves the winner. Records are found by
+  the code the launch compiles to, are kept per package, and can be shipped
+  with a package.
+- The matmul, batched matmul, fused GEMM, FMHA, MoE and layer-norm examples
+  choose their tile sizes and hints with `ct.@tuned`, and ship tuning records
+  for the RTX 5080; `examples/benchmarks.jl --search` tunes the launches that
+  have no applicable record.
 
 *Minor changes*:
 
+- cuTile.jl requires CUDA.jl 6.6, whose `@cuda` accepts splatted keyword
+  arguments, such as a configuration's compiler hints.
 - `CUDA_Tile_jll` is no longer a dependency. `code_tiled` and
   `@device_code_tiled` disassemble with the `tileirdisasm` that ships with CUDA
   13.4 and newer, which `CUDA_Compiler_jll` selects by default on any CUDA 13

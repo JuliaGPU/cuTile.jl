@@ -1,0 +1,443 @@
+capability = "12.0.0"
+config = "(tm = 64, tn = 128, tk = 32, hints = NamedTuple())"
+cutile = "1.1.0"
+date = "2026-12-02T19:05:08"
+default_time = 0.00251262
+device = "NVIDIA GeForce RTX 5080"
+index = 2
+kernels = "matmul_kernel"
+tileiras = "13.5.37"
+time = 0.002445145
+
+[[trials]]
+config = "(tm = 128, tn = 128, tk = 32, hints = NamedTuple())"
+samples = 10
+time = 0.00251262
+[[trials]]
+config = "(tm = 64, tn = 128, tk = 32, hints = NamedTuple())"
+samples = 10
+time = 0.002445145
+[[trials]]
+config = "(tm = 256, tn = 128, tk = 32, hints = NamedTuple())"
+samples = 1
+time = 0.006360758
+[[trials]]
+config = "(tm = 128, tn = 64, tk = 32, hints = NamedTuple())"
+samples = 10
+time = 0.002475521
+[[trials]]
+config = "(tm = 64, tn = 64, tk = 32, hints = NamedTuple())"
+samples = 10
+time = 0.002569516
+[[trials]]
+config = "(tm = 256, tn = 64, tk = 32, hints = NamedTuple())"
+samples = 10
+time = 0.002574105
+[[trials]]
+config = "(tm = 128, tn = 256, tk = 32, hints = NamedTuple())"
+samples = 3
+time = 0.004758744
+[[trials]]
+config = "(tm = 64, tn = 256, tk = 32, hints = NamedTuple())"
+samples = 10
+time = 0.002542306
+[[trials]]
+config = "(tm = 256, tn = 256, tk = 32, hints = NamedTuple())"
+samples = 1
+time = 0.016458837
+[[trials]]
+config = "(tm = 128, tn = 128, tk = 16, hints = NamedTuple())"
+samples = 10
+time = 0.002647231
+[[trials]]
+config = "(tm = 64, tn = 128, tk = 16, hints = NamedTuple())"
+samples = 10
+time = 0.002502792
+[[trials]]
+config = "(tm = 256, tn = 128, tk = 16, hints = NamedTuple())"
+samples = 1
+time = 0.008359511
+[[trials]]
+config = "(tm = 128, tn = 64, tk = 16, hints = NamedTuple())"
+samples = 10
+time = 0.002497612
+[[trials]]
+config = "(tm = 64, tn = 64, tk = 16, hints = NamedTuple())"
+samples = 10
+time = 0.002512279
+[[trials]]
+config = "(tm = 256, tn = 64, tk = 16, hints = NamedTuple())"
+samples = 10
+time = 0.002587961
+[[trials]]
+config = "(tm = 128, tn = 256, tk = 16, hints = NamedTuple())"
+samples = 1
+time = 0.006409218
+[[trials]]
+config = "(tm = 64, tn = 256, tk = 16, hints = NamedTuple())"
+samples = 10
+time = 0.003004366
+[[trials]]
+config = "(tm = 256, tn = 256, tk = 16, hints = NamedTuple())"
+samples = 1
+time = 0.024643212
+[[trials]]
+config = "(tm = 128, tn = 128, tk = 64, hints = NamedTuple())"
+samples = 3
+time = 0.003810207
+[[trials]]
+config = "(tm = 64, tn = 128, tk = 64, hints = NamedTuple())"
+samples = 10
+time = 0.002669883
+[[trials]]
+config = "(tm = 256, tn = 128, tk = 64, hints = NamedTuple())"
+samples = 3
+time = 0.004805091
+[[trials]]
+config = "(tm = 128, tn = 64, tk = 64, hints = NamedTuple())"
+samples = 10
+time = 0.00252847
+[[trials]]
+config = "(tm = 64, tn = 64, tk = 64, hints = NamedTuple())"
+samples = 10
+time = 0.002490068
+[[trials]]
+config = "(tm = 256, tn = 64, tk = 64, hints = NamedTuple())"
+samples = 1
+time = 0.005103136
+[[trials]]
+config = "(tm = 128, tn = 256, tk = 64, hints = NamedTuple())"
+samples = 3
+time = 0.004124353
+[[trials]]
+config = "(tm = 64, tn = 256, tk = 64, hints = NamedTuple())"
+samples = 10
+time = 0.002891136
+[[trials]]
+config = "(tm = 256, tn = 256, tk = 64, hints = NamedTuple())"
+samples = 1
+time = 0.007606519
+[[trials]]
+config = "(tm = 128, tn = 128, tk = 32, hints = (occupancy = 1,))"
+samples = 10
+time = 0.002567442
+[[trials]]
+config = "(tm = 64, tn = 128, tk = 32, hints = (occupancy = 1,))"
+samples = 10
+time = 0.002815324
+[[trials]]
+config = "(tm = 256, tn = 128, tk = 32, hints = (occupancy = 1,))"
+samples = 1
+time = 0.005483774
+[[trials]]
+config = "(tm = 128, tn = 64, tk = 32, hints = (occupancy = 1,))"
+samples = 10
+time = 0.002748309
+[[trials]]
+config = "(tm = 64, tn = 64, tk = 32, hints = (occupancy = 1,))"
+samples = 10
+time = 0.002836463
+[[trials]]
+config = "(tm = 256, tn = 64, tk = 32, hints = (occupancy = 1,))"
+samples = 10
+time = 0.002721409
+[[trials]]
+config = "(tm = 128, tn = 256, tk = 32, hints = (occupancy = 1,))"
+samples = 10
+time = 0.002820143
+[[trials]]
+config = "(tm = 64, tn = 256, tk = 32, hints = (occupancy = 1,))"
+samples = 10
+time = 0.002725707
+[[trials]]
+config = "(tm = 256, tn = 256, tk = 32, hints = (occupancy = 1,))"
+samples = 1
+time = 0.008606321
+[[trials]]
+config = "(tm = 128, tn = 128, tk = 16, hints = (occupancy = 1,))"
+samples = 10
+time = 0.002552614
+[[trials]]
+config = "(tm = 64, tn = 128, tk = 16, hints = (occupancy = 1,))"
+samples = 10
+time = 0.00278083
+[[trials]]
+config = "(tm = 256, tn = 128, tk = 16, hints = (occupancy = 1,))"
+samples = 3
+time = 0.004286905
+[[trials]]
+config = "(tm = 128, tn = 64, tk = 16, hints = (occupancy = 1,))"
+samples = 10
+time = 0.002938333
+[[trials]]
+config = "(tm = 64, tn = 64, tk = 16, hints = (occupancy = 1,))"
+samples = 10
+time = 0.003036917
+[[trials]]
+config = "(tm = 256, tn = 64, tk = 16, hints = (occupancy = 1,))"
+samples = 10
+time = 0.002884834
+[[trials]]
+config = "(tm = 128, tn = 256, tk = 16, hints = (occupancy = 1,))"
+samples = 10
+time = 0.002869455
+[[trials]]
+config = "(tm = 64, tn = 256, tk = 16, hints = (occupancy = 1,))"
+samples = 10
+time = 0.002653313
+[[trials]]
+config = "(tm = 256, tn = 256, tk = 16, hints = (occupancy = 1,))"
+samples = 1
+time = 0.014236347
+[[trials]]
+config = "(tm = 128, tn = 128, tk = 64, hints = (occupancy = 1,))"
+samples = 10
+time = 0.002608548
+[[trials]]
+config = "(tm = 64, tn = 128, tk = 64, hints = (occupancy = 1,))"
+samples = 3
+time = 0.003338749
+[[trials]]
+config = "(tm = 256, tn = 128, tk = 64, hints = (occupancy = 1,))"
+samples = 3
+time = 0.004469416
+[[trials]]
+config = "(tm = 128, tn = 64, tk = 64, hints = (occupancy = 1,))"
+samples = 10
+time = 0.002670114
+[[trials]]
+config = "(tm = 64, tn = 64, tk = 64, hints = (occupancy = 1,))"
+samples = 10
+time = 0.002891796
+[[trials]]
+config = "(tm = 256, tn = 64, tk = 64, hints = (occupancy = 1,))"
+samples = 3
+time = 0.003503065
+[[trials]]
+config = "(tm = 128, tn = 256, tk = 64, hints = (occupancy = 1,))"
+samples = 3
+time = 0.004107952
+[[trials]]
+config = "(tm = 64, tn = 256, tk = 64, hints = (occupancy = 1,))"
+samples = 10
+time = 0.002898559
+[[trials]]
+config = "(tm = 256, tn = 256, tk = 64, hints = (occupancy = 1,))"
+samples = 1
+time = 0.007573276
+[[trials]]
+config = "(tm = 128, tn = 128, tk = 32, hints = (occupancy = 2,))"
+samples = 10
+time = 0.002515465
+[[trials]]
+config = "(tm = 64, tn = 128, tk = 32, hints = (occupancy = 2,))"
+samples = 10
+time = 0.002447709
+[[trials]]
+config = "(tm = 256, tn = 128, tk = 32, hints = (occupancy = 2,))"
+samples = 1
+time = 0.006376287
+[[trials]]
+config = "(tm = 128, tn = 64, tk = 32, hints = (occupancy = 2,))"
+samples = 10
+time = 0.002476252
+[[trials]]
+config = "(tm = 64, tn = 64, tk = 32, hints = (occupancy = 2,))"
+samples = 10
+time = 0.002569116
+[[trials]]
+config = "(tm = 256, tn = 64, tk = 32, hints = (occupancy = 2,))"
+samples = 10
+time = 0.002568384
+[[trials]]
+config = "(tm = 128, tn = 256, tk = 32, hints = (occupancy = 2,))"
+samples = 3
+time = 0.004772239
+[[trials]]
+config = "(tm = 64, tn = 256, tk = 32, hints = (occupancy = 2,))"
+samples = 10
+time = 0.002545352
+[[trials]]
+config = "(tm = 256, tn = 256, tk = 32, hints = (occupancy = 2,))"
+samples = 1
+time = 0.016575495
+[[trials]]
+config = "(tm = 128, tn = 128, tk = 16, hints = (occupancy = 2,))"
+samples = 10
+time = 0.002649495
+[[trials]]
+config = "(tm = 64, tn = 128, tk = 16, hints = (occupancy = 2,))"
+samples = 10
+time = 0.002499857
+[[trials]]
+config = "(tm = 256, tn = 128, tk = 16, hints = (occupancy = 2,))"
+samples = 1
+time = 0.008308516
+[[trials]]
+config = "(tm = 128, tn = 64, tk = 16, hints = (occupancy = 2,))"
+samples = 10
+time = 0.002501459
+[[trials]]
+config = "(tm = 64, tn = 64, tk = 16, hints = (occupancy = 2,))"
+samples = 10
+time = 0.002514394
+[[trials]]
+config = "(tm = 256, tn = 64, tk = 16, hints = (occupancy = 2,))"
+samples = 10
+time = 0.002594182
+[[trials]]
+config = "(tm = 128, tn = 256, tk = 16, hints = (occupancy = 2,))"
+samples = 1
+time = 0.006404319
+[[trials]]
+config = "(tm = 64, tn = 256, tk = 16, hints = (occupancy = 2,))"
+samples = 10
+time = 0.003007532
+[[trials]]
+config = "(tm = 256, tn = 256, tk = 16, hints = (occupancy = 2,))"
+samples = 1
+time = 0.024678177
+[[trials]]
+config = "(tm = 128, tn = 128, tk = 64, hints = (occupancy = 2,))"
+samples = 3
+time = 0.003815937
+[[trials]]
+config = "(tm = 64, tn = 128, tk = 64, hints = (occupancy = 2,))"
+samples = 10
+time = 0.002667228
+[[trials]]
+config = "(tm = 256, tn = 128, tk = 64, hints = (occupancy = 2,))"
+samples = 3
+time = 0.004739909
+[[trials]]
+config = "(tm = 128, tn = 64, tk = 64, hints = (occupancy = 2,))"
+samples = 10
+time = 0.002496891
+[[trials]]
+config = "(tm = 64, tn = 64, tk = 64, hints = (occupancy = 2,))"
+samples = 10
+time = 0.002472926
+[[trials]]
+config = "(tm = 256, tn = 64, tk = 64, hints = (occupancy = 2,))"
+samples = 1
+time = 0.005089991
+[[trials]]
+config = "(tm = 128, tn = 256, tk = 64, hints = (occupancy = 2,))"
+samples = 3
+time = 0.004114204
+[[trials]]
+config = "(tm = 64, tn = 256, tk = 64, hints = (occupancy = 2,))"
+samples = 10
+time = 0.002878341
+[[trials]]
+config = "(tm = 256, tn = 256, tk = 64, hints = (occupancy = 2,))"
+samples = 1
+time = 0.007583615
+[[trials]]
+config = "(tm = 128, tn = 128, tk = 32, hints = (occupancy = 4,))"
+samples = 1
+time = 0.006788855
+[[trials]]
+config = "(tm = 64, tn = 128, tk = 32, hints = (occupancy = 4,))"
+samples = 10
+time = 0.002711962
+[[trials]]
+config = "(tm = 256, tn = 128, tk = 32, hints = (occupancy = 4,))"
+samples = 1
+time = 0.042781558
+[[trials]]
+config = "(tm = 128, tn = 64, tk = 32, hints = (occupancy = 4,))"
+samples = 10
+time = 0.002799083
+[[trials]]
+config = "(tm = 64, tn = 64, tk = 32, hints = (occupancy = 4,))"
+samples = 10
+time = 0.002984279
+[[trials]]
+config = "(tm = 256, tn = 64, tk = 32, hints = (occupancy = 4,))"
+samples = 1
+time = 0.007852266
+[[trials]]
+config = "(tm = 128, tn = 256, tk = 32, hints = (occupancy = 4,))"
+samples = 1
+time = 0.014069918
+[[trials]]
+config = "(tm = 64, tn = 256, tk = 32, hints = (occupancy = 4,))"
+samples = 1
+time = 0.007233854
+[[trials]]
+config = "(tm = 256, tn = 256, tk = 32, hints = (occupancy = 4,))"
+samples = 1
+time = 0.064716435
+[[trials]]
+config = "(tm = 128, tn = 128, tk = 16, hints = (occupancy = 4,))"
+samples = 1
+time = 0.013231956
+[[trials]]
+config = "(tm = 64, tn = 128, tk = 16, hints = (occupancy = 4,))"
+samples = 10
+time = 0.002546644
+[[trials]]
+config = "(tm = 256, tn = 128, tk = 16, hints = (occupancy = 4,))"
+samples = 1
+time = 0.045648087
+[[trials]]
+config = "(tm = 128, tn = 64, tk = 16, hints = (occupancy = 4,))"
+samples = 10
+time = 0.002482935
+[[trials]]
+config = "(tm = 64, tn = 64, tk = 16, hints = (occupancy = 4,))"
+samples = 10
+time = 0.002515936
+[[trials]]
+config = "(tm = 256, tn = 64, tk = 16, hints = (occupancy = 4,))"
+samples = 1
+time = 0.025889754
+[[trials]]
+config = "(tm = 128, tn = 256, tk = 16, hints = (occupancy = 4,))"
+samples = 1
+time = 0.020995227
+[[trials]]
+config = "(tm = 64, tn = 256, tk = 16, hints = (occupancy = 4,))"
+samples = 1
+time = 0.014772756
+[[trials]]
+config = "(tm = 256, tn = 256, tk = 16, hints = (occupancy = 4,))"
+samples = 1
+time = 0.081747257
+[[trials]]
+config = "(tm = 128, tn = 128, tk = 64, hints = (occupancy = 4,))"
+samples = 10
+time = 0.002610502
+[[trials]]
+config = "(tm = 64, tn = 128, tk = 64, hints = (occupancy = 4,))"
+samples = 3
+time = 0.003332698
+[[trials]]
+config = "(tm = 256, tn = 128, tk = 64, hints = (occupancy = 4,))"
+samples = 3
+time = 0.004476859
+[[trials]]
+config = "(tm = 128, tn = 64, tk = 64, hints = (occupancy = 4,))"
+samples = 10
+time = 0.002671617
+[[trials]]
+config = "(tm = 64, tn = 64, tk = 64, hints = (occupancy = 4,))"
+samples = 10
+time = 0.002895724
+[[trials]]
+config = "(tm = 256, tn = 64, tk = 64, hints = (occupancy = 4,))"
+samples = 3
+time = 0.003507454
+[[trials]]
+config = "(tm = 128, tn = 256, tk = 64, hints = (occupancy = 4,))"
+samples = 3
+time = 0.004113612
+[[trials]]
+config = "(tm = 64, tn = 256, tk = 64, hints = (occupancy = 4,))"
+samples = 10
+time = 0.002896415
+[[trials]]
+config = "(tm = 256, tn = 256, tk = 64, hints = (occupancy = 4,))"
+samples = 1
+time = 0.007578286

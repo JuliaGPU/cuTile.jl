@@ -1,0 +1,155 @@
+capability = "12.0.0"
+config = "(tile_n = 64, tile_k = 64, hints = NamedTuple())"
+cutile = "1.1.0"
+date = "2026-12-02T19:13:27"
+default_time = 0.00022093799999999998
+device = "NVIDIA GeForce RTX 5080"
+index = 2
+kernels = "fused_moe_kernel"
+tileiras = "13.5.37"
+time = 0.000201325
+
+[[trials]]
+config = "(tile_n = 128, tile_k = 64, hints = NamedTuple())"
+samples = 10
+time = 0.00022093799999999998
+[[trials]]
+config = "(tile_n = 64, tile_k = 64, hints = NamedTuple())"
+samples = 10
+time = 0.000201325
+[[trials]]
+config = "(tile_n = 128, tile_k = 32, hints = NamedTuple())"
+samples = 10
+time = 0.00022726333333333336
+[[trials]]
+config = "(tile_n = 64, tile_k = 32, hints = NamedTuple())"
+samples = 10
+time = 0.00020393475
+[[trials]]
+config = "(tile_n = 128, tile_k = 128, hints = NamedTuple())"
+samples = 3
+time = 0.00025237666666666665
+[[trials]]
+config = "(tile_n = 64, tile_k = 128, hints = NamedTuple())"
+samples = 3
+time = 0.000250697
+[[trials]]
+config = "(tile_n = 128, tile_k = 64, hints = (occupancy = 1,))"
+samples = 3
+time = 0.0003261775
+[[trials]]
+config = "(tile_n = 64, tile_k = 64, hints = (occupancy = 1,))"
+samples = 10
+time = 0.0002056455
+[[trials]]
+config = "(tile_n = 128, tile_k = 32, hints = (occupancy = 1,))"
+samples = 3
+time = 0.00026403166666666666
+[[trials]]
+config = "(tile_n = 64, tile_k = 32, hints = (occupancy = 1,))"
+samples = 10
+time = 0.00021991975
+[[trials]]
+config = "(tile_n = 128, tile_k = 128, hints = (occupancy = 1,))"
+samples = 3
+time = 0.0003485895
+[[trials]]
+config = "(tile_n = 64, tile_k = 128, hints = (occupancy = 1,))"
+samples = 3
+time = 0.0002644223333333333
+[[trials]]
+config = "(tile_n = 128, tile_k = 64, hints = (occupancy = 2,))"
+samples = 10
+time = 0.00021916825
+[[trials]]
+config = "(tile_n = 64, tile_k = 64, hints = (occupancy = 2,))"
+samples = 10
+time = 0.000199797
+[[trials]]
+config = "(tile_n = 128, tile_k = 32, hints = (occupancy = 2,))"
+samples = 10
+time = 0.0002257705
+[[trials]]
+config = "(tile_n = 64, tile_k = 32, hints = (occupancy = 2,))"
+samples = 10
+time = 0.0002047415
+[[trials]]
+config = "(tile_n = 128, tile_k = 128, hints = (occupancy = 2,))"
+samples = 3
+time = 0.00025193599999999997
+[[trials]]
+config = "(tile_n = 64, tile_k = 128, hints = (occupancy = 2,))"
+samples = 3
+time = 0.00025624066666666667
+[[trials]]
+config = "(tile_n = 128, tile_k = 64, hints = (occupancy = 4,))"
+samples = 3
+time = 0.000324725
+[[trials]]
+config = "(tile_n = 64, tile_k = 64, hints = (occupancy = 4,))"
+samples = 10
+time = 0.00020518975
+[[trials]]
+config = "(tile_n = 128, tile_k = 32, hints = (occupancy = 4,))"
+samples = 1
+time = 0.000761237
+[[trials]]
+config = "(tile_n = 64, tile_k = 32, hints = (occupancy = 4,))"
+samples = 10
+time = 0.000224601
+[[trials]]
+config = "(tile_n = 128, tile_k = 128, hints = (occupancy = 4,))"
+samples = 3
+time = 0.0003464905
+[[trials]]
+config = "(tile_n = 64, tile_k = 128, hints = (occupancy = 4,))"
+samples = 3
+time = 0.000262973
+[[trials]]
+config = "(tile_n = 128, tile_k = 64, hints = (num_worker_warps = 8,))"
+samples = 10
+time = 0.0002448726666666667
+[[trials]]
+config = "(tile_n = 64, tile_k = 64, hints = (num_worker_warps = 8,))"
+samples = 10
+time = 0.00020553525
+[[trials]]
+config = "(tile_n = 128, tile_k = 32, hints = (num_worker_warps = 8,))"
+samples = 10
+time = 0.0002338005
+[[trials]]
+config = "(tile_n = 64, tile_k = 32, hints = (num_worker_warps = 8,))"
+samples = 10
+time = 0.000210908
+[[trials]]
+config = "(tile_n = 128, tile_k = 128, hints = (num_worker_warps = 8,))"
+samples = 3
+time = 0.000252263
+[[trials]]
+config = "(tile_n = 64, tile_k = 128, hints = (num_worker_warps = 8,))"
+samples = 10
+time = 0.00023312425
+[[trials]]
+config = "(tile_n = 128, tile_k = 64, hints = (occupancy = 2, num_worker_warps = 8))"
+samples = 10
+time = 0.0002432733333333333
+[[trials]]
+config = "(tile_n = 64, tile_k = 64, hints = (occupancy = 2, num_worker_warps = 8))"
+samples = 10
+time = 0.00020519225
+[[trials]]
+config = "(tile_n = 128, tile_k = 32, hints = (occupancy = 2, num_worker_warps = 8))"
+samples = 10
+time = 0.000233595
+[[trials]]
+config = "(tile_n = 64, tile_k = 32, hints = (occupancy = 2, num_worker_warps = 8))"
+samples = 10
+time = 0.00021082
+[[trials]]
+config = "(tile_n = 128, tile_k = 128, hints = (occupancy = 2, num_worker_warps = 8))"
+samples = 3
+time = 0.00025126799999999997
+[[trials]]
+config = "(tile_n = 64, tile_k = 128, hints = (occupancy = 2, num_worker_warps = 8))"
+samples = 10
+time = 0.0002322875

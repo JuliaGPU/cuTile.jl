@@ -143,19 +143,36 @@ end
  Host-side wrapper
 =============================================================================#
 
+# Out = attention(Q, K, V) with the given tile sizes. `hints` are compiler hints for the
+# launch, overriding the kernel's `@compiler_options`.
+function fmha!(Out, Q, K, V, qk_scale, input_pos, query_group_size, causal, tile_m, tile_n;
+               hints...)
+    D_k, SeqLen_Q, Heads, Batch = size(Q)
+    SeqLen_KV = size(K, 2)
+    even_k = (SeqLen_KV % tile_n) == 0
+    grid = (cld(SeqLen_Q, tile_m), Batch * Heads)
+    @cuda backend=cuTile blocks=grid hints... fmha_kernel(
+        Q, K, V, Out, qk_scale, Int32(input_pos), ct.Constant(D_k), ct.Constant(Heads),
+        ct.Constant(tile_m), ct.Constant(tile_n), ct.Constant(query_group_size),
+        ct.Constant(causal), ct.Constant(even_k))
+    return Out
+end
+
 # On sm_120, 128x128 tiles spill registers at occupancy 2 and run at less than half
 # the speed of 64x64 tiles, which TileGym uses on sm_120 and sm_121.
 default_tiles() = capability(device()).major == 12 ? (64, 64) : (128, 128)
 
+# Uses the tile sizes and hints that tuning found for this GPU, or else the first of
+# each: `default_tiles()` and the kernel's own hints. With `search=true`, a launch
+# without a tuning record first tries every combination and records the fastest.
 function cutile_fmha(Q::CuArray{T}, K::CuArray{T}, V::CuArray{T};
                      qk_scale::Union{Float32,Nothing}=nothing,
                      input_pos::Int=0,
-                     tile_m::Int=default_tiles()[1], tile_n::Int=default_tiles()[2],
                      query_group_size::Int=1,
-                     causal::Bool=false) where {T}
+                     causal::Bool=false,
+                     search::Bool=false) where {T}
     D_k, SeqLen_Q, Heads, Batch = size(Q)
     D_v, SeqLen_KV, KV_Heads, _ = size(V)
-    even_k = (SeqLen_KV % tile_n) == 0
 
     if qk_scale === nothing
         qk_scale = Float32(1.0 / sqrt(D_k))
@@ -163,12 +180,19 @@ function cutile_fmha(Q::CuArray{T}, K::CuArray{T}, V::CuArray{T};
 
     Out = CuArray{T}(undef, D_v, SeqLen_Q, Heads, Batch)
 
-    grid_x = cld(SeqLen_Q, tile_m)
-    grid_y = Batch * Heads
-
-    @cuda backend=cuTile blocks=(grid_x, grid_y) fmha_kernel(Q, K, V, Out, qk_scale, Int32(input_pos), ct.Constant(D_k), ct.Constant(Heads), ct.Constant(tile_m), ct.Constant(tile_n), ct.Constant(query_group_size), ct.Constant(causal), ct.Constant(even_k))
-
-    return Out
+    tm, tn = default_tiles()
+    # Tuning choices are remembered per call site for the session, so values that differ
+    # between calls and that the kernel takes as constants go in `key`, as does the
+    # problem size. That includes SeqLen_KV exactly, as whether the tiles divide it
+    # decides `even_k`.
+    ct.@tuned(search=search, shipped=joinpath(@__DIR__, "tuning"),
+              key=(D_k, Heads, query_group_size, causal, nextpow(2, SeqLen_Q), SeqLen_KV,
+                   nextpow(2, Batch)),
+              tile_m=unique((tm, 64, 128)), tile_n=unique((tn, 64, 128)),
+              hints=((;), (occupancy=1,), (occupancy=4,))) do (; tile_m, tile_n, hints)
+        fmha!(Out, Q, K, V, qk_scale, input_pos, query_group_size, causal, tile_m, tile_n;
+              hints...)
+    end
 end
 
 
@@ -236,7 +260,6 @@ function prepare(; benchmark::Bool=false,
                   d_k::Int = 64, d_v::Int = 64,
                   query_group_size::Int = 1,
                   causal::Bool = true,
-                  tile_m::Int = default_tiles()[1], tile_n::Int = default_tiles()[2],
                   T::DataType = Float16)
     kv_heads = heads ÷ query_group_size
 
@@ -248,26 +271,26 @@ function prepare(; benchmark::Bool=false,
     return (;
         Q, K, V,
         batch, heads, seq_q, seq_kv, d_k, d_v,
-        query_group_size, causal,
-        tile_m, tile_n
+        query_group_size, causal
     )
 end
 
 
-function run(data; nruns::Int=1, warmup::Int=0)
-    (; Q, K, V, causal, tile_m, tile_n, query_group_size) = data
+function run(data; search::Bool=false, nruns::Int=1, warmup::Int=0)
+    (; Q, K, V, causal, query_group_size) = data
 
+    # the first call compiles, and searches if asked to
+    out = cutile_fmha(Q, K, V; query_group_size, causal, search)
     CUDA.@sync for _ in 1:warmup
-        cutile_fmha(Q, K, V; tile_m, tile_n, query_group_size, causal)
+        cutile_fmha(Q, K, V; query_group_size, causal, search)
     end
 
     times = Float64[]
-    out = nothing
     NVTX.@range "cuTile" begin
         for i in 1:nruns
             NVTX.@range "run $i" begin
                 t = CUDA.@elapsed begin
-                    out = cutile_fmha(Q, K, V; tile_m, tile_n, query_group_size, causal)
+                    out = cutile_fmha(Q, K, V; query_group_size, causal, search)
                 end
                 push!(times, t * 1000)  # ms
             end
@@ -304,13 +327,12 @@ end
 =============================================================================#
 
 function test_fmha(batch, heads, seq_q, seq_kv, d_k, d_v;
-                   causal=false, tile_m=default_tiles()[1], tile_n=default_tiles()[2],
-                   query_group_size=1, T=Float16, name=nothing)
+                   causal=false, query_group_size=1, T=Float16, name=nothing)
     name = something(name, "fmha B=$batch H=$heads M=$seq_q N=$seq_kv " *
                            "D=$d_k causal=$causal $T")
     println("--- $name ---")
     data = prepare(; batch, heads, seq_q, seq_kv, d_k, d_v,
-                    query_group_size, causal, tile_m, tile_n, T)
+                    query_group_size, causal, T)
     result = run(data)
     verify(data, result)
     println("  passed")

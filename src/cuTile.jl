@@ -8,6 +8,7 @@ using IRStructurizer: Block, ControlFlowOp, BlockArgument,
 import IRStructurizer: operands, replace_uses!, insert_before!
 
 using Base: compilerbarrier, donotdelete
+using Base.ScopedValues: ScopedValue, with
 using Core: MethodInstance, CodeInfo, SSAValue, Argument,
             ReturnNode, PiNode, QuoteNode, GlobalRef
 using Core.Compiler
@@ -20,6 +21,8 @@ using EnumX
 public BFloat16
 
 import CompilerCaching
+import Scratch
+import TOML
 using CompilerCaching: CacheView, method_instance, match_method_instance, typeinf!, seeded,
                        results, get_source
 
@@ -94,10 +97,12 @@ include("tiled.jl")
 include("broadcast.jl")
 include("mapreduce.jl")
 include("launch.jl")
+include("tuning.jl")
 
 public launch, cufunction, TileKernel, TileBackend, DefaultBackend, Tiled, ByTarget,
        @compiler_options, @fpmode, @.,
-       tileiras_version, bytecode_version, versioninfo
+       tileiras_version, bytecode_version, versioninfo,
+       autotune, TuningResult, @tuned, tuned, tuning_store, clear_tuning!
 
 # World age captured at __init__ time. The compilation pipeline
 # (typeinf!, codegen, bytecode emission) is invoked in this world via

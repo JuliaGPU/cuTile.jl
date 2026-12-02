@@ -185,19 +185,35 @@ function moe_align_tile_size(topk_ids::Matrix{Int}, tile_m::Int, num_experts::In
 end
 
 
+# `topk_weights` are flattened in Python-style order (slot varies fastest), to match the
+# token ids. `tile_m` is fixed by how the tokens were sorted and padded; the other tile
+# sizes and the compiler hints are the ones tuning found for this GPU, or else the first
+# of each: `tile_n` and `tile_k` as given, and the kernel's own hints. With
+# `search=true`, a launch without a tuning record first tries every combination and
+# records the fastest.
 function invoke_fused_moe_kernel(A, B, C, topk_weights, sorted_token_ids, sorted_expert_ids;
-                                 mul_routed_weight, num_token_replicas, tile_m, tile_n, tile_k)
+                                 mul_routed_weight, num_token_replicas, tile_m, tile_n, tile_k,
+                                 search=false)
     m = length(sorted_token_ids)
     n = size(B, 2)
-    grid = cld(m, tile_m) * cld(n, tile_n)
-
-    # Flatten in Python-style order (slot varies fastest) to match token_id ordering
-    topk_weights_flat = vec(permutedims(topk_weights))
 
     # C is 3D (dim, topk, num_tokens) → flatten last two dims to (dim, total_tokens)
     C_flat = reshape(C, size(C, 1), size(C, 2) * size(C, 3))
 
-    @cuda backend=cuTile blocks=grid fused_moe_kernel(A, B, C_flat, topk_weights_flat, sorted_token_ids, sorted_expert_ids, num_token_replicas, ct.Constant(mul_routed_weight), ct.Constant(tile_m), ct.Constant(tile_n), ct.Constant(tile_k))
+    # Both matmuls of `cutile_moe` launch from here, and tuning choices are remembered
+    # per call site for the session: `key` tells them apart, by the constants that can
+    # differ between calls and by the shapes.
+    ct.@tuned(search=search, shipped=joinpath(@__DIR__, "tuning"),
+              key=(mul_routed_weight, tile_m, size(A), size(B)),
+              tile_n=unique((tile_n, 64, 128)), tile_k=unique((tile_k, 32, 64, 128)),
+              hints=((;), (occupancy=1,), (occupancy=2,), (occupancy=4,),
+                     (num_worker_warps=8,), (occupancy=2, num_worker_warps=8))) do (; tile_n, tile_k, hints)
+        grid = cld(m, tile_m) * cld(n, tile_n)
+        @cuda backend=cuTile blocks=grid hints... fused_moe_kernel(
+            A, B, C_flat, topk_weights, sorted_token_ids, sorted_expert_ids, num_token_replicas,
+            ct.Constant(mul_routed_weight), ct.Constant(tile_m), ct.Constant(tile_n),
+            ct.Constant(tile_k))
+    end
 end
 
 
@@ -218,7 +234,7 @@ end
 
 
 function cutile_moe(hidden_states::CuArray{T}, w1, w2, topk_weights, topk_ids,
-                    tile_m, tile_n, tile_k) where {T}
+                    tile_m, tile_n, tile_k; search::Bool=false) where {T}
     hidden_size, num_tokens = size(hidden_states)  # (hidden, num_tokens)
     intermediate_size = size(w2, 1)                # w2 is (inter, hidden, experts)
     num_experts = size(w1, 3)
@@ -233,13 +249,14 @@ function cutile_moe(hidden_states::CuArray{T}, w1, w2, topk_weights, topk_ids,
 
     sorted_token_ids, sorted_expert_ids = moe_align_tile_size(
         Array(topk_ids), tile_m, num_experts)
+    topk_weights_flat = vec(permutedims(topk_weights))
 
     # First matmul: hidden_states @ w1^T → gate+up projection
     invoke_fused_moe_kernel(
         hidden_states, w1, cache1,
-        topk_weights, sorted_token_ids, sorted_expert_ids;
+        topk_weights_flat, sorted_token_ids, sorted_expert_ids;
         mul_routed_weight=false, num_token_replicas=topk,
-        tile_m, tile_n, tile_k)
+        tile_m, tile_n, tile_k, search)
 
     # SiLU activation: SiLU(gate) * up
     # cache1 is (inter*2, topk, num_tokens) → flatten to (inter*2, total_tokens)
@@ -249,9 +266,9 @@ function cutile_moe(hidden_states::CuArray{T}, w1, w2, topk_weights, topk_ids,
     # Second matmul: activated @ w2^T → down projection, with routing weights
     invoke_fused_moe_kernel(
         cache2, w2, cache3,
-        topk_weights, sorted_token_ids, sorted_expert_ids;
+        topk_weights_flat, sorted_token_ids, sorted_expert_ids;
         mul_routed_weight=true, num_token_replicas=1,
-        tile_m, tile_n, tile_k)
+        tile_m, tile_n, tile_k, search)
 
     # Sum over topk slots (second dimension) for each token
     # cache3 is (hidden, topk, num_tokens) → sum over topk
@@ -344,21 +361,24 @@ function prepare(; benchmark::Bool=false,
 end
 
 
-function run(data; nruns::Int=1, warmup::Int=0)
+function run(data; search::Bool=false, nruns::Int=1, warmup::Int=0)
     (; hidden_states, w1, w2, topk_weights, topk_ids, tile_m, tile_n, tile_k) = data
 
+    # the first call compiles, and searches if asked to
+    out = cutile_moe(hidden_states, w1, w2, topk_weights, topk_ids, tile_m, tile_n, tile_k;
+                     search)
     CUDA.@sync for _ in 1:warmup
-        cutile_moe(hidden_states, w1, w2, topk_weights, topk_ids, tile_m, tile_n, tile_k)
+        cutile_moe(hidden_states, w1, w2, topk_weights, topk_ids, tile_m, tile_n, tile_k;
+                   search)
     end
 
     times = Float64[]
-    out = nothing
     NVTX.@range "cuTile" begin
         for i in 1:nruns
             NVTX.@range "run $i" begin
                 t = CUDA.@elapsed begin
                     out = cutile_moe(hidden_states, w1, w2, topk_weights, topk_ids,
-                                     tile_m, tile_n, tile_k)
+                                     tile_m, tile_n, tile_k; search)
                 end
                 push!(times, t * 1000)  # ms
             end

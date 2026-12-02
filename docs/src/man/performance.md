@@ -4,19 +4,71 @@ This chapter describes advanced performance tuning for cuTile kernels.
 
 ## Choosing tile sizes
 
-cuTile.jl has no autotuner. Tile sizes are ordinary
-[`ct.Constant`](execution.md#Compile-time-arguments) arguments, so tuning them is a
-loop on the host, with every configuration compiling its own kernel:
+Tile sizes are ordinary [`ct.Constant`](execution.md#Compile-time-arguments) arguments
+and hints are launch keywords, so the best values for a kernel can be found by trying
+them. [`ct.autotune`](@ref cuTile.autotune) does that. It takes a function that
+performs the launch for one configuration, and a search space, here every combination
+of the values given for each field:
 
 ```julia
-for (tm, tn, tk) in ((64, 128, 64), (128, 128, 32), (128, 128, 64))
-    launch() = @cuda backend=cuTile blocks=cld(M, tm) * cld(N, tn) matmul(
+space = (tm=(128, 64, 256), tn=(128, 64, 256), tk=(32, 16, 64), occupancy=(2, 1, 4))
+result = ct.autotune(space) do (; tm, tn, tk, occupancy)
+    @cuda backend=cuTile blocks=cld(M, tm) * cld(N, tn) occupancy=occupancy matmul(
         A, B, C, ct.Constant(tm), ct.Constant(tn), ct.Constant(tk))
-    launch()                                        # compile
-    t = minimum(CUDA.@elapsed(launch()) for _ in 1:20)
-    println((tm, tn, tk), ": ", round(t * 1000; digits=3), " ms")
 end
 ```
+
+`result.best` is the selected configuration, and displaying `result` ranks all of them:
+
+```
+TuningResult: best of 81 configurations is (tm = 64, tn = 128, tk = 32, occupancy = 2)
+compiled in 4.0 s, timed in 3.5 s
+  time (ms)          samples  configuration
+      2.422    1.0×       10  tm = 64, tn = 128, tk = 32, occupancy = 2  ← best
+      2.449   1.01×       10  tm = 128, tn = 64, tk = 32, occupancy = 2
+      2.457   1.01×       10  tm = 128, tn = 64, tk = 16, occupancy = 4
+      ⋮
+      81.12   33.5×        1  tm = 256, tn = 256, tk = 16, occupancy = 4
+```
+
+This is the kernel of the `Float32` matmul example at 4096³ on an RTX 5080, with the
+kernels already in the disk cache; compiling all 81 from scratch took 10–20 s. The
+first configuration of the space, the example's hand-picked default, came 10th at
+1.03×.
+
+A field can also hold several compiler hints at once, as a `NamedTuple` that is splatted
+into `@cuda`. An empty one leaves the kernel's own `@compiler_options` in effect:
+
+```julia
+space = (tm=(128, 64), tn=(128, 64),
+         hints=((;), (occupancy=2,), (occupancy=2, num_worker_warps=8)))
+result = ct.autotune(space) do (; tm, tn, hints)
+    @cuda backend=cuTile blocks=cld(M, tm) * cld(N, tn) hints... matmul(
+        A, B, C, ct.Constant(tm), ct.Constant(tn), ct.Constant(32))
+end
+```
+
+The search compiles every configuration first, concurrently, and then times them in
+turns, dropping the configurations that fall far behind. Configurations within 2% of
+the fastest count as equally fast, and the earliest of them in the space wins, so put
+the configuration you would use without tuning first. A configuration that fails to
+compile is reported in the table and skipped. The compiled kernels are the ones a
+later launch with the same arguments uses, so launching the winner needs no
+compilation, and the compiled code is cached on disk (see
+[Caching](execution.md#Caching)), so that searching again in a later session mostly
+skips `tileiras`.
+
+The search launches every configuration many times on the same arrays. A kernel that
+reads what it writes, such as one that accumulates into its output, needs its inputs
+restored before each launch: pass a `setup` function, which is called with the
+configuration before every launch, or tune on scratch data whose contents do not
+matter. `ct.autotune` does not remember its result: use `result.best` to choose the
+values in your code, or let the launch site look them up, as described next.
+
+The search times each launch as the host sees it, including the launch overhead of
+several microseconds. When that overhead sets the pace, as for a kernel that takes only
+a few microseconds, configurations whose kernels differ in speed can measure the same,
+and the earliest of them wins.
 
 The following starting points were measured on an RTX 5080 (sm_120) with `tileiras`
 13.5, using the examples, without locked clocks.
@@ -83,6 +135,119 @@ ct.@compiler_options num_ctas=ct.ByTarget(v"10.0" => 2) occupancy=ct.ByTarget(v"
 `ByTarget` matches compute capabilities exactly: `v"12.0"` does not apply to sm_121.
 It only covers compiler hints. Tile sizes are chosen on the host, so choosing them per
 architecture takes a check of `CUDA.capability(CUDA.device())`.
+
+
+## Tuned launches
+
+[`ct.@tuned`](@ref cuTile.@tuned) makes a launch use the configuration that tuning
+found, on whatever GPU, element type and array layout it runs with. The call site lists
+the candidates as `autotune` takes them, and `ct.@tuned` calls the function with the
+chosen one:
+
+```julia
+function matmul!(C, A, B; search::Bool=false)
+    M, N = size(C)
+    ct.@tuned(search=search, tm=(128, 64, 256), tn=(128, 64, 256), occupancy=(2, 1, 4)) do (; tm, tn, occupancy)
+        @cuda backend=cuTile blocks=cld(M, tm) * cld(N, tn) occupancy=occupancy matmul(
+            A, B, C, ct.Constant(tm), ct.Constant(tn), ct.Constant(32))
+    end
+end
+```
+
+Without a tuning record for this launch, the first configuration is used, so list the
+values you would pick by hand first. `matmul!(C, A, B; search=true)` instead searches the
+space with `ct.autotune` the first time, saves the winner as a record, and launches it;
+every later call, in this session or another, uses the record, whether or not it passes
+`search=true`. A search takes seconds (the 81 configurations of the `ct.autotune`
+example above took about 8 s with their kernels in the disk cache, and 10–20 s without),
+so searching is off by default and is for the code that calls `matmul!` to ask for. A
+library can offer one switch for all its tuned launches by defaulting the keyword to a
+setting of its own, as cuDNN.jl's `autotune` keyword does.
+
+The space can also be given positionally, as a collection of `NamedTuple`s, which is how
+to leave out combinations: `ct.@tuned(((; tm, tn) for tm in (128, 64), tn in (128, 64) if
+tm >= tn); search) do (; tm, tn) … end`.
+
+### Which record applies
+
+Records are found by what the launch compiles to, not by a name. Before choosing,
+`ct.@tuned` calls the function once with the first configuration while launches only
+compile, as `autotune` does, and looks up the record for the code of the kernels this
+launches, the search space and the GPU's compute capability. A record therefore applies
+again after a restart or in another installation, and stops applying when the code that
+the first configuration compiles to changes: when the kernel or anything it calls is
+edited, or when it is launched on another element type or array layout (a view instead
+of a whole array, for instance). Another search makes a new record; nothing needs to be
+declared or invalidated by hand. Changes that only affect other configurations, such as
+code reached only with larger tiles, are not noticed.
+
+Values that change which configuration is fastest without changing the kernel's code
+are not seen, the size of the problem in particular. Pass them as `key`, rounded so that
+similar values share a record: `ct.@tuned(key=(nextpow(2, M), nextpow(2, N)), …)`.
+
+The choice is remembered for the rest of the session per call site: the type of the
+function passed to `ct.@tuned`, which includes the types of the variables it uses,
+`key`, the space and the GPU. Calls that differ in a value the types do not show, such
+as a head dimension passed as a `ct.Constant`, therefore launch the configuration chosen
+for the first of them, until a method is defined anywhere, which makes every call site
+look again. Put such values in `key` as well.
+
+### What the launch function may do
+
+The function passed to `ct.@tuned` is called more than once: to identify the launch, and
+many times during a search. It must only compute on the host and launch cuTile kernels
+on the task's stream, and which kernels it launches must not depend on the results of
+earlier launches in the same call. Other GPU work in it, such as a `copyto!` or a
+CUDA.jl kernel, runs on every call, also while identifying the launch. A function that
+launches no cuTile kernel is rejected.
+
+A search launches the kernels many times on the arrays the call was given. For a kernel
+that reads what it writes, pass `setup`, which the call that searches calls with the
+configuration before every launch of the search and once more before the launch that
+counts, to restore the inputs (see `ct.autotune`). Searching while capturing a CUDA graph throws an error. When
+several tasks reach a launch that has no record at the same time, one of them searches
+and the others wait for it, then launch with the result.
+
+### Where records are kept
+
+Each record is a small TOML file holding the chosen configuration, the times of all
+configurations, and the GPU, cuTile and `tileiras` versions it was made with. Calls in a
+package keep them in a scratch space of that package, which
+[`ct.tuning_store`](@ref cuTile.tuning_store)`(MyLib)` returns and which is removed
+with the package; calls outside a package, as in a script or the REPL, use the scratch
+space `Scratch.@get_scratch!` uses there (the active project's if it is a package, and
+otherwise a global one). Pass `store=dir` to keep them in a directory of your choice. When the
+store cannot be written to, the record is kept in memory for the session and a warning
+is shown. [`ct.clear_tuning!`](@ref cuTile.clear_tuning!)`(MyLib)` deletes the records of
+a package and makes this session forget its choices, so that the next call with
+`search=true` searches again, unless a shipped record applies. Deleting one of the files
+does the same for one record from the next session, or the next method definition, on.
+
+A package can ship records for the GPUs it was tuned on: tune, copy the files from its
+store into a directory of the repository, and pass that directory as `shipped`:
+
+```julia
+ct.@tuned(shipped=joinpath(pkgdir(MyLib), "tuning"), search=search, tm=…) do cfg … end
+```
+
+A shipped record applies wherever cuTile generates the same code for the launch, in
+practice with the same cuTile minor version, on a GPU of the same compute capability.
+Records made on a GPU with the same name come first, then those from other GPUs; within
+each, the store comes before the shipped records, so that a user's own search takes
+precedence. As the search space is part of what identifies a record, changing it, even
+only the order of its values, also takes new records.
+
+The examples in the repository work this way. Their launches are tuned, with records for
+an RTX 5080 in `examples/tuning`, and their `run` functions take `search=true`, which
+the benchmark runner passes when asked:
+
+```bash
+julia --project=examples examples/benchmarks.jl --search matmul fmha
+```
+
+This searches the launches that have no applicable record, as on a GPU of another
+compute capability, keeps the new records in the global scratch space (see
+`ct.tuning_store(Main)`), and reports the times with them.
 
 
 ## Kernel configuration
