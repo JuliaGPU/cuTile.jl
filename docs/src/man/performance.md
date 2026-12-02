@@ -49,8 +49,8 @@ The search launches every configuration many times on the same arrays. A kernel 
 reads what it writes, such as one that accumulates into its output, needs its inputs
 restored before each launch: pass a `setup` function, which is called with the
 configuration before every launch, or tune on scratch data whose contents do not
-matter. The search does not
-remember its result; use `result.best` to choose the values in your code.
+matter. `ct.autotune` does not remember its result: use `result.best` to choose the
+values in your code, or let the launch site look them up, as described next.
 
 The search times the GPU work of each launch with CUDA events. Before each timed sample,
 it queues a short kernel that keeps the GPU busy while the host launches the calls of
@@ -127,6 +127,111 @@ ct.@compiler_options num_ctas=ct.ByTarget(v"10.0" => 2) occupancy=ct.ByTarget(v"
 `ByTarget` matches compute capabilities exactly: `v"12.0"` does not apply to sm_121.
 It only covers compiler hints. Tile sizes are chosen on the host, so choosing them per
 architecture takes a check of `CUDA.capability(CUDA.device())`.
+
+
+## Tuned launches
+
+[`ct.@tuned`](@ref cuTile.@tuned) launches a kernel with a saved configuration.
+List the candidates as for `ct.autotune`, with your default first.
+
+```julia
+function matmul!(C, A, B; miss::Symbol=:default)
+    M, N = size(C)
+    ct.@tuned(miss=miss, tm=(128, 64, 256), tn=(128, 64, 256), occupancy=(2, 1, 4)) do (; tm, tn, occupancy)
+        @cuda backend=cuTile blocks=cld(M, tm) * cld(N, tn) occupancy=occupancy matmul(
+            A, B, C, ct.Constant(tm), ct.Constant(tn), ct.Constant(32))
+    end
+end
+```
+
+The `miss` keyword controls when to search.
+
+- `:default` uses the first configuration when no record applies.
+- `:search` looks for a record made on the same GPU model with the same version of
+  `tileiras`. If none exists, it runs `ct.autotune`, saves the winner and launches it.
+- `:error` throws if no record applies. To check a package's shipped records in tests,
+  pass an empty local store with `store=mktempdir()`.
+
+A search can take seconds. The 81 configurations above took about 8 s with the kernels
+in the disk cache and 10–20 s without. A library can expose the choice to callers as in
+`matmul!(C, A, B; miss=:search)`, or give all its tuned launches a common default as
+cuDNN.jl does with its `autotune` keyword.
+
+The space can also be given positionally, as a collection of `NamedTuple`s, which is how
+to leave out combinations: `ct.@tuned(((; tm, tn) for tm in (128, 64), tn in (128, 64) if
+tm >= tn); miss) do (; tm, tn) … end`.
+
+### Which record applies
+
+On each call, `ct.@tuned` runs the function once with the first configuration and
+kernel launches disabled. The resulting kernel code, the search space, the GPU's
+compute capability and the optional `key` identify the record. The session remembers
+the choice, so subsequent calls can skip reading the file.
+
+Changes to the code generated for the first configuration invalidate the record.
+This includes changes due to `ct.Constant` values, element types or array layout.
+Changes confined to other configurations, such as a branch taken only for larger
+tiles, go unnoticed.
+
+Array sizes matter too. cuTile specializes on the largest power of two up to 16
+that divides each dimension. For example, 4096×4096 and 4096×4224 can share a
+record, while 4095×4095 and 4104×4096 can produce different code and need their
+own records. With only the 4096×4096 record, a call for a different specialization
+uses the first configuration by default.
+
+Use `key` when the best choice depends on more than the generated code. For example,
+4096×4096 and 8192×8192 have the same divisibility properties but may favor different
+tiles. Pass `key=(nextpow(2, M), nextpow(2, N))` to tune each size class separately.
+
+### What the launch function may do
+
+Keep the function passed to `ct.@tuned` to host calculations and cuTile launches on
+the calling task's stream. Only cuTile launches are suppressed while identifying
+the kernels and compiling candidates. A `copyto!` or CUDA.jl kernel runs every time.
+Launch at least one cuTile kernel, all from the calling task. The choice of kernels
+cannot depend on the results of earlier launches in the same call.
+
+A kernel compiled ahead with `@cuda launch=false` and kept across a redefinition of the
+kernel function still runs the code it was compiled from, but its record is looked up
+for the code of the current definition.
+
+If a kernel reads what it writes, pass `setup` to restore its inputs. The call that
+searches runs `setup(config)` before each launch in the search and once more before
+the final launch. Calls that skip the search skip `setup` too.
+
+Searching during CUDA graph capture throws an error. When several tasks request the
+same search, one searches and the others wait for the record.
+
+### Where records are kept
+
+Each TOML file records the chosen configuration, its time, the default's time if
+available, up to five of the fastest trials and the GPU and software versions.
+The filename includes the GPU model and `tileiras` version so different machines
+can share a store without overwriting each other's results.
+
+[`ct.tuning_store`](@ref cuTile.tuning_store)`(MyLib)` returns the scratch directory
+for calls in `MyLib`. Scratch.jl manages its lifetime. Outside a package, calls use
+the active project's scratch space if it has a UUID, and a global one otherwise.
+Pass `store=dir` to choose another directory. If writing fails, cuTile warns and
+keeps the result in memory for the session.
+
+[`ct.clear_tuning!`](@ref cuTile.clear_tuning!)`(MyLib)` removes that package's
+records and clears the session's choices. To forget a single record, delete the
+file and start a fresh session.
+
+A package can ship records for the GPUs it was tuned on: tune, copy the files from its
+store into a directory of the repository, and pass that directory as `shipped`:
+
+```julia
+ct.@tuned(shipped=joinpath(pkgdir(MyLib), "tuning"), miss=miss, tm=…) do cfg … end
+```
+
+Both directories are checked for a record from the same GPU model and `tileiras`
+version. With `miss=:default` or `:error`, cuTile also accepts a match from the
+same model with a different compiler version, then from another model with the
+same compute capability. At each step the local store takes precedence over
+`shipped`. Keep the filenames intact when copying records.
+
 
 
 ## Kernel configuration

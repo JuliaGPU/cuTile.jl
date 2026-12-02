@@ -15,4 +15,8 @@ Tiled
 ```@docs
 autotune
 TuningResult
+@tuned
+tuned
+tuning_store
+clear_tuning!
 ```

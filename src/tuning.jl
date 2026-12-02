@@ -87,8 +87,14 @@ function autotune(f, space; samples::Integer=10, tolerance::Real=0.02, setup=not
         error("cannot autotune while capturing a CUDA graph, as that launches the kernels")
 
     configs = configurations(space)
-    n = length(configs)
+    # `tuned` call sites reached from `f` do not search themselves (see `tuned`)
+    with(in_search => true) do
+        tune_configurations(f, configs, samples, tolerance, setup)
+    end
+end
 
+function tune_configurations(f, configs, samples, tolerance, setup)
+    n = length(configs)
     t0 = time_ns()
     errors = prepare(f, configs)
     prepare_time = (time_ns() - t0) / 1e9
@@ -331,3 +337,457 @@ function error_summary(err; limit=100)
     message = join(split(message), ' ')
     return length(message) > limit ? first(message, limit - 1) * "…" : message
 end
+
+
+#=============================================================================
+ Tuned call sites
+
+ `tuned(f, space)` launches `f(config)` with the configuration a tuning record
+ names, or with the first one when there is none. Records are found by what the
+ first configuration launches, so they stop matching when the kernels change.
+=============================================================================#
+
+"""
+    @tuned(f, [space]; axes..., key=(), miss=:default, strategy=:exhaustive, setup=nothing, shipped=nothing)
+
+Call [`tuned`](@ref) with the arguments given, keeping tuning records per package. They
+go to a scratch space of the package that contains the call (see
+[`tuning_store`](@ref)), or, for a call outside a package, to the scratch space
+`Scratch.@get_scratch!` would use there. Passing `store` overrides that.
+
+```julia
+ct.@tuned(tm=(128, 64, 256), tn=(128, 64, 256), occupancy=(2, 1, 4)) do (; tm, tn, occupancy)
+    @cuda backend=cuTile blocks=cld(M, tm) * cld(N, tn) occupancy=occupancy matmul(
+        A, B, C, ct.Constant(tm), ct.Constant(tn), ct.Constant(32))
+end
+```
+"""
+macro tuned(args...)
+    keyword(arg, name) = (Meta.isexpr(arg, :(=)) || Meta.isexpr(arg, :kw)) && arg.args[1] === name
+    store_given = any(args) do arg
+        keyword(arg, :store) || Meta.isexpr(arg, :parameters) &&
+            any(param -> param === :store || keyword(param, :store), arg.args)
+    end
+    # A call takes its `;` keywords first and `name=value` as `kw`, while a macro
+    # call with a `do` block puts the function first.
+    params = [arg for arg in args if Meta.isexpr(arg, :parameters)]
+    others = [Meta.isexpr(arg, :(=)) ? Expr(:kw, arg.args...) : arg
+              for arg in args if !Meta.isexpr(arg, :parameters)]
+    call = Expr(:call, GlobalRef(@__MODULE__, :tuned), params..., others...)
+    # before any splatted keywords, which then take precedence
+    store_given || push!(call.args, Expr(:kw, :store, __module__))
+    return esc(call)
+end
+
+"""
+    tuned(f, [space]; axes..., key=(), miss=:default, strategy=:exhaustive, setup=nothing, store,
+          shipped=nothing)
+
+Launch `f(config)` with a saved configuration and return its result. Normally called
+through [`@tuned`](@ref), which supplies `store`.
+
+Give the search space as a collection of `NamedTuple`s, or pass each field as a keyword
+argument to try every combination of values (see [`autotune`](@ref)).
+
+To identify the launch, `tuned` first calls `f` with the first configuration and kernel
+launches disabled. The record key covers the resulting kernel code, the search space,
+the GPU's compute capability and `key`. Constants, element types and array layout already
+count when they affect the code. Use `key` to distinguish problems that compile to the
+same code, e.g. `key=nextpow(2, N)` for size classes. Use numbers, strings, symbols or
+tuples of these, since records identify `key` by its printed form.
+
+The `miss` keyword controls record lookup.
+
+- `:default` uses the first configuration if no record applies.
+- `:search` requires a record for this GPU model and `tileiras` version. If none exists,
+  it runs `autotune` with `strategy` and `setup`, saves the winner and launches it.
+  When searching, `setup(config)` also runs before the final launch to restore inputs.
+- `:error` throws if no record applies and lists the kernels and directories searched.
+  Use an empty `store` to test a package's shipped records in isolation.
+
+A call reached while another `tuned` call identifies its launch, or while `autotune`
+searches, acts as with `miss=:default`.
+
+Records are TOML files in `store`, a directory or a module whose scratch space to use.
+A package can also supply a read-only directory of records with `shipped`. Both
+`:default` and `:error` accept records from another `tileiras` version or GPU model
+with the same compute capability. Closer matches take precedence, then `store` over
+`shipped`.
+
+The session remembers the choice by compiled kernels, `key`, space, device, `store` and
+`shipped`. Keep relative paths and the active project of a module store stable.
+
+`f` is called more than once, so it must consist of host code without side effects and
+cuTile launches on the task's stream, and which kernels it launches must not depend on
+the results of earlier launches in the same call. It must launch from its own task:
+launches from tasks that it spawns are not supported. A call that launches no cuTile
+kernel is rejected.
+
+A kernel compiled ahead with `@cuda launch=false` and kept across a redefinition of the
+kernel function still runs the code it was compiled from, but its record is looked up
+for the code of the current definition.
+"""
+function tuned(f, space=nothing; key=(), miss::Symbol=:default, strategy::Symbol=:exhaustive,
+               setup=nothing, store::Union{Module, AbstractString},
+               shipped::Union{Nothing, AbstractString}=nothing, axes...)
+    miss === :default || miss === :search || miss === :error ||
+        throw(ArgumentError("unknown `miss` value $(repr(miss)); expected `:default`, `:search` or `:error`"))
+    check_strategy(strategy)
+    if space === nothing
+        isempty(axes) && throw(ArgumentError("no search space given"))
+        space = values(axes)
+    elseif !isempty(axes)
+        throw(ArgumentError("give the search space either positionally or as keyword arguments, not both"))
+    end
+    # A nested search could time dry runs or wait for its own caller.
+    if miss !== :default && (is_dry_run() || in_search[])
+        miss = :default
+    end
+    site = (key, space, CUDACore.device(), store, shipped)
+    observed = observe(f, first_configuration(space))
+    choice = remembered(observed, site)
+    if choice !== nothing && applies(choice, miss)
+        return f(choice.config)
+    end
+    return tune(f, site, observed, miss, strategy, setup)
+end
+
+struct Choice{C}
+    config::C
+    source::Symbol  # :exact, :portable or :default
+    records::Int
+end
+
+function applies(choice::Choice, miss)
+    choice.source === :exact && return true
+    # Another site may have saved a better match since we chose this fallback.
+    choice.records == records_saved[] || return false
+    return miss === :default || (miss === :error && choice.source === :portable)
+end
+
+# The number of records saved in this session.
+const records_saved = Threads.Atomic{Int}(0)
+
+# The configurations chosen in this session, by the functions that the first
+# configuration launches and the rest of the call site, in a table per type of the
+# latter. Replaced rather than modified, so that a lookup takes no lock.
+mutable struct Memo
+    Base.@atomic tables::IdDict{Type, Any}
+end
+const memo = Memo(IdDict{Type, Any}())
+
+# The (inferred) type of the configurations of `space`.
+config_type(::Type{S}) where {S} = eltype(Base.promote_op(configurations, S))
+
+memo_table_type(::Type{S}) where {S} =
+    Dict{Tuple{Vector{CuFunction}, S}, Choice{config_type(fieldtype(S, 2))}}
+
+# The compiled functions of the kernels `observed`, which are the same exactly when
+# the kernels' code and the facts it was compiled for (constants, element types,
+# array layout and aliasing) are, and differ after a redefinition.
+launched_functions(observed::Vector{TileKernel}) = CuFunction[kernel.fun for kernel in observed]
+
+function remembered(observed::Vector{TileKernel}, site::S) where {S}
+    table = get(Base.@atomic(:acquire, memo.tables), S, nothing)
+    table isa memo_table_type(S) || return nothing
+    return get(table, (launched_functions(observed), site), nothing)
+end
+
+function remember!(observed::Vector{TileKernel}, site::S, choice::Choice) where {S}
+    Base.@lock tuning_lock begin
+        tables = copy(Base.@atomic memo.tables)
+        table = get(tables, S, nothing)
+        T = memo_table_type(S)
+        table = table isa T ? copy(table) : T()
+        table[(launched_functions(observed), site)] = choice
+        tables[S] = table
+        Base.@atomic :release memo.tables = tables
+    end
+end
+
+# Guards the memo's updates, the records of `unsaved_records` and `searches`.
+const tuning_lock = ReentrantLock()
+
+# The searches in progress, by record key, for others to wait for.
+const searches = Dict{Vector{UInt8}, Threads.Condition}()
+
+# Records that could not be written, by the path they belong at.
+const unsaved_records = Dict{String, Dict{String, Any}}()
+
+# Searches measure one at a time, so that their timings do not interfere.
+const measure_lock = ReentrantLock()
+
+# Set while `autotune` searches.
+const in_search = ScopedValue(false)
+
+@noinline function tune(f, site, observed, miss, strategy, setup)
+    key, space, dev, store, shipped = site
+    configs = configurations(space)
+    record_key = tuning_record_key(observed, configs, key, dev)
+    index, source, searched, records = find_or_search(f, configs, record_key, observed, miss,
+                                                        strategy, setup, store, shipped, dev)
+    source === :default && @debug "No tuning record for a launch of $(kernel_label(observed)); using the first configuration"
+    choice = Choice{config_type(typeof(space))}(configs[index], source, records)
+    remember!(observed, site, choice)
+    searched && setup !== nothing && setup(choice.config)
+    return f(choice.config)
+end
+
+# The first configuration of `space`, as `configurations` would return it, without
+# collecting the others.
+function first_configuration(space::NamedTuple)
+    any(isempty, values(space)) && throw(ArgumentError("the search space is empty"))
+    return map(first, space)
+end
+function first_configuration(space)
+    isempty(space) && throw(ArgumentError("the search space is empty"))
+    config = first(space)
+    config isa NamedTuple ||
+        throw(ArgumentError("a configuration must be a NamedTuple, got $(repr(config))"))
+    return config
+end
+
+# The kernels that `f(config)` launches, from a dry run.
+function observe(f, config)
+    observed = TileKernel[]
+    with(launch_mode => LaunchMode(true, observed)) do
+        f(config)
+    end
+    isempty(observed) &&
+        throw(ArgumentError("the function passed to `tuned` launches no cuTile kernel"))
+    return observed
+end
+
+# The key of the record for a call site with configurations `configs` whose first
+# configuration launches the kernels `observed`.
+function tuning_record_key(observed, configs, key, dev)
+    # with the types, which values of different types can print alike
+    space_id = join((repr(config) * "::" * string(typeof(config)) for config in configs), '\n')
+    return ObjCache.keyhash(TUNING_RECORD_SCHEMA, map(kernel_digest, observed)...,
+                            space_id, repr(key), string(CUDACore.capability(dev)))
+end
+
+# Bump when records stop identifying the same launches; no earlier record matches
+# afterwards.
+const TUNING_RECORD_SCHEMA = 1
+
+# One task searches per record key. Waiters repeat the lookup in their own stores.
+function find_or_search(f, configs, record_key, observed, miss, strategy, setup, store, shipped,
+                        dev)
+    lock(tuning_lock)
+    try
+        while true
+            index, source = find_record(configs, record_key, store, shipped, dev, miss)
+            index === nothing || return index, source, false, records_saved[]
+            miss === :default && return 1, :default, false, records_saved[]
+            if miss === :error
+                dirs = record_dirs(store, shipped)
+                error("no tuning record applies to a launch of $(kernel_label(observed)); ",
+                      isempty(dirs) ? "no record directory is available" :
+                      "looked for $(bytes2hex(record_key)).*.toml in $(join(dirs, " and "))")
+            end
+            searching = get(searches, record_key, nothing)
+            searching === nothing && break
+            wait(searching)
+        end
+        searching = Threads.Condition(tuning_lock)
+        searches[record_key] = searching
+        try
+            unlock(tuning_lock)
+            result = try
+                Base.@lock measure_lock autotune(f, configs; setup, strategy)
+            finally
+                # an interrupt here would leave us without the lock, unable to wake waiters
+                Base.disable_sigint(() -> lock(tuning_lock))
+            end
+            index = findfirst(trial -> trial.config === result.best, result.trials)
+            save_record(store, record_key, dev, configs, index, result, observed)
+            return index, :exact, true, records_saved[]
+        finally
+            delete!(searches, record_key)
+            notify(searching)
+        end
+    finally
+        unlock(tuning_lock)
+    end
+end
+
+
+## the store
+
+"""
+    tuning_store(mod::Module) -> String
+
+The directory where [`@tuned`](@ref) calls in the package of `mod` keep their tuning
+records: a scratch space of that package (see Scratch.jl), which goes away when the
+package is removed. For a module outside a package, such as `Main`, it is the scratch
+space that `Scratch.@get_scratch!` uses there: the active project's if that has a UUID,
+and otherwise a global one. The directory is created if it does not exist.
+
+A package can ship records by copying files from this directory into its repository,
+and passing that directory as `shipped` (see [`tuned`](@ref)).
+"""
+tuning_store(mod::Module) = Scratch.get_scratch!(mod, "tuning")
+
+store_path(store::Module) = tuning_store(store)
+store_path(store::AbstractString) = store
+
+# The directory of `store`, or `nothing` when it cannot be had, such as the scratch
+# space of a module in a read-only depot, so that launches go ahead without it.
+function store_dir(store)
+    try
+        return store_path(store)
+    catch err
+        err isa InterruptException && rethrow()
+        @debug "Cannot use the tuning store of $store" exception=err
+        return nothing
+    end
+end
+
+"""
+    clear_tuning!(store=Main)
+
+Delete the tuning records in `store`, a directory or a `Module` whose
+[`tuning_store`](@ref) to use, and forget the configurations chosen in this session, so
+that calls with `miss=:search` search again.
+"""
+function clear_tuning!(store::Union{Module, AbstractString}=Main)
+    dir = store_dir(store)
+    Base.@lock tuning_lock begin
+        if dir !== nothing
+            if isdir(dir)
+                for name in readdir(dir)
+                    is_record_file(name) && rm(joinpath(dir, name); force=true)
+                end
+            end
+            filter!(((path, _),) -> dirname(path) != dir, unsaved_records)
+        end
+        Base.@atomic :release memo.tables = IdDict{Type, Any}()
+    end
+    return
+end
+
+function record_dirs(store, shipped)
+    dirs = String[]
+    dir = store_dir(store)
+    dir === nothing || push!(dirs, dir)
+    shipped === nothing || push!(dirs, shipped)
+    return dirs
+end
+
+# Include the model and compiler version in the filename so machines sharing a
+# store can keep their own results for the same code and compute capability.
+record_prefix(record_key, dev) =
+    bytes2hex(record_key) * "." * replace(CUDACore.name(dev), r"[^A-Za-z0-9]+" => "_") * "."
+record_name(record_key, dev) = record_prefix(record_key, dev) * string(tileiras_version()) * ".toml"
+is_record_file(name) = occursin(r"^[0-9a-f]{64}\..*\.toml$", name)
+
+# Prefer an exact match in either directory, then the same GPU model with a
+# different compiler, then another model. Caller holds `tuning_lock`.
+function find_record(configs, record_key, store, shipped, dev, miss)
+    dirs = record_dirs(store, shipped)
+    name = record_name(record_key, dev)
+    for dir in dirs
+        index = read_record(joinpath(dir, name), configs)
+        index === nothing || return index, :exact
+    end
+    miss === :search && return nothing, :default
+
+    prefix = bytes2hex(record_key) * "."
+    model = record_prefix(record_key, dev)
+    fallback = nothing
+    for dir in dirs
+        names = try
+            isdir(dir) ? readdir(dir) : String[]
+        catch err
+            err isa InterruptException && rethrow()
+            @debug "Cannot list tuning records in $dir" exception=err
+            String[]
+        end
+        for other in names
+            startswith(other, prefix) && other != name && is_record_file(other) || continue
+            same_model = startswith(other, model)
+            same_model || fallback === nothing || continue
+            index = read_record(joinpath(dir, other), configs)
+            index === nothing && continue
+            same_model && return index, :portable
+            fallback = index
+        end
+    end
+    return fallback, :portable
+end
+
+# The index of the configuration the record at `path` names, if it exists and names
+# one of `configs`.
+function read_record(path, configs)
+    record = get(unsaved_records, path, nothing)
+    if record === nothing
+        record = try
+            isfile(path) || return nothing
+            TOML.parsefile(path)
+        catch err
+            err isa InterruptException && rethrow()
+            @debug "Ignoring tuning record $path, which cannot be read" exception=err
+            return nothing
+        end
+    end
+    index = get(record, "index", nothing)
+    if !(index isa Int64 && checkbounds(Bool, configs, index) &&
+         get(record, "config", nothing) == repr(configs[index]))
+        @debug "Ignoring tuning record $path, which names no configuration of the search space"
+        return nothing
+    end
+    return Int(index)
+end
+
+# The number of configurations whose times a record lists.
+const RECORDED_TRIALS = 5
+
+# Caller holds `tuning_lock`.
+function save_record(store, record_key, dev, configs, index, result, observed)
+    # the fastest few, to show how close the choice was
+    ranked = sort(filter(trial -> isfinite(trial.time), result.trials); by=trial -> trial.time)
+    fastest = map(first(ranked, RECORDED_TRIALS)) do trial
+        Dict{String, Any}("config" => repr(trial.config), "time" => trial.time,
+                          "samples" => trial.samples)
+    end
+    record = Dict{String, Any}(
+        "config" => repr(configs[index]),
+        "index" => index,
+        "time" => result.trials[index].time,
+        "default_time" => result.trials[1].time,
+        "kernels" => kernel_label(observed),
+        "capability" => string(CUDACore.capability(dev)),
+        "device" => CUDACore.name(dev),
+        "date" => Libc.strftime("%Y-%m-%dT%H:%M:%S", time()),
+        "cutile" => string(pkgversion(@__MODULE__)),
+        "tileiras" => string(tileiras_version()),
+        "fastest" => fastest)
+    isfinite(record["default_time"]) || delete!(record, "default_time")
+
+    dir = store_dir(store)
+    if dir === nothing
+        # the memo still holds the choice for this session
+        @warn "Cannot save tuning records for $store" maxlog=1
+    else
+        path = joinpath(dir, record_name(record_key, dev))
+        temp = nothing
+        try
+            temp = tempname(mkpath(dir); cleanup=false)
+            open(io -> TOML.print(io, record; sorted=true), temp, "w")
+            # replaces an earlier record at once, where `mv` would delete it first
+            Base.Filesystem.rename(temp, path)
+        catch err
+            err isa InterruptException && rethrow()
+            temp === nothing || try rm(temp; force=true) catch end
+            @warn "Cannot save tuning records in $dir; keeping them for this session" exception=err maxlog=1
+            unsaved_records[path] = record
+        end
+    end
+    Threads.atomic_add!(records_saved, 1)
+    return
+end
+
+kernel_label(observed) =
+    join(unique(string(kernel.f isa Function ? nameof(kernel.f) : nameof(typeof(kernel.f)))
+                for kernel in observed), ", ")
