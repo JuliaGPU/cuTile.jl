@@ -149,3 +149,20 @@ end
     @test_throws "samples must be at least 1" ct.autotune(identity, (tile=(1,),); samples=0)
     @test_throws "tolerance must be nonnegative" ct.autotune(identity, (tile=(1,),); tolerance=-0.1)
 end
+
+@testset "launches are observed" begin
+    a = CUDA.rand(Float32, tuning_n)
+    b = CUDA.zeros(Float32, tuning_n)
+    conv = ct.cuTileconvert
+    kernel = @cuda backend=cuTile launch=false tuning_copy(a, b, ct.Constant(1024))
+    observed = ct.TileKernel[]
+    with(cuTile.launch_observer => observed, cuTile.dry_run => true) do
+        copy_launch(a, b, 1024)
+        kernel(conv(a), conv(b), conv(ct.Constant(1024)); blocks=cld(tuning_n, 1024))
+        copy_launch(a, b, 256)
+    end
+    @test length(observed) == 3
+    digests = map(ct.kernel_digest, observed)
+    @test digests[1] == digests[2] != digests[3]
+    @test all(iszero, Array(b))
+end

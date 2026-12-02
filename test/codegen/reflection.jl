@@ -239,14 +239,14 @@ if ct.tileiras_available()
                 put!(entered, nothing)
                 take!(resume)
             end
-            return cubin
+            return cubin, UInt8[]
         end
         compiler = Threads.@spawn ct.ensure_cubin!(compile, res)
         bind(entered, compiler)
         take!(entered)
         waiters = try
             # other results compile meanwhile
-            other = Threads.@spawn ct.ensure_cubin!(() -> UInt8[2], ct.TileCompilerResults())
+            other = Threads.@spawn ct.ensure_cubin!(() -> (UInt8[2], UInt8[]), ct.TileCompilerResults())
             @test timedwait(() -> istaskdone(other), 60) === :ok && fetch(other).cubin == [2]
 
             # misses for the same results wait for the compilation in progress
@@ -280,7 +280,7 @@ if ct.tileiras_available()
                 take!(resume)
                 error("injected compilation failure")
             end
-            return UInt8[1]
+            return UInt8[1], UInt8[]
         end
         compiler = Threads.@spawn ct.ensure_cubin!(compile, res)
         bind(entered, compiler)
