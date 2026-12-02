@@ -288,8 +288,11 @@ def metric(data):
     M = data["seq_q"]
     N = data["seq_kv"]
     D = data["d_k"]
-    # QK^T: 2*B*H*M*N*D, P@V: 2*B*H*M*N*D, total: 4*B*H*M*N*D
+    # QK^T: 2*B*H*M*N*D, P@V: 2*B*H*M*N*D, total: 4*B*H*M*N*D.
+    # Causal attention conventionally counts half of that (FlashAttention, TileGym).
     flops = 4 * B * H * M * N * D
+    if data["causal"]:
+        flops //= 2
     return flops, "TFLOPS"
 
 
