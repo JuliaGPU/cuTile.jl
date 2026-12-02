@@ -10,13 +10,13 @@ import cupy as cp
 import numpy as np
 import cuda.tile as ct
 import nvtx
-from math import ceil, sqrt
+from math import ceil, log, sqrt
 from cuda.tile import RoundingMode as RMd
 
 ConstInt = ct.Constant[int]
 ConstBool = ct.Constant[bool]
 
-INV_LOG_2 = 1.0 / np.log(2.0)
+INV_LOG_2 = 1.0 / log(2.0)
 
 
 @ct.kernel(occupancy=2)
