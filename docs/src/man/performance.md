@@ -4,19 +4,58 @@ This chapter describes advanced performance tuning for cuTile kernels.
 
 ## Choosing tile sizes
 
-cuTile.jl has no autotuner. Tile sizes are ordinary
-[`ct.Constant`](execution.md#Compile-time-arguments) arguments, so tuning them is a
-loop on the host, with every configuration compiling its own kernel:
+Tile sizes are ordinary [`ct.Constant`](execution.md#Compile-time-arguments) arguments
+and hints are launch keywords, so the best values for a kernel can be found by trying
+them. [`ct.autotune`](@ref cuTile.autotune) does that. It takes a function that
+performs the launch for one configuration, and a search space, here every combination
+of the values given for each field:
 
 ```julia
-for (tm, tn, tk) in ((64, 128, 64), (128, 128, 32), (128, 128, 64))
-    launch() = @cuda backend=cuTile blocks=cld(M, tm) * cld(N, tn) matmul(
+space = (tm=(128, 64, 256), tn=(128, 64, 256), tk=(32, 16, 64), occupancy=(2, 1, 4))
+result = ct.autotune(space) do (; tm, tn, tk, occupancy)
+    @cuda backend=cuTile blocks=cld(M, tm) * cld(N, tn) occupancy=occupancy matmul(
         A, B, C, ct.Constant(tm), ct.Constant(tn), ct.Constant(tk))
-    launch()                                        # compile
-    t = minimum(CUDA.@elapsed(launch()) for _ in 1:20)
-    println((tm, tn, tk), ": ", round(t * 1000; digits=3), " ms")
 end
 ```
+
+`result.best` is the selected configuration, and displaying `result` ranks all of them:
+
+```
+TuningResult: best of 81 configurations is (tm = 64, tn = 128, tk = 32, occupancy = 2)
+compiled in 4.0 s, timed in 3.5 s
+  time (ms)          samples  configuration
+      2.422    1.0×       10  tm = 64, tn = 128, tk = 32, occupancy = 2  ← best
+      2.449   1.01×       10  tm = 128, tn = 64, tk = 32, occupancy = 2
+      2.457   1.01×       10  tm = 128, tn = 64, tk = 16, occupancy = 4
+      ⋮
+      81.12   33.5×        1  tm = 256, tn = 256, tk = 16, occupancy = 4
+```
+
+This is the `Float32` matmul example at 4096³ on an RTX 5080, with the kernels already
+in the disk cache; compiling all 81 from scratch took 10–20 s. The first configuration
+of the space, which the example uses by default, came 10th at 1.03×.
+
+The search compiles every configuration first, concurrently, and then times them in
+turns, dropping the configurations that fall far behind. Configurations within 2% of
+the fastest count as equally fast, and the earliest of them in the space wins, so put
+the configuration you would use without tuning first. A configuration that fails to
+compile is reported in the table and skipped. The compiled kernels are the ones a
+later launch with the same arguments uses, so launching the winner needs no
+compilation, and the compiled code is cached on disk (see
+[Caching](execution.md#Caching)), so that searching again in a later session mostly
+skips `tileiras`.
+
+The search launches every configuration many times on the same arrays. A kernel that
+reads what it writes, such as one that accumulates into its output, needs its inputs
+restored before each launch: pass a `setup` function, which is called with the
+configuration before every launch, or tune on scratch data whose contents do not
+matter. The search does not
+remember its result; use `result.best` to choose the values in your code.
+
+The search times each launch as the host sees it, including the launch overhead of
+several microseconds. When that overhead sets the pace, as for a kernel that takes only
+a few microseconds, configurations whose kernels differ in speed can measure the same,
+and the earliest of them wins.
 
 The following starting points were measured on an RTX 5080 (sm_120) with `tileiras`
 13.5, using the examples, without locked clocks.

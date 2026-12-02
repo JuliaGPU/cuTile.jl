@@ -26,6 +26,9 @@ releases](https://github.com/JuliaGPU/cuTile.jl/releases).
   command that assembles it, its disassembly, the CUBIN, PTX and SASS. The
   bytecode serves as a reproducer for `tileiras` problems; `debuginfo=false`
   leaves source locations, which include absolute file paths, out of it.
+- `ct.autotune(f, space)` selects the fastest configuration of a launch, such as
+  its tile sizes and compiler hints, from a search space: it compiles the
+  configurations concurrently, then times those that compiled.
 
 *Minor changes*:
 
