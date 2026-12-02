@@ -737,6 +737,17 @@ struct TileKernel{F, TT} <: AbstractKernel{F, TT}
     labels::Vector{Int}
 end
 
+# The resource queries CUDACore provides for its own kernels, so that
+# `CUDA.registers(k)` and `CUDA.memory(k)` work on a `TileKernel` too.
+function CUDACore.memory(k::TileKernel)
+    attr = CUDACore.attributes(k.fun)
+    return (:local=>attr[CUDACore.FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES],
+            shared=attr[CUDACore.FUNC_ATTRIBUTE_SHARED_SIZE_BYTES],
+            constant=attr[CUDACore.FUNC_ATTRIBUTE_CONST_SIZE_BYTES])
+end
+CUDACore.registers(k::TileKernel) =
+    CUDACore.attributes(k.fun)[CUDACore.FUNC_ATTRIBUTE_NUM_REGS]
+
 """
     cuTile.cufunction(f, tt=Tuple{}; sm_arch=nothing, opt_level=nothing,
                       num_ctas=nothing, occupancy=nothing, num_worker_warps=nothing,
