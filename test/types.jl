@@ -115,11 +115,14 @@ end
     @test ct.indextype(ct.TileArray(long; index=Int32)) === Int32
     longest_narrow = TestDeviceArray(ptr, (Int64(65536), Int64(32768)), (Int64(1), Int64(65536)))
     @test ct.indextype(ct.TileArray(longest_narrow)) === Int32
-    reversed = TestDeviceArray(ptr, (Int64(65536), Int64(65536)), (Int64(1), -Int64(65536)))
-    @test ct.indextype(ct.TileArray(reversed)) === Int64
     empty = TestDeviceArray(ptr, (Int64(0), Int64(8)), (Int64(1), Int64(0)))
     @test ct.indextype(ct.TileArray(empty)) === Int32
     @test_throws ArgumentError ct.TileArray(small; index=UInt32)
+
+    # Codegen assumes non-negative strides (#321); reversed views must not convert.
+    reversed = TestDeviceArray(ptr, (Int64(16), Int64(8)), (Int64(1), -Int64(16)))
+    @test_throws ArgumentError ct.TileArray(reversed)
+    @test_throws ArgumentError ct.TileArray(host_ptr, (Int32(16),), (Int32(-1),))
 end
 
 @testset "PartitionView" begin
