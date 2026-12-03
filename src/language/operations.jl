@@ -2329,6 +2329,9 @@ as Tile IR's `mmaf` has none. Where a matrix product needs a directed rounding
 mode, it has to be written with element-wise operations, e.g. as a sum of outer
 products, which forgoes the tensor cores.
 
+Leaving the block early, with a `return` from an inlined function or a `break`
+out of a loop, can apply the wrong mode to the code that follows.
+
 # Examples
 ```julia
 ct.@fpmode rounding_mode=ct.Rounding.Approx flush_to_zero=true begin
