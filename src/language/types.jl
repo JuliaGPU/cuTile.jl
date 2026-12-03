@@ -359,22 +359,18 @@ This method works with any array type that supports:
 - `size(arr)` - returns array dimensions
 - `strides(arr)` - returns array strides
 """
-function TileArray(arr::AbstractArray{T, N}; index=nothing) where {T, N}
-    arr_sizes = size(arr)
-    arr_strides = strides(arr)
-    I = check_indextype(something(index, array_indextype(arr_sizes, arr_strides)))
-    sizes = NTuple{N, I}(I.(arr_sizes))
-    strides_val = NTuple{N, I}(I.(arr_strides))
-    TileArray(device_pointer(arr), sizes, strides_val)
-end
+TileArray(arr::AbstractArray; index=nothing) = tilearray(arr, device_pointer(arr), index)
+TileArray(arr::PermutedDimsArray; index=nothing) =
+    tilearray(arr, device_pointer(parent(arr)), index)
 
-function TileArray(arr::PermutedDimsArray{T, N}; index=nothing) where {T, N}
+# `arr`, whose memory starts at `ptr`, with index type `index`.
+function tilearray(arr::AbstractArray{T, N}, ptr::Ptr{T}, index) where {T, N}
     arr_sizes = size(arr)
     arr_strides = strides(arr)
     I = check_indextype(something(index, array_indextype(arr_sizes, arr_strides)))
     sizes = NTuple{N, I}(I.(arr_sizes))
     strides_val = NTuple{N, I}(I.(arr_strides))
-    TileArray(device_pointer(parent(arr)), sizes, strides_val)
+    TileArray(ptr, sizes, strides_val)
 end
 
 # Device arrays hand out device pointer types (e.g. `CuPtr`), which TileArray
