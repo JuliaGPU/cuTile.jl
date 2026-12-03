@@ -6,66 +6,165 @@ merged pull requests, see the [GitHub
 releases](https://github.com/JuliaGPU/cuTile.jl/releases).
 
 
-## Unreleased
+## v1.2 (December 2026)
+
+*Breaking changes*:
+
+- `code_tiled` and `@device_code_tiled` disassemble with the `tileirdisasm`
+  that ships with CUDA 13.4 and newer, and throw an error with an older
+  compiler. Without a GPU, select a compiler with the `CUDA_Compiler_jll`
+  `version` preference; macOS cannot disassemble Tile IR. Kernel compilation is
+  unaffected, and the 38 MB `CUDA_Tile_jll` dependency is gone
+  ([#362](https://github.com/JuliaGPU/cuTile.jl/pull/362)).
 
 *New features*:
 
-- Added support for `Float8_E5M3FNU` from Microfloats.jl, an unsigned 8-bit
-  float used as the block scale of FP4 `ct.muladd_scaled`
-  ([#334](https://github.com/JuliaGPU/cuTile.jl/pull/334)).
-- Added a fused GEMM example: `act.(A * B .+ bias')` in one kernel, with the
-  activation passed as an ordinary Julia function.
-- Added a block-scaled matrix multiplication example (MXFP8, MXFP4 and NVFP4),
-  with a Python counterpart.
-- `CUDA.registers` and `CUDA.memory` report the register and memory usage of a
-  compiled cuTile kernel, for example to check whether a tile configuration
-  spills registers to local memory.
 - `ct.@device_code dir=...` writes every compilation stage of the kernels an
-  expression compiles to files, like `CUDA.@device_code` does for LLVM-based
-  kernels: typed and structured IR, the Tile IR bytecode with the `tileiras`
-  command that assembles it, its disassembly, the CUBIN, PTX and SASS. The
-  bytecode serves as a reproducer for `tileiras` problems; `debuginfo=false`
-  leaves source locations, which include absolute file paths, out of it.
+  expression launches to files, from typed Julia IR to SASS, like
+  `CUDA.@device_code` does for LLVM-based kernels. The bytecode and the
+  `tileiras` command line form a reproducer for `tileiras` bugs;
+  `debuginfo=false` leaves source paths out of it
+  ([#376](https://github.com/JuliaGPU/cuTile.jl/pull/376)).
+- `CUDA.registers` and `CUDA.memory` work on cuTile kernels, for example to
+  check whether a tile configuration spills registers to local memory
+  ([#373](https://github.com/JuliaGPU/cuTile.jl/pull/373)).
+- New examples: a fused GEMM computing `act.(A * B .+ bias')` in one kernel,
+  with the activation an ordinary Julia function, and a block-scaled matrix
+  multiplication (MXFP8, MXFP4 and NVFP4) with a Python counterpart
+  ([#374](https://github.com/JuliaGPU/cuTile.jl/pull/374),
+  [#371](https://github.com/JuliaGPU/cuTile.jl/pull/371)).
+- New documentation on choosing tile sizes, with measured starting points, on
+  checking register usage, and on precompiling a package's kernels with a
+  PrecompileTools workload
+  ([#370](https://github.com/JuliaGPU/cuTile.jl/pull/370),
+  [#373](https://github.com/JuliaGPU/cuTile.jl/pull/373),
+  [#381](https://github.com/JuliaGPU/cuTile.jl/pull/381)).
 
 *Minor changes*:
 
-- A `for` loop over a unit range (`for k in 1:n`) is no longer nested in a
-  branch that checks whether the range is empty, and now compiles like the
-  equivalent `while` loop, which `tileiras` can optimize better: an NVFP4
-  block-scaled matrix multiplication looping this way is 12% faster on an
-  RTX 5080.
-- Loop-invariant code motion no longer moves integer divisions by a divisor
-  that may be zero, pointer loads, or view loads without bounds checks out of a
-  loop, where they ran even when the loop didn't.
-- `CUDA_Tile_jll` is no longer a dependency. `code_tiled` and
-  `@device_code_tiled` disassemble with the `tileirdisasm` that ships with CUDA
-  13.4 and newer, which `CUDA_Compiler_jll` selects by default on any CUDA 13
-  driver; with an older compiler selected, they now throw an error. Without a
-  GPU, select a compiler through the `CUDA_Compiler_jll` `version` preference;
-  macOS can no longer disassemble Tile IR. Kernel compilation is unaffected.
-- A `rounding_mode` or `flush_to_zero` given to `@fpmode` that isn't a
-  compile-time constant is now reported as an error in the kernel, pointing at
-  the `@fpmode` line.
-- `x .^ 2.0f0`, which is computed as `x .* x`, uses the default floating-point
-  mode inside an `@fpmode` block, as `^` doesn't honour `@fpmode`.
+- The first kernel launch in a session is faster. On an RTX 5080, with a warm
+  disk cache and after `using CUDA, cuTile` (2.2 s), it takes 0.46 s instead of
+  0.93 s for a vector addition, 0.6 s instead of 3.7–4.0 s for the matmul
+  example and 1.1 s instead of 5.8 s for the FMHA example. Kernels precompiled
+  into a package image start in about 0.1 s. Relaunching a cached kernel with
+  `Constant` arguments also takes less host time
+  ([#380](https://github.com/JuliaGPU/cuTile.jl/pull/380),
+  [#383](https://github.com/JuliaGPU/cuTile.jl/pull/383)).
+- Tasks that launch the same new kernel concurrently compile it once
+  ([#375](https://github.com/JuliaGPU/cuTile.jl/pull/375)).
+- A `for` loop over a unit range compiles like the equivalent `while` loop,
+  which `tileiras` optimizes better: an NVFP4 block-scaled GEMM is 12% faster
+  on an RTX 5080 ([#386](https://github.com/JuliaGPU/cuTile.jl/pull/386)).
+- The `rounding_mode` and `flush_to_zero` settings of `@fpmode` must be
+  compile-time constants, such as literals or `Constant` arguments; anything
+  else is a compile error pointing at the `@fpmode` line. `x .^ 2.0f0`, computed
+  as `x .* x`, uses the default floating-point mode inside `@fpmode`, since `^`
+  ignores the block ([#387](https://github.com/JuliaGPU/cuTile.jl/pull/387)).
+- The GEMM, layer-norm and FMHA examples use faster default tile sizes, and the
+  FMHA benchmark counts half the FLOPs for causal attention, as FlashAttention
+  does ([#370](https://github.com/JuliaGPU/cuTile.jl/pull/370),
+  [#372](https://github.com/JuliaGPU/cuTile.jl/pull/372)).
 
 *Bug fixes*:
 
+- Negative `Float64` constants, such as the `-Inf` identity of `maximum` or
+  `init=-1.5`, lost their sign, and `typemin(Int64)` and `typemax(Int64)`
+  constants were encoded wrongly
+  ([#369](https://github.com/JuliaGPU/cuTile.jl/pull/369)).
+- Arrays with more than `typemax(Int32)` elements use `Int64` indices even when
+  every size and stride fits in `Int32`. This fixes illegal memory accesses in
+  `gather`, `scatter` and `@view` on such arrays. `Int64` indices require
+  bytecode v13.3; with older bytecode, pass `ct.TileArray(a; index=Int32)`,
+  which is safe for `ct.load` and `ct.store`
+  ([#361](https://github.com/JuliaGPU/cuTile.jl/pull/361)).
+- Arrays with a negative stride, such as `view(x, n:-1:1)`, faulted on the GPU
+  with an illegal memory access. Passing one to a kernel throws an
+  `ArgumentError` ([#368](https://github.com/JuliaGPU/cuTile.jl/pull/368)).
+- Kernels with `Constant` arguments could hang the compiler (with BitPacking
+  loaded, on Julia 1.11 and 1.12), and kept stale code after a redefinition of
+  a method that only the constants reach
+  ([#359](https://github.com/JuliaGPU/cuTile.jl/pull/359)).
+- Constants of Microfloats and DLFP8Types element types made launches fail, and
+  literals of those types could not build tiles
+  ([#366](https://github.com/JuliaGPU/cuTile.jl/pull/366)).
+- Integer literals outside the `Int` range, such as a `UInt64` sign mask,
+  failed to compile ([#365](https://github.com/JuliaGPU/cuTile.jl/pull/365)).
 - Indexing an `eachtile` view with integers of different types, such as a
-  `ct.bid` (an `Int32`) and an `Int` loop counter, no longer fails to compile.
-- Passing an array with a negative stride, such as `view(x, n:-1:1)`, to a
-  kernel now throws an `ArgumentError` instead of faulting on the GPU with an
-  illegal memory access. Kernels assume non-negative strides
-  ([#321](https://github.com/JuliaGPU/cuTile.jl/issues/321)).
-- Operations inside an `@fpmode` block keep its rounding mode and flush-to-zero
-  setting when the compiler merges them with the same computation outside the
-  block, hoists them out of a loop, or fuses a multiply and an add into an
-  `fma`, and reductions and scans inside and outside a block are no longer
-  merged. A `return` inside an `@fpmode` block in a branch no longer applies
-  its mode to the code after the branch.
-- `exp` inside `@fpmode rounding_mode=Rounding.Approx` now computes the
-  approximate exponential for `Float32` on Tile IR v13.3 and newer, as
-  documented. It used to ignore the scope.
+  `ct.bid` (an `Int32`) and an `Int` loop counter, failed to compile
+  ([#374](https://github.com/JuliaGPU/cuTile.jl/pull/374)).
+- Integer divisions, pointer loads and unchecked view loads were hoisted out of
+  loops, so they ran even when the loop didn't
+  ([#386](https://github.com/JuliaGPU/cuTile.jl/pull/386)).
+- Operations inside an `@fpmode` block could lose its rounding mode and
+  flush-to-zero setting when the compiler merged them with the same
+  computation outside the block, hoisted them out of a loop, or fused them into
+  an `fma`. A `return` inside an `@fpmode` block in a branch applied its mode to
+  the code after the branch. `exp` ignored `rounding_mode=Rounding.Approx`,
+  which it honours for `Float32` on Tile IR v13.3 and newer
+  ([#387](https://github.com/JuliaGPU/cuTile.jl/pull/387)).
+
+
+## v1.1 (November 2026)
+
+*New features*:
+
+- Kernels can be closures: the values a kernel function captures are passed at
+  launch, and captured `CuArray`s become `TileArray`s. Launching a closure used
+  to fail with `ERROR_INVALID_VALUE` or a segfault
+  ([#323](https://github.com/JuliaGPU/cuTile.jl/pull/323)).
+- Scalar functions that branch on the element's value, such as
+  `x < 0 ? -x : x` or Base's `asin`, `acos`, `hypot`, `log1p` and `expm1`, can
+  be broadcast over tiles. Both arms are computed and each element selects its
+  result ([#340](https://github.com/JuliaGPU/cuTile.jl/pull/340)).
+- `muladd`, `copysign`, one-argument `atan` and `isinf` can be broadcast over
+  tiles ([#327](https://github.com/JuliaGPU/cuTile.jl/pull/327)).
+- Added support for Tile IR bytecode v13.5 (CUDA 13.5). With it,
+  `num_worker_warps` accepts any power of two from 1 to 32, and
+  `ct.atomic_store_*` accepts `check_bounds=false`
+  ([#348](https://github.com/JuliaGPU/cuTile.jl/pull/348)).
+- Added support for `Float8_E5M3FNU` from Microfloats.jl, an unsigned 8-bit
+  float used as the block scale of FP4 `ct.muladd_scaled`
+  ([#334](https://github.com/JuliaGPU/cuTile.jl/pull/334)).
+- `CUDA.@device_code_typed`, `CUDA.@device_code_warntype` and
+  `CUDA.@device_code_ptx` include cuTile kernels, and reflection shows what a
+  launch compiles, with its options
+  ([#311](https://github.com/JuliaGPU/cuTile.jl/pull/311)).
+
+*Minor changes*:
+
+- CUBINs are cached in Julia's object cache, configured with
+  `JULIA_OBJCACHE_PATH` and `JULIA_OBJCACHE_CAPACITY`. The `cache_dir` and
+  `cache_size_bytes` preferences no longer apply, and cuTile warns when they
+  are set ([#307](https://github.com/JuliaGPU/cuTile.jl/pull/307)).
+- Arrays inside tuple and struct arguments are treated like arrays passed
+  separately, which lets `tileiras` pipeline loops over them: an NVFP4 GEMM
+  with wrapped operands went from 34.5 to 78.4 TFLOP/s on a GB10
+  ([#318](https://github.com/JuliaGPU/cuTile.jl/pull/318)).
+- Each new kernel configuration (tile shape, element type, compile option)
+  compiles less of cuTile's own code, so later kernels in a session compile
+  faster ([#345](https://github.com/JuliaGPU/cuTile.jl/pull/345)).
+
+*Bug fixes*:
+
+- Array arguments that overlap in memory, such as `x` passed twice, could have
+  their accesses reordered by `tileiras`, giving wrong results. Overlaps are
+  detected at launch and keep their accesses in order
+  ([#317](https://github.com/JuliaGPU/cuTile.jl/pull/317)).
+- Broadcasting a function that combines a scalar with a tile of two or more
+  dimensions, such as `(x -> 2x).(t)` or `(x -> 1 - x).(t)`, failed to compile
+  with a type mismatch ([#326](https://github.com/JuliaGPU/cuTile.jl/pull/326)).
+- `ifelse` with literal arms, and multiply-adds with a scalar operand such as
+  `(v -> 1 + 3v * v).(tile)`, failed to compile
+  ([#316](https://github.com/JuliaGPU/cuTile.jl/pull/316)).
+- Reading the same array from two loops, through a tuple argument or a view,
+  produced bytecode that `tileiras` rejected
+  ([#315](https://github.com/JuliaGPU/cuTile.jl/pull/315)).
+- Kernels using `rand` or `cat` never finished compiling with GPUArrays 12, and
+  long chains of integer operations took exponential time to compile
+  ([#332](https://github.com/JuliaGPU/cuTile.jl/pull/332),
+  [#351](https://github.com/JuliaGPU/cuTile.jl/pull/351)).
+- A compiler timeout left `ptxas` running
+  ([#344](https://github.com/JuliaGPU/cuTile.jl/pull/344)).
 
 
 ## v1.0 (August 2026)
