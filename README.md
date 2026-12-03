@@ -88,22 +88,28 @@ julia --project=examples examples/benchmarks.jl  # Julia
 uv run python examples/benchmarks.py             # Python (for comparison)
 ```
 
-Results comparing cuTile.jl against cuTile Python on an RTX 5080 (`tileiras` 13.2.51, 20
-runs, 5 warmup, min time reported):
+Results comparing cuTile.jl 1.2 against cuTile Python 1.7.0 on an RTX 5080 (`tileiras` 13.5.37,
+20 runs, 5 warmup, min time reported):
 
 | Kernel | Size | Julia | Python | Status |
 |--------|------|-------|--------|--------|
-| Vector Addition | 2^27 f32 | 844 GB/s | 845 GB/s | OK (=) |
-| Matrix Transpose | 8192² f32 | 812 GB/s | 814 GB/s | OK (=) |
-| Layer Norm fwd | 4096² f32 | 986 GB/s | 716 GB/s | +38% |
-| Layer Norm bwd | 4096² f32 | 246 GB/s | 251 GB/s | OK (-2%) |
-| Matrix Multiplication | 4096³ f32 | 47.4 TFLOPS | 43.5 TFLOPS | +9% |
-| Batch Matrix Multiply | 1024×512×2048 ×8 f32 | 34.2 TFLOPS | 30.9 TFLOPS | +11% |
-| FFT (3-stage Cooley-Tukey) | 4096-pt ×256 c64 | 209 μs | 204 μs | OK (-2%) |
-| Mixture of Experts | 256tok 1024h 32e 2048i f16 | 27.7 TFLOPS | 20.3 TFLOPS | +36% |
-| Attention (FMHA) | 8×16×1024² ×64 f16 causal | 102.7 TFLOPS | 63.3 TFLOPS | +62% |
-| Softmax (TMA) | 4096² f32 | 838 GB/s | 843 GB/s | OK (-1%) |
-| Softmax (Chunked) | 4096² f32 | 1672 GB/s | 1636 GB/s | OK (+2%) |
+| Vector Addition | 2^27 f32 | 841 GB/s | 837 GB/s | OK (=) |
+| Matrix Transpose | 8192² f32 | 803 GB/s | 815 GB/s | OK (=) |
+| Layer Norm fwd | 4096² f32 | 1245 GB/s | 1270 GB/s | OK (=) |
+| Layer Norm bwd | 4096² f32 | 850 GB/s | 1018 GB/s | -17%¹ |
+| Matrix Multiplication | 4096³ f32 | 42.7 TFLOPS | 43.0 TFLOPS | OK (=) |
+| Batch Matrix Multiply | 1024×512×2048 ×8 f32 | 40.3 TFLOPS | 40.6 TFLOPS | OK (=) |
+| Block-Scaled Matmul | 4096³ MXFP8 | 227.6 TFLOPS | 226.0 TFLOPS | OK (=) |
+| FFT (3-stage Cooley-Tukey) | 4096-pt ×256 c64 | 181 μs | 176 μs | OK (=) |
+| Mixture of Experts | 256tok 1024h 32e 2048i f16 | 33.0 TFLOPS | 29.9 TFLOPS | +10% |
+| Attention (FMHA)² | 8×16×1024² ×64 f16 causal | 70.0 TFLOPS | 72.3 TFLOPS | OK (-3%) |
+| Softmax (TMA) | 4096² f32 | 806 GB/s | 832 GB/s | OK (-3%) |
+| Softmax (Chunked) | 4096² f32 | 1623 GB/s | 1619 GB/s | OK (=) |
+
+¹ `tileiras` 13.5 generates slower code for this kernel given cuTile.jl's 128-byte alignment
+assumptions ([NVIDIA/cuda-tile#32](https://github.com/NVIDIA/cuda-tile/issues/32)).<br>
+² Counting half the FLOPs of dense attention, as is usual for causal attention; earlier versions
+of this table counted all of them.
 
 These numbers are a snapshot of one machine and one toolchain version, taken with the GPU
 clocks locked. Both the hardware and the `tileiras` version materially affect the result, and
