@@ -6,6 +6,18 @@ merged pull requests, see the [GitHub
 releases](https://github.com/JuliaGPU/cuTile.jl/releases).
 
 
+## v1.3 (unreleased)
+
+*Minor changes*:
+
+- Launching a kernel costs less host time: a launch with two array arguments
+  takes ~2.4 µs instead of ~4.6 µs on an RTX 5080, and one with nine arrays
+  ~3.1 µs instead of ~9.2 µs. Converting the arguments and looking up the
+  compiled kernel are now cached; a `TileKernel` obtained from
+  `cuTile.cufunction` is therefore rebuilt on every lookup, and two lookups of
+  one kernel compare equal by their `fun` rather than with `===`.
+
+
 ## v1.2 (December 2026)
 
 *Breaking changes*:
