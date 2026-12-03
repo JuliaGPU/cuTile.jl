@@ -65,7 +65,6 @@ end
 
 function _mapreducedim!(f, op, R::AbstractArray, A::AbstractArray, reduce_dims::Tuple; init)
     N = ndims(A)
-    src_ta = cuTileconvert(A)
 
     # Reduced dims first (larger tiles => better hardware reduction)
     dim_order = (filter(d -> d in reduce_dims, 1:N)..., filter(d -> !(d in reduce_dims), 1:N)...)
@@ -75,7 +74,7 @@ function _mapreducedim!(f, op, R::AbstractArray, A::AbstractArray, reduce_dims::
     if isempty(reduce_dims)
         grid = ntuple(d -> cld(size(A, d), ts[d]), N)
         reduce_stride = ntuple(d -> Int32(1), N)
-        return _launch_mapreduce!(grid, cuTileconvert(R), src_ta, f, op, ts, reduce_dims,
+        return _launch_mapreduce!(grid, R, A, f, op, ts, reduce_dims,
                                   init, PaddingMode.Zero, reduce_stride, nothing)
     end
 
@@ -111,27 +110,27 @@ function _mapreducedim!(f, op, R::AbstractArray, A::AbstractArray, reduce_dims::
 
         if atomic_op !== nothing
             fill!(R, init)
-            _launch_mapreduce!(grid, cuTileconvert(R), src_ta, f, op, ts, reduce_dims,
+            _launch_mapreduce!(grid, R, A, f, op, ts, reduce_dims,
                                init, pad_mode, reduce_stride, atomic_op)
         else
             # Two-pass: parallelize along par_dim, then reduce partials
             tmp = similar(A, eltype(R), ntuple(_dim_size, N))
-            _launch_mapreduce!(grid, cuTileconvert(tmp), src_ta, f, op, ts, reduce_dims,
+            _launch_mapreduce!(grid, tmp, A, f, op, ts, reduce_dims,
                                init, pad_mode, reduce_stride, nothing)
             _mapreducedim!(identity, op, R, tmp, (par_dim,); init)
         end
     else
         grid = ntuple(d -> d in reduce_dims ? 1 : cld(size(A, d), ts[d]), N)
         reduce_stride = ntuple(d -> Int32(1), N)
-        _launch_mapreduce!(grid, cuTileconvert(R), src_ta, f, op, ts, reduce_dims,
+        _launch_mapreduce!(grid, R, A, f, op, ts, reduce_dims,
                            init, pad_mode, reduce_stride, nothing)
     end
 end
 
-function _launch_mapreduce!(grid, dest_ta, src_ta, f, op, ts, reduce_dims,
+function _launch_mapreduce!(grid, dest, src, f, op, ts, reduce_dims,
                             init, pad_mode, reduce_stride, atomic_op)
     launch_grid, overflow = _flatten_grid(grid)
-    launch(mapreduce_kernel, launch_grid, dest_ta, src_ta,
+    launch(mapreduce_kernel, launch_grid, dest, src,
            f, op, Constant(ts), Constant(reduce_dims), Constant(overflow),
            Constant(init), Constant(pad_mode), Constant(reduce_stride),
            atomic_op === nothing ? Constant(nothing) : atomic_op)
