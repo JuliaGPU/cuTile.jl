@@ -232,6 +232,17 @@ import REPL
                                     Vector{Managed}))
     end
 
+    # The generated functions of a broadcast, whose generators every broadcast
+    # shares.
+    let arr = CuArray{Float32, 1, CUDACore.DeviceMemory},
+        ta = TileArray{Float32, 1, Int32, ArraySpec{1}(128, true)},
+        bc = Broadcasted{TiledStyle{1}, Nothing, typeof(+), Tuple{Tiled{arr}, Tiled{arr}}}
+        precompile(convert_and_broadcast, (Vector{Managed}, Tuple{NTuple{2, Tuple{Bool}}, Tuple{Int}, Tuple{}},
+                                           Tuple{Int}, bc, arr, arr, arr))
+        precompile(extrude, (Broadcasted{Nothing, Nothing, typeof(+), Tuple{Tiled{arr}, Tiled{arr}}},
+                             Tuple{ta, ta}, Val{((true,), (true,))}, KernelAdaptor))
+    end
+
     # Launching the parameters of up to four arrays of rank one or two, which
     # every kernel taking them shares (see `compile_and_launch`).
     for T in (Float32, Float16), N in 1:2, n in 1:4

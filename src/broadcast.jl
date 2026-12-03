@@ -58,61 +58,114 @@ struct Extruded{K, A}
 end
 Extruded{K}(x::A) where {K, A} = Extruded{K, A}(x)
 
-# Counterpart of `Base.Broadcast.preprocess`: convert the array leaves of a
-# Broadcasted tree into Extruded TileArrays with adaptor `to`, given the
-# converted destination and its rank, and its functions and other leaves as
-# Adapt converts a Broadcasted. Leaves copied to unalias them from the
-# destination are pushed to `copies`, which the caller keeps alive until the
-# launch.
-preprocess(t::Tiled, dest, copies, rank::Val, to=KernelAdaptor()) =
-    preprocess(parent(t), dest, copies, rank, to)
-preprocess(arr::AbstractArray{<:Any, 0}, dest, copies, rank::Val, to=KernelAdaptor()) =
-    preprocess(reshape(arr, 1), dest, copies, rank, to)
-function preprocess(arr::AbstractArray, dest, copies, ::Val{N}, to=KernelAdaptor()) where N
-    keeps = ntuple(d -> size(arr, d) != 1, Val(N))
-    # The typeassert rejects leaves without device storage, like ranges,
-    # which the adaptor passes through unchanged.
-    leaf = adapt(to, arr)::AbstractTileArray
-    # Like `Base.Broadcast.broadcast_unalias`: blocks run in any order, so a
-    # leaf sharing memory with the destination, other than the destination
-    # itself, could be read after another block stored to it. Copy it first.
-    # Overlap is judged by address range, as at launch (`overlap_labels`).
-    if leaf != dest && !all(iszero, overlap_labels(dest, leaf))
-        push!(copies, copy(arr))
-        leaf = adapt(to, copies[end])::AbstractTileArray
+# The array leaves of a Broadcasted tree, in depth-first order: the arrays that
+# become the kernel's `TileArray`s. Their types are known statically, unlike
+# those of their converted forms, which record the arrays' layouts.
+broadcast_leaves(t::Tiled) = broadcast_leaves(parent(t))
+broadcast_leaves(arr::AbstractArray) = (arr,)
+broadcast_leaves(arr::AbstractArray{<:Any, 0}) = (reshape(arr, 1),)
+broadcast_leaves(bc::Broadcasted) = _broadcast_leaves(bc.args...)
+broadcast_leaves(x) = ()
+_broadcast_leaves() = ()
+_broadcast_leaves(x, xs...) = (broadcast_leaves(x)..., _broadcast_leaves(xs...)...)
+
+# Whether the converted array leaf `leaf` has to be copied before it can be read
+# while the converted destination `dest` is written. Like
+# `Base.Broadcast.broadcast_unalias`: blocks run in any order, so a leaf sharing
+# memory with the destination, other than the destination itself, could be read
+# after another block stored to it. Overlap is judged by address range, as at
+# launch (`overlap_labels`).
+needs_copy(dest, leaf) = leaf != dest && !all(iszero, overlap_labels(dest, leaf))
+
+# Counterpart of `Base.Broadcast.preprocess`: the kernel's Broadcasted tree,
+# which is `bc` with its array leaves (see `broadcast_leaves`) replaced by
+# their converted forms `leaves`, extruded along the dimensions that `keeps`
+# flags for each, and its functions and other leaves converted with adaptor
+# `to`, as Adapt converts a Broadcasted.
+@generated extrude(bc::Broadcasted, leaves::Tuple, ::Val{keeps}, to) where {keeps} =
+    extrude_expr(bc, :bc, keeps, Ref(0))
+
+# `bc` with the types of its arguments those of their values, as `extrude`
+# reads them: a Broadcasted constructed with abstract argument types could
+# otherwise hide array leaves. Static for the trees `broadcasted` builds.
+retype(bc::Broadcasted) = Broadcasted{Nothing}(bc.f, map(retype, bc.args), nothing)
+retype(x) = x
+
+function extrude_expr(@nospecialize(T), @nospecialize(ex), @nospecialize(keeps), leaf::Ref{Int})
+    if T <: Broadcasted
+        A = fieldtype(T, :args)
+        # A loop rather than a comprehension, whose closure would be compiled
+        # for every tree.
+        args = Any[]
+        for i in 1:fieldcount(A)
+            push!(args, extrude_expr(fieldtype(A, i), :($ex.args[$i]), keeps, leaf))
+        end
+        return :(Broadcasted{Nothing}(adapt(to, $ex.f), ($(args...),), nothing))
+    elseif T <: Union{Tiled, AbstractArray}
+        i = leaf[] += 1
+        return :(Extruded{$(keeps[i])}(leaves[$i]))
+    else
+        return :(adapt(to, $ex))
     end
-    Extruded{keeps}(leaf)
 end
-preprocess(bc::Broadcasted, dest, copies, rank::Val, to=KernelAdaptor()) =
-    Broadcasted{Nothing}(adapt(to, bc.f),
-                         map(arg -> preprocess(arg, dest, copies, rank, to), bc.args), nothing)
-preprocess(x, dest, copies, rank::Val, to=KernelAdaptor()) = adapt(to, x)
 
 function _tiled_broadcast!(dest::AbstractArray{T,N}, bc::Broadcasted) where {T, N}
     # Match Base semantics: size-1 dimensions expand, other mismatches throw.
     Base.Broadcast.check_broadcast_axes(axes(dest), bc.args...)
     isempty(dest) && return
 
-    # The arguments are converted here rather than by `launch`, as the tree
-    # needs the converted destination, so their memory is recorded here too.
-    managed = Managed[]
-    to = KernelAdaptor(managed)
-    dest_ta = adapt(to, dest)
-    copies = Any[]
-    tiled_bc = preprocess(bc, dest_ta, copies, Val(N), to)
-
     ts = _compute_tile_sizes(size(dest))
     grid = ntuple(i -> cld(size(dest, i), ts[i]), N)
     launch_grid, overflow = _flatten_grid(grid)
 
-    GC.@preserve dest bc copies compile_and_launch(
-        TileBackend(), managed, Val(true), (; blocks=launch_grid), (;),
-        broadcast_kernel, dest_ta, tiled_bc, Constant(ts), Constant(overflow))
+    leaves = broadcast_leaves(bc)
+    keeps = map(leaf -> ntuple(d -> size(leaf, d) != 1, Val(N)), leaves)
+    statics = (keeps, ts, overflow)
+    copies = GC.@preserve dest bc leaves begin
+        convert_and_broadcast(Managed[], statics, launch_grid, bc, dest, leaves...)
+    end
+    copies === nothing && return
+    # Some leaves overlap the destination: launch with copies of them instead.
+    leaves = map((leaf, copy_leaf) -> copy_leaf ? copy(leaf) : leaf, leaves, copies)
+    GC.@preserve dest bc leaves begin
+        convert_and_broadcast(Managed[], statics, launch_grid, bc, dest, leaves...)::Nothing
+    end
     return
 end
 
+# Converts the destination and each array leaf to a separate argument, so that
+# the call below dispatches on their types rather than the tree being built
+# from values whose types are only known at run time. The memory of the
+# converted arrays is recorded in `managed` for the launch to acquire. The
+# values that the kernel is specialized on, `statics`, go in one type, as
+# building each of their types at run time costs more.
+@generated function convert_and_broadcast(managed, statics, grid, bc, dest,
+                                          leaves::Vararg{Any, L}) where {L}
+    # The typeassert rejects leaves without device storage, like ranges, which
+    # the adaptor passes through unchanged.
+    converted = [:(adapt(to, leaves[$i])::AbstractTileArray) for i in 1:L]
+    quote
+        to = KernelAdaptor(managed)
+        broadcast_converted(managed, Val(statics), grid, bc, adapt(to, dest),
+                            $(converted...))
+    end
+end
+
+# Launch the broadcast `bc` into `dest` with converted array leaves `leaves`.
+# Returns which leaves need to be copied first, if any, without launching.
+@noinline function broadcast_converted(managed, ::Val{statics}, grid, bc, dest,
+                                       leaves::Vararg{Any, L}) where {statics, L}
+    keeps, ts, overflow = statics
+    copies = map(leaf -> needs_copy(dest, leaf), leaves)
+    any(copies) && return copies
+    tiled_bc = extrude(retype(bc), leaves, Val(keeps), KernelAdaptor(managed))
+    compile_and_launch(TileBackend(), managed, Val(true), (; blocks=grid), (;),
+                       broadcast_kernel, dest, tiled_bc, Constant(ts), Constant(overflow))
+    return nothing
+end
+
 # The kernel operates on tiles of rank >= 1, so run 0-dim broadcasts (both
-# destinations, above, and leaves, in `preprocess`) as 1-element vectors.
+# destinations, above, and leaves, in `broadcast_leaves`) as 1-element vectors.
 _tiled_broadcast!(dest::AbstractArray{<:Any,0}, bc::Broadcasted) =
     _tiled_broadcast!(reshape(dest, 1), bc)
 

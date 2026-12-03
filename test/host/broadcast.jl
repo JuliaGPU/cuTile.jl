@@ -96,6 +96,16 @@ ct.Adapt.adapt_structure(::ct.KernelAdaptor, g::Gain) = Gain(2 * g.gain)
         @test Array(D) ≈ 7 .* Array(A)
     end
 
+    @testset "trees with abstract argument types" begin
+        A = CUDA.rand(Float32, 64)
+        B = CUDA.rand(Float32, 64)
+        C = CUDA.zeros(Float32, 64)
+        bc = Base.Broadcast.Broadcasted{ct.TiledStyle{1}, Nothing, typeof(+), Tuple{Any, Any}}(
+            +, (A, ct.Tiled(B)), nothing)
+        Base.Broadcast.materialize!(ct.Tiled(C), bc)
+        @test Array(C) ≈ Array(A) .+ Array(B)
+    end
+
     @testset "allocating copy" begin
         n = 1024
         A = CUDA.rand(Float32, n)
@@ -268,10 +278,9 @@ ct.Adapt.adapt_structure(::ct.KernelAdaptor, g::Gain) = Gain(2 * g.gain)
 
         # which leaves get copied: ranges decide, so a strided view of the
         # destination's buffer counts even though `Base.mightalias` misses it
-        copies(dest, args...) = let copies = Any[]
-            bc = Base.Broadcast.broadcasted(+, args...)
-            ct.preprocess(bc, ct.cuTileconvert(dest), copies, Val(ndims(dest)))
-            length(copies)
+        copies(dest, args...) = let d = ct.cuTileconvert(dest)
+            leaves = ct.broadcast_leaves(Base.Broadcast.broadcasted(+, args...))
+            count(leaf -> ct.needs_copy(d, ct.cuTileconvert(leaf)), leaves)
         end
         x, y = CUDA.zeros(Float32, 64), CUDA.zeros(Float32, 64)
         @test copies(view(x, 2:33), view(x, 1:2:64), 0f0) == 1
