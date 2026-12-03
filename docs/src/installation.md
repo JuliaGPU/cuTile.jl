@@ -64,5 +64,8 @@ julia> Pkg.test("cuTile")
 ```
 
 The test suite requires a functional CUDA GPU and exits immediately when
-`CUDA.functional()` is false. Building the documentation and using
-`ct.code_tiled` with explicit argument types do not require a GPU.
+`CUDA.functional()` is false. So does building the documentation, which runs
+its examples. `ct.code_tiled` with explicit argument types does not, but it
+disassembles with the `tileirdisasm` that ships with CUDA 13.4 and newer.
+Without a GPU, select a compiler with the `CUDA_Compiler_jll` `version`
+preference; macOS cannot disassemble Tile IR.
