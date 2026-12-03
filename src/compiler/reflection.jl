@@ -354,8 +354,9 @@ constant arguments and compilation hints. By default the bytecode records the
 Julia source location of every operation, including absolute file paths; set
 `debuginfo=false` to omit them from `<name>.tile` and `<name>.mlir`, e.g. before
 sharing those files. Check that the problem still reproduces without them, as
-`tileiras` then assembles a different input. The typed IR always records
-source locations.
+`tileiras` then assembles a different input, and before CUDA 13.5 it does not
+record the PTX, so `<name>.ptx` is missing. The typed IR always records source
+locations.
 
 See [Dumping device code](@ref) for how a compiled kernel takes its arguments.
 
