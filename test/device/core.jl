@@ -259,7 +259,11 @@ ct.tileir_disassembler_available() && @testset "reflection macros" begin
         ct.@device_code dir=dir @cuda backend=cuTile blocks=cld(n, 16) reflect_vadd(a, b, c)
         ct.@device_code dir=dir debuginfo=false @cuda backend=cuTile opt_level=2 blocks=cld(n, 16) reflect_vadd(a, b, c)
         stages = [".cubin", ".mlir", ".ptx", ".sass", ".structured.jl", ".tile", ".txt", ".typed.jl"]
-        @test sort(readdir(dir)) == sort(["reflect_vadd" .* stages; "reflect_vadd.2" .* stages])
+        # Before 13.5, `tileiras` only embeds PTX for bytecode with debug info.
+        nodebug_ptx = ct.tileiras_version() >= v"13.5"
+        stages_nodebug = nodebug_ptx ? stages : replace(stages, ".ptx" => ".err")
+        @test sort(readdir(dir)) == sort(["reflect_vadd" .* stages; "reflect_vadd.2" .* stages_nodebug])
+        nodebug_ptx || @test startswith(read(joinpath(dir, "reflect_vadd.2.err"), String), "# PTX\n")
 
         tt = Tuple{map(Core.Typeof, ct.cuTileconvert.((a, b, c)))...}
         job = ct.tile_job(reflect_vadd, tt)

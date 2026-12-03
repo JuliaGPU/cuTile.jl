@@ -397,7 +397,8 @@ end
 The PTX recorded in a CUBIN. [`run_tileiras`](@ref) compiles with
 `--lineinfo`, which makes the assembler embed the PTX it consumed in a
 `.nv_debug_ptx_txt` section (one NUL-terminated entry per line, used by
-`cuda-gdb` for PTX-level source display).
+`cuda-gdb` for PTX-level source display). Before CUDA 13.5, `tileiras` only
+does so for bytecode with debug info.
 """
 function extract_ptx(io::IO)
     # CUBINs are ELF64 files with a machine type binutils does not know;
@@ -405,8 +406,8 @@ function extract_ptx(io::IO)
     handle = only(readmeta(io))
     section = findfirst(Sections(handle), ".nv_debug_ptx_txt")
     section === nothing && error(
-        "CUBIN does not embed PTX (no .nv_debug_ptx_txt section); " *
-        "it was compiled without line info")
+        "CUBIN does not embed PTX (no .nv_debug_ptx_txt section); it was compiled " *
+        "without line info, or from bytecode without debug info by tileiras < 13.5")
     lines = split(String(read(section)), '\0'; keepempty=false)
     return join(lines, '\n') * "\n"
 end
