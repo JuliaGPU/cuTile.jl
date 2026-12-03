@@ -206,5 +206,11 @@ import REPL
     # Launching needs a GPU, which precompilation can't assume, but the launch
     # path's compilation entry point is the same for every kernel.
     precompile(cufunction_compile, (Any, Any, Any, Union{Tuple, Nothing}, NamedTuple))
+    precompile(add_tilearray_type!, (TileArrayTypes, Any, Val))
     precompile(array_leaves, (Core.SimpleVector,))
+
+    # Converting the arrays most kernels take.
+    for T in (Float32, Float16), N in 1:4
+        precompile(cuTileconvert, (CuArray{T, N, CUDACore.DeviceMemory},))
+    end
 end
