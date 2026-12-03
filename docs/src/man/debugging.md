@@ -36,10 +36,10 @@ Spelling out those types is only worth it when you have no GPU, since
 `code_tiled` does not need CUDA.jl. Otherwise let the launch site derive them
 for you with `ct.@device_code_tiled`, described next.
 
-`code_tiled` disassembles the bytecode with `tileirdisasm`, which ships with the
-CUDA 13.4 and newer compiler artifacts. Without a GPU, `CUDA_Compiler_jll`
-selects no artifact, so pick one with its `version` preference, e.g.
-`version = "13.5"` under `[CUDA_Compiler_jll]` in `LocalPreferences.toml`.
+`code_tiled` disassembles with the `tileirdisasm` that ships with CUDA 13.4 and
+newer. Without a GPU, select a compiler with the `CUDA_Compiler_jll` `version`
+preference, e.g. `version = "13.5"` under `[CUDA_Compiler_jll]` in
+`LocalPreferences.toml`; macOS cannot disassemble Tile IR.
 
 By default `code_tiled` compiles for the active CUDA device with the
 toolchain's bytecode version, so its output matches what a launch emits,
