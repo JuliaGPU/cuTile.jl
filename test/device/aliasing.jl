@@ -48,3 +48,14 @@ end
     cuTile.launch(store_then_load, 1, x, x, out)
     @test Array(out) == fill(6f0, 16)
 end
+
+@testset "overlap patterns of one signature select their own kernel" begin
+    x, y = CUDA.zeros(Float32, 16), CUDA.zeros(Float32, 16)
+    launch(dst, src, out) = @cuda backend=cuTile store_then_load(dst, src, out)
+    first = launch(x, x, y)     # `dst` and `src` overlap
+    second = launch(x, y, x)    # `dst` and `out` overlap
+    @test first.opts.alias_groups == (((2, ()), (3, ())),)
+    @test second.opts.alias_groups == (((2, ()), (4, ())),)
+    @test second.fun !== first.fun
+    @test launch(x, x, y).fun === first.fun
+end
