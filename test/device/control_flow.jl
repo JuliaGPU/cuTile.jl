@@ -197,6 +197,65 @@ end
     @test Array(out) ≈ expected
 end
 
+@testset "for loop over an empty or singleton range" begin
+    # The loop isn't guarded by the range's emptiness check, so its bounds
+    # alone must prevent it from running.
+    function range_kernel(data::ct.TileArray{Float32,1}, out::ct.TileArray{Float32,1},
+                          hits::ct.TileArray{Float32,1}, start::Integer, stop::Integer)
+        acc = zeros(Float32, (16,))
+        for i in start:stop
+            acc = acc .+ ct.load(data, i, (16,))
+            ct.store(hits, i, ones(Float32, (16,)))
+        end
+        ct.store(out, 1, acc)
+        return
+    end
+    function step_range_kernel(data::ct.TileArray{Float32,1}, out::ct.TileArray{Float32,1},
+                               hits::ct.TileArray{Float32,1}, start::Integer, stop::Integer)
+        acc = zeros(Float32, (16,))
+        for i in start:oftype(start, 2):stop
+            acc = acc .+ ct.load(data, i, (16,))
+            ct.store(hits, i, ones(Float32, (16,)))
+        end
+        ct.store(out, 1, acc)
+        return
+    end
+    # The inner range starts at the outer loop's index, and `last` escapes the
+    # loop with a value other than the loop's first index.
+    function nested_range_kernel(data::ct.TileArray{Float32,1}, out::ct.TileArray{Float32,1},
+                                 hits::ct.TileArray{Float32,1}, start::Integer, stop::Integer)
+        acc = zeros(Float32, (16,))
+        last = zero(start)
+        for i in start:stop, j in i:stop
+            acc = acc .+ ct.load(data, j, (16,))
+            last = j
+        end
+        ct.store(out, 1, acc)
+        ct.store(hits, 1, fill(Float32(last), (16,)))
+        return
+    end
+
+    data = CUDA.rand(Float32, 64)   # 4 tiles of 16
+    data_cpu = reshape(Array(data), 16, 4)
+    for T in (Int32, Int64), (start, stop) in ((1, 0), (1, -3), (3, 2), (1, 1), (2, 4))
+        for (kernel, step) in ((range_kernel, 1), (step_range_kernel, 2))
+            out = CUDA.fill(42f0, 16)
+            hits = CUDA.zeros(Float32, 64)
+            @cuda backend=cuTile kernel(data, out, hits, T(start), T(stop))
+            range = start:step:stop
+            @test Array(out) ≈ vec(sum(data_cpu[:, range]; dims=2))
+            @test reshape(Array(hits), 16, 4) == [Float32(j in range) for i in 1:16, j in 1:4]
+        end
+
+        out = CUDA.fill(42f0, 16)
+        hits = CUDA.zeros(Float32, 64)
+        @cuda backend=cuTile nested_range_kernel(data, out, hits, T(start), T(stop))
+        js = [j for i in start:stop for j in i:stop]
+        @test Array(out) ≈ vec(sum(data_cpu[:, js]; dims=2))
+        @test all(==(isempty(js) ? 0 : last(js)), Array(hits)[1:16])
+    end
+end
+
 @testset "for loop store each iteration" begin
     function for_loop_store_kernel(inp::ct.TileArray{Float32,1},
                                    out::ct.TileArray{Float32,1},

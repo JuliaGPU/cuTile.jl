@@ -513,6 +513,42 @@ end
         end
     end
 
+    @testset "loop-invariant code that is unsafe to speculate" begin
+        # Hoisting runs an operation even when the loop doesn't. Divisions by
+        # a value that may be zero or -1, and loads without bounds checks, stay
+        # in the loop; a division by another constant, and a checked view load,
+        # don't.
+        spec1d = ct.ArraySpec{1}(16, true)
+        @test @filecheck begin
+            @check_label "entry"
+            @check "divi"
+            @check "load_view_tko"
+            @check_not "load_view_tko"
+            @check "for %loopIdx in"
+            @check "divi"
+            @check "remi"
+            @check "divi"
+            @check "load_ptr_tko"
+            @check "load_view_tko"
+            code_tiled(Tuple{ct.TileArray{Float32,1,Int32,spec1d}, ct.TileArray{Float32,1,Int32,spec1d},
+                           Int32, Int32}) do a, b, n, m
+                k = Int32(1)
+                while k <= n
+                    r = m ÷ Int32(3)
+                    c = ct.load(a, m, (16,))
+                    q = m ÷ n
+                    s = rem(m, n)
+                    t = m ÷ Int32(-1)
+                    g = ct.gather(a, ct.arange(16) .+ m; check_bounds=false)
+                    u = ct.load(a, m, (16,); check_bounds=false)
+                    ct.store(b, k, ct.load(a, q + r + s + t, (16,)) .+ c .+ g .+ u)
+                    k += Int32(1)
+                end
+                return
+            end
+        end
+    end
+
     #=========================================================================
      Gather/Scatter Operations
     =========================================================================#

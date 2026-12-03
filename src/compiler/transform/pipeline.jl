@@ -287,6 +287,8 @@ Base.@nospecializeinfer function run_passes!(sci::StructuredIRCode;
     # fuse floating-point operations, and after the fold, so that settings in
     # discarded branches don't matter.
     resolve_fpmodes!(sci, fpmode; const_argtypes)
+    forward_if_projections!(sci)
+    eliminate_loop_guards!(sci)
     # After the fold, so that arms holding a constant branch (`@boundscheck`)
     # can be flattened.
     if_convert!(sci)
