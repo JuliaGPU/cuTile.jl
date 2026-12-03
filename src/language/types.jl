@@ -328,12 +328,13 @@ function TileArray(ptr::Ptr{T}, sizes::NTuple{N, I}, strides::NTuple{N, I}) wher
     # Codegen tells the Tile IR compiler that every stride is non-negative.
     all(>=(0), strides) ||
         throw(ArgumentError("TileArray strides must be non-negative, got $strides"))
-    new_tilearray(tilearray_type(ptr, sizes, strides), ptr, sizes, strides)
+    new_tilearray(tilearray_type(ptr, sizes, strides), (ptr, sizes, strides))
 end
 
 # Constructs a `TA`. Dispatching on a `Val` is several times cheaper than calling
-# a type that is only known at run time.
-new_tilearray(::Val{TA}, ptr, sizes, strides) where {TA} = TA(ptr, sizes, strides)
+# a type that is only known at run time. The fields are passed as one value,
+# which the dynamic call boxes once rather than per field.
+new_tilearray(::Val{TA}, fields::Tuple) where {TA} = TA(fields...)
 
 # `Val(TA)` for the TileArray type `TA` of an array with this layout. Building the
 # `ArraySpec` type costs several times the rest of a conversion, which runs on
@@ -365,7 +366,7 @@ const TILEARRAY_TYPES_SIZE = 16
 @noinline function add_tilearray_type!(memo::TileArrayTypes, @nospecialize(layout),
                                      @nospecialize(TA::Val))
     entries = @atomic :acquire memo.entries
-    new_entries = Pair{Any, Val}[layout => TA]
+    new_entries = Pair{Any, Val}[Pair{Any, Val}(layout, TA)]
     for i in 1:min(length(entries), TILEARRAY_TYPES_SIZE - 1)
         push!(new_entries, entries[i])
     end

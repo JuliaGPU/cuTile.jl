@@ -812,10 +812,23 @@ function cufunction(f::F, tt::Type{TT}=Tuple{};
                     name::Union{String, Nothing}=nothing,
                     alias_groups::AliasGroups=()) where {F, TT<:Tuple}
     opts = (; sm_arch, opt_level, num_ctas, occupancy, num_worker_warps, name, alias_groups)
+    return lookup_kernel(f, tt, opts)
+end
+
+# The options of `cufunction`, as it passes them to `lookup_kernel`.
+kernel_options(; sm_arch::Union{VersionNumber, Nothing}=nothing,
+               opt_level::Union{Int, Nothing}=nothing, num_ctas::Union{Int, Nothing}=nothing,
+               occupancy::Union{Int, Nothing}=nothing,
+               num_worker_warps::Union{Int, Nothing}=nothing,
+               name::Union{String, Nothing}=nothing, alias_groups::AliasGroups=()) =
+    (; sm_arch, opt_level, num_ctas, occupancy, num_worker_warps, name, alias_groups)
+
+# Inlined, so that a launch compiles no method for this per signature.
+@inline function lookup_kernel(f::F, ::Type{TT}, opts::NamedTuple) where {F, TT<:Tuple}
     # Kernels are looked up in the latest world rather than the caller's, so that a
     # redefinition shows on the next launch even from code that is already running.
     world = Base.get_world_counter()
-    fun, labels = GPUCompiler.cached_lookup(KernelLookup(f, tt, opts, world),
+    fun, labels = GPUCompiler.cached_lookup(KernelLookup(f, TT, opts, world),
                                             Tuple{CuFunction, Vector{Int}}, F, TT,
                                             (context(), world, opts))
     return TileKernel{F, TT}(f, fun, opts, labels)
@@ -925,23 +938,8 @@ end
 # `@cuda` passes `convert=Val(false)` because it converted the arguments
 # already. Arguments are always taken as converted, so direct `kernel(args...)`
 # calls must convert them first.
-#
-# `@generated` so that flattening the arguments folds to a direct `cudacall`, as
-# in CUDACore's `HostKernel`; flattening at runtime costs ~400 ns per launch,
-# even for trivial kernels.
-@generated function (k::TileKernel{F})(args::Vararg{Any, N}; blocks=1, threads=1,
-                                       convert=Val(false), kwargs...) where {F, N}
-    arg_exprs = Any[]
-    type_exprs = Any[]
-    # The kernel function comes first: the values it captures are parameters too.
-    flatten_params!(arg_exprs, type_exprs, F, :(k.f))
-    for i in 1:N
-        flatten_params!(arg_exprs, type_exprs, args[i], :(args[$i]))
-    end
-    # The implicit KernelState comes last, as in codegen.
-    push!(arg_exprs, :(state.seed))
-    push!(type_exprs, UInt32)
-
+@generated function (k::TileKernel{F})(args::Vararg{Any, N}; convert=Val(false),
+                                       kwargs...) where {F, N}
     leaves = Tuple(array_leaves(args))
     # The kernel assumes the argument types and the overlap pattern it was
     # compiled for. Another one (from a `launch=false` kernel or a rebound
@@ -956,21 +954,55 @@ end
     quote
         labels = overlap_labels(args...)
         fun = $select
-        state = KernelState()
-        grid_dims = blocks isa Integer ? (blocks,) : blocks
-        for (i, dim) in enumerate(grid_dims)
-            if dim > MAX_GRID_DIM
-                error("Grid[$i] exceeds 24-bit limit: max=$MAX_GRID_DIM, got=$dim. " *
-                      "Use multiple kernel launches for larger workloads.")
-            end
-        end
-        # Note: threads=1 lets the driver use the cubin's EIATTR_REQNTID metadata
-        # which specifies the actual thread count (typically 128 for Tile kernels).
-        cudacall(fun, Tuple{$(type_exprs...)}, $(arg_exprs...);
-                 blocks=grid_dims, threads, kwargs...)
+        launch_params(fun, kernel_params(k.f, args...); kwargs...)
         return nothing
     end
 end
+
+# The kernel parameters that the kernel function `f` and the arguments `args`
+# flatten to, as a tuple. Its type only depends on the arrays' element types,
+# ranks and index types, not on their layouts, so code taking the parameters
+# rather than the arguments isn't compiled again for every layout.
+#
+# `@generated` so that flattening folds to a tuple of field loads; flattening at
+# run time costs ~400 ns per launch, even for trivial kernels.
+@generated function kernel_params(f, args::Vararg{Any, N}) where {N}
+    arg_exprs = Any[]
+    type_exprs = Any[]
+    # The kernel function comes first: the values it captures are parameters too.
+    flatten_params!(arg_exprs, type_exprs, f, :f)
+    for i in 1:N
+        flatten_params!(arg_exprs, type_exprs, args[i], :(args[$i]))
+    end
+    return :(Base.@_inline_meta; ($(arg_exprs...),))
+end
+
+# Launch `fun` with the parameters `params`, see `kernel_params`.
+@noinline function launch_params(fun::CuFunction, params::P; blocks=1, threads=1,
+                                 kwargs...) where {P <: Tuple}
+    grid_dims = blocks isa Integer ? (blocks,) : blocks
+    for (i, dim) in enumerate(grid_dims)
+        if dim > MAX_GRID_DIM
+            error("Grid[$i] exceeds 24-bit limit: max=$MAX_GRID_DIM, got=$dim. " *
+                  "Use multiple kernel launches for larger workloads.")
+        end
+    end
+    # The implicit KernelState comes last, as in codegen.
+    state = KernelState()
+    # Note: threads=1 lets the driver use the cubin's EIATTR_REQNTID metadata
+    # which specifies the actual thread count (typically 128 for Tile kernels).
+    cudacall(fun, Tuple{P.parameters..., UInt32}, params..., state.seed;
+             blocks=grid_dims, threads, kwargs...)
+    return nothing
+end
+
+# A kernel function as CUDACore launches it, taking the parameters of the call
+# rather than its arguments (see `compile_and_launch`).
+struct ParamsKernel
+    fun::CuFunction
+end
+(k::ParamsKernel)(params::Vararg{Any, N}; kwargs...) where {N} =
+    launch_params(k.fun, params; kwargs...)
 
 
 #=============================================================================
@@ -1076,11 +1108,14 @@ sharing an element still count as overlapping.
         end
         :(memory_range($ex))
     end
-    quote
-        ranges = ($(ranges...),)
-        any_overlap(ranges) || return $none
-        return component_labels(ranges)
-    end
+    :(Base.@_inline_meta; range_labels(($(ranges...),)))
+end
+
+# The labels of `ranges`. Out of line, as it only depends on the number of
+# arrays, while `overlap_labels` is compiled for every layout of them.
+@noinline function range_labels(ranges::NTuple{L, Tuple{Int, Int}}) where {L}
+    any_overlap(ranges) || return ntuple(_ -> 0, Val(L))
+    return component_labels(ranges)
 end
 
 # The groups that `labels` describe for arrays at `leaves`: each group lists the
@@ -1136,17 +1171,78 @@ end
                            leaves) =
     cufunction(k.f, tt; k.opts..., alias_groups=labels_to_groups(labels, leaves)).fun
 
-# `@cuda` compiles from the converted arguments' types, so compile for their
-# overlap pattern here rather than for disjoint arrays and then a variant.
-function CUDACore.kernel_compile(call::CUDACore.KernelCall{TileBackend}; kwargs...)
-    tt = Tuple{map(Core.Typeof, call.arguments)...}
+# A kernel call compiles from the converted arguments' types, so compile for
+# their overlap pattern here rather than for disjoint arrays and then a variant.
+CUDACore.kernel_compile(call::CUDACore.KernelCall{TileBackend}; kwargs...) =
+    compile_converted(values(kwargs), call.f, call.arguments...)
+
+# The kernel for the converted function `f` and arguments `args`, compiled with
+# options `opts`.
+function compile_converted(opts::NamedTuple, f::F, args::Vararg{Any, N}) where {F, N}
+    tt = argument_types(args...)
+    labels = overlap_labels(args...)
     # The type of a grouping differs with the grouping, so only the common case,
     # disjoint arrays, keeps the lookup's type known here.
-    if all(iszero, overlap_labels(call.arguments...))
-        return kernel_compile(call.backend, call.f, tt; kwargs..., alias_groups=())
+    all(iszero, labels) && return lookup_kernel(f, tt, kernel_options(; opts..., alias_groups=()))
+    return overlapping_kernel(f, tt, labels, opts)::TileKernel{F, tt}
+end
+
+@noinline function overlapping_kernel(f, @nospecialize(tt), labels, opts)
+    groups = labels_to_groups(labels, array_leaves(tt.parameters))
+    return cufunction(f, tt; opts..., alias_groups=groups)
+end
+
+@generated argument_types(args::Vararg{Any, N}) where {N} =
+    :(Base.@_inline_meta; Tuple{$(args...)})
+
+
+#=============================================================================
+ `@cuda backend=cuTile`
+
+ The types of converted arguments are only known at run time: a `TileArray`'s
+ type records the index type and layout facts of the array it was converted
+ from. Rather than building CUDACore's `KernelCall` around them, which
+ constructs its types at run time, `@cuda` converts the kernel function and
+ its arguments once and passes them to a function specialized on their types,
+ behind which compiling and launching are static. Kernel calls (`KernelCall`,
+ `kernel_compile`, `kernel_launch`) take CUDACore's path, converting with the
+ same adaptor and compiling and launching with the same functions.
+=============================================================================#
+
+function CUDACore.kernel_pipeline(backend::TileBackend, f::F, ::Val{launch},
+                                  args::Vararg{Any, N}; launch_kwargs::NamedTuple=(;),
+                                  compiler_kwargs...) where {F, launch, N}
+    managed = Managed[]
+    GC.@preserve f args begin
+        convert_and_launch(backend, managed, Val(launch), launch_kwargs,
+                           values(compiler_kwargs), f, args...)
     end
-    return kernel_compile(call.backend, call.f, tt;
-                          kwargs..., alias_groups=alias_groups(call.arguments...))
+end
+
+# Converts each argument to a separate value, so that the call below dispatches
+# on their types rather than constructing a tuple type at run time.
+@generated function convert_and_launch(backend, managed, launch::Val, launch_kwargs,
+                                       compiler_kwargs, f, args::Vararg{Any, N}) where {N}
+    converted = [:(kernel_convert(backend, args[$i], managed)) for i in 1:N]
+    quote
+        kernel_f = kernel_convert(backend, f, managed)
+        compile_and_launch(backend, managed, launch, launch_kwargs, compiler_kwargs,
+                           kernel_f, $(converted...))
+    end
+end
+
+@noinline function compile_and_launch(backend, managed, ::Val{launch}, launch_kwargs,
+                                      compiler_kwargs, f::F,
+                                      args::Vararg{Any, N}) where {launch, F, N}
+    kernel = compile_converted(compiler_kwargs, f, args...)
+    if launch
+        # Acquires the arrays' memory on the launch's stream. Launches the
+        # parameters, whose types don't depend on the arrays' layouts, so that
+        # the launch is compiled once for all of them.
+        CUDACore.managed_kernel_launch(backend, ParamsKernel(kernel.fun),
+                                       kernel_params(f, args...), managed; launch_kwargs...)
+    end
+    return kernel
 end
 
 
@@ -1160,7 +1256,7 @@ end
            num_ctas=nothing, occupancy=nothing, num_worker_warps=nothing,
            dependent=false, stream=CUDACore.stream(), name=nothing)
 
-Compile and launch a Tile IR kernel. `f` and `args` are converted via
+Compile and launch a Tile IR kernel. `f` and `args` are converted as by
 `cuTileconvert` (CuArray → TileArray, Type → Constant). Equivalent to
 `@cuda backend=cuTile blocks=grid f(args...)` modulo
 slight kwarg naming.
