@@ -415,17 +415,19 @@ This method works with any array type that supports:
 TileArray(arr::AbstractArray; index=nothing) = tilearray(arr, arr, index)
 TileArray(arr::PermutedDimsArray; index=nothing) = tilearray(arr, parent(arr), index)
 
-# `arr`, whose memory starts at that of `base`, with index type `index`. Out of
-# line, so that it's compiled per array type rather than for every kernel.
-@noinline function tilearray(arr::AbstractArray, base::AbstractArray, index)
+# `arr`, whose memory starts at that of `base` (at `ptr`), with index type
+# `index`. Out of line, so that it's compiled per array type rather than for
+# every kernel.
+@noinline function tilearray(arr::AbstractArray, base::AbstractArray, index,
+                             ptr::Ptr=device_pointer(base))
     arr_sizes = size(arr)
     arr_strides = strides(arr)
     I = check_indextype(something(index, array_indextype(arr_sizes, arr_strides)))
     # A branch per index type, so that the conversion is type-stable up to the layout.
     if I === Int32
-        TileArray(device_pointer(base), Int32.(arr_sizes), Int32.(arr_strides))
+        TileArray(ptr, Int32.(arr_sizes), Int32.(arr_strides))
     else
-        TileArray(device_pointer(base), Int64.(arr_sizes), Int64.(arr_strides))
+        TileArray(ptr, Int64.(arr_sizes), Int64.(arr_strides))
     end
 end
 

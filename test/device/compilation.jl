@@ -177,3 +177,66 @@ end
     kernel(conv(dst), conv(view(src, 2:n+1)); blocks=n÷256)
     @test Array(dst) == Float32.(2:n+1)
 end
+
+@testset "`@cuda` records the memory of converted arrays" begin
+    function copy_tiles(dst, src)
+        i = ct.bid(1)
+        ct.store(dst, i, ct.load(src, i, (256,)))
+        return
+    end
+    src = CUDA.rand(Float32, 1025)
+    dst = CUDA.zeros(Float32, 1024)
+    call = CUDA.CUDACore.KernelCall(copy_tiles, dst, view(src, 2:1025);
+                                    backend=ct.TileBackend())
+    @test call.managed == [dst.data[], src.data[]]
+    @test call.arguments[2].ptr == reinterpret(Ptr{Float32}, pointer(src, 2))
+    copy_from(src) = dst -> copy_tiles(dst, src)
+    call = CUDA.CUDACore.KernelCall(copy_from(src), dst; backend=ct.TileBackend())
+    @test call.managed == [src.data[], dst.data[]]
+end
+
+@testset "`@cuda stream=...` orders the launch after other uses of its arrays" begin
+    function copy_tiles(dst, src)
+        i = ct.bid(1)
+        ct.store(dst, i, ct.load(src, i, (256,)))
+        return
+    end
+    function spin_then_fill(a, cycles)
+        t0 = clock(UInt64)
+        while clock(UInt64) - t0 < cycles end
+        i = threadIdx().x + (blockIdx().x - 1) * blockDim().x
+        i <= length(a) && (a[i] = 1f0)
+        return
+    end
+    function spin(cycles)
+        t0 = clock(UInt64)
+        while clock(UInt64) - t0 < cycles end
+        return
+    end
+    cycles = UInt64(200_000_000)
+    s = CuStream(; flags=CUDA.STREAM_NON_BLOCKING)
+    # Compiled up front, so that compiling during the test can't outlast the delay.
+    a = CUDA.zeros(Float32, 256); b = CUDA.zeros(Float32, 256)
+    @cuda threads=256 spin_then_fill(a, UInt64(0))
+    @cuda spin(UInt64(0))
+    @cuda backend=cuTile copy_tiles(b, a)
+
+    launches = [(b, a) -> @cuda(backend=cuTile, stream=s, copy_tiles(b, a)),
+                (b, a) -> ct.launch(copy_tiles, 1, b, a; stream=s)]
+    for copy! in launches
+        # written on the task's stream, read on `s`
+        a = CUDA.zeros(Float32, 256); b = CUDA.zeros(Float32, 256)
+        device_synchronize()
+        @cuda threads=256 spin_then_fill(a, cycles)
+        copy!(b, a)
+        device_synchronize()
+        @test all(==(1f0), Array(b))
+
+        # written on `s` behind other work, read on the task's stream
+        a = CUDA.ones(Float32, 256); b = CUDA.zeros(Float32, 256)
+        device_synchronize()
+        @cuda stream=s spin(cycles)
+        copy!(b, a)
+        @test all(==(1f0), Array(b))
+    end
+end
