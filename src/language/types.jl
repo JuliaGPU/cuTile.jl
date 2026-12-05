@@ -198,25 +198,21 @@ function layout_may_alias_internally(sizes::NTuple{N, <:Integer},
 end
 
 """
-    compute_array_spec(ptr, sizes, strides, elem_size)
+    array_layout(ptr, sizes, strides) -> Tuple
 
-Compute ArraySpec from array properties.
+The layout facts an [`ArraySpec`](@ref) records for an array at `ptr` with
+`sizes` and `strides` (in elements), as plain values in the order of
+`ArraySpec{N}`'s arguments:
 
-# Arguments
-- `ptr`: Base pointer
-- `sizes`: Array dimensions
-- `strides`: Stride in each dimension (in elements)
-- `elem_size`: Size of element type in bytes
-
-# Returns
-ArraySpec{N} with:
-- `alignment`: Pointer alignment in bytes
-- `contiguous`: Whether stride[1] == 1
-- `stride_div_by`: Per-dimension stride divisibility (enables vectorized access)
-- `shape_div_by`: Per-dimension shape divisibility (eliminates boundary checks)
+- `alignment`: pointer alignment in bytes
+- `contiguous`: whether `strides[1] == 1`
+- `stride_div_by`: per-dimension stride divisibility (enables vectorized access)
+- `shape_div_by`: per-dimension shape divisibility (eliminates boundary checks)
+- `may_alias_internally`: see [`layout_may_alias_internally`](@ref)
+- `singleton`: axes whose size and stride are both one
 """
-function compute_array_spec(ptr::Ptr{T}, sizes::NTuple{N, <:Integer},
-                            strides::NTuple{N, <:Integer}) where {T, N}
+function array_layout(ptr::Ptr{T}, sizes::NTuple{N, <:Integer},
+                      strides::NTuple{N, <:Integer}) where {T, N}
     elem_size = sizeof(T)
 
     # Pointer alignment
@@ -228,7 +224,7 @@ function compute_array_spec(ptr::Ptr{T}, sizes::NTuple{N, <:Integer},
     # Per-dimension stride divisibility
     # For stride to enable 16-byte vectorization, stride * elem_size must be divisible by 16
     # E.g., for Float32 (4 bytes): stride must be divisible by 4 to get 16-byte alignment
-    stride_div_by = ntuple(N) do i
+    stride_div_by = ntuple(Val(N)) do i
         sizes[i] == 1 && strides[i] == 1 && return 16 ÷ elem_size
         stride_bytes = strides[i] * elem_size
         # Check if stride in bytes is 16-byte divisible
@@ -240,15 +236,24 @@ function compute_array_spec(ptr::Ptr{T}, sizes::NTuple{N, <:Integer},
     end
 
     # Per-dimension shape divisibility (for tile boundary optimization)
-    shape_div_by = ntuple(N) do i
+    shape_div_by = ntuple(Val(N)) do i
         compute_divisibility(sizes[i], 16)
     end
 
-    singleton = ntuple(i -> sizes[i] == 1 && strides[i] == 1, N)
+    singleton = ntuple(i -> sizes[i] == 1 && strides[i] == 1, Val(N))
 
-    ArraySpec{N}(alignment, contiguous, stride_div_by, shape_div_by,
-                 layout_may_alias_internally(sizes, strides), singleton)
+    return (alignment, contiguous, stride_div_by, shape_div_by,
+            layout_may_alias_internally(sizes, strides), singleton)
 end
+
+"""
+    compute_array_spec(ptr, sizes, strides) -> ArraySpec
+
+The [`ArraySpec`](@ref) of an array at `ptr` with `sizes` and `strides`; see
+[`array_layout`](@ref).
+"""
+compute_array_spec(ptr::Ptr, sizes::NTuple{N, <:Integer}, strides::NTuple{N, <:Integer}) where {N} =
+    ArraySpec{N}(array_layout(ptr, sizes, strides)...)
 
 function validate_axis_order(order, rank::Integer, first_axis::Integer, context::AbstractString)
     order isa Tuple || throw(ArgumentError("$context: axis order must be a tuple, got $(typeof(order))"))
@@ -323,8 +328,56 @@ function TileArray(ptr::Ptr{T}, sizes::NTuple{N, I}, strides::NTuple{N, I}) wher
     # Codegen tells the Tile IR compiler that every stride is non-negative.
     all(>=(0), strides) ||
         throw(ArgumentError("TileArray strides must be non-negative, got $strides"))
-    spec = compute_array_spec(ptr, sizes, strides)
-    TileArray{T, N, I, spec}(ptr, sizes, strides)
+    new_tilearray(tilearray_type(ptr, sizes, strides), ptr, sizes, strides)
+end
+
+# Constructs a `TA`. Dispatching on a `Val` is several times cheaper than calling
+# a type that is only known at run time.
+new_tilearray(::Val{TA}, ptr, sizes, strides) where {TA} = TA(ptr, sizes, strides)
+
+# `Val(TA)` for the TileArray type `TA` of an array with this layout. Building the
+# `ArraySpec` type costs several times the rest of a conversion, which runs on
+# every launch, so the types are memoized by their layout facts.
+function tilearray_type(ptr::Ptr{T}, sizes::NTuple{N, I}, strides::NTuple{N, I}) where
+        {T, N, I}
+    layout = array_layout(ptr, sizes, strides)
+    memo = tilearray_types(T, Val(N), I)
+    for (key, TA) in @atomic :acquire memo.entries
+        key === layout && return TA
+    end
+    TA = Val(TileArray{T, N, I, ArraySpec{N}(layout...)})
+    add_tilearray_type!(memo, layout, TA)
+    return TA
+end
+
+# Untyped, so that the code storing types is compiled once rather than per rank.
+mutable struct TileArrayTypes
+    @atomic entries::Vector{Pair{Any, Val}}
+    TileArrayTypes() = new(Pair{Any, Val}[])
+end
+
+# Enough for the layouts an array type takes in a workload, while keeping the scan
+# of a hit short when many layouts are seen.
+const TILEARRAY_TYPES_SIZE = 16
+
+# Copy on write, so lookups need no lock, and newest first, dropping the oldest. A
+# store that loses a race is dropped, which only costs a later miss.
+@noinline function add_tilearray_type!(memo::TileArrayTypes, @nospecialize(layout),
+                                     @nospecialize(TA::Val))
+    entries = @atomic :acquire memo.entries
+    new_entries = Pair{Any, Val}[layout => TA]
+    for i in 1:min(length(entries), TILEARRAY_TYPES_SIZE - 1)
+        push!(new_entries, entries[i])
+    end
+    @atomicreplace :acquire_release :monotonic memo.entries entries => new_entries
+    return
+end
+
+# A memo per element type, rank and index type, as a constant in the caller's
+# code. A generator that runs again only creates another, empty memo.
+@generated function tilearray_types(::Type{T}, ::Val{N}, ::Type{I}) where {T, N, I}
+    memo = TileArrayTypes()
+    return :($memo)
 end
 
 # Narrowest index type that represents the sizes, the strides, and the linear
@@ -359,22 +412,21 @@ This method works with any array type that supports:
 - `size(arr)` - returns array dimensions
 - `strides(arr)` - returns array strides
 """
-function TileArray(arr::AbstractArray{T, N}; index=nothing) where {T, N}
-    arr_sizes = size(arr)
-    arr_strides = strides(arr)
-    I = check_indextype(something(index, array_indextype(arr_sizes, arr_strides)))
-    sizes = NTuple{N, I}(I.(arr_sizes))
-    strides_val = NTuple{N, I}(I.(arr_strides))
-    TileArray(device_pointer(arr), sizes, strides_val)
-end
+TileArray(arr::AbstractArray; index=nothing) = tilearray(arr, arr, index)
+TileArray(arr::PermutedDimsArray; index=nothing) = tilearray(arr, parent(arr), index)
 
-function TileArray(arr::PermutedDimsArray{T, N}; index=nothing) where {T, N}
+# `arr`, whose memory starts at that of `base`, with index type `index`. Out of
+# line, so that it's compiled per array type rather than for every kernel.
+@noinline function tilearray(arr::AbstractArray, base::AbstractArray, index)
     arr_sizes = size(arr)
     arr_strides = strides(arr)
     I = check_indextype(something(index, array_indextype(arr_sizes, arr_strides)))
-    sizes = NTuple{N, I}(I.(arr_sizes))
-    strides_val = NTuple{N, I}(I.(arr_strides))
-    TileArray(device_pointer(parent(arr)), sizes, strides_val)
+    # A branch per index type, so that the conversion is type-stable up to the layout.
+    if I === Int32
+        TileArray(device_pointer(base), Int32.(arr_sizes), Int32.(arr_strides))
+    else
+        TileArray(device_pointer(base), Int64.(arr_sizes), Int64.(arr_strides))
+    end
 end
 
 # Device arrays hand out device pointer types (e.g. `CuPtr`), which TileArray

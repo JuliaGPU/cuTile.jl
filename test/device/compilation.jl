@@ -26,10 +26,29 @@ end
     a = CUDA.zeros(Float32, 16)
     tt = Tuple{Core.Typeof(ct.cuTileconvert(a))}
     device_arch = ct.device_sm_arch()
-    @test ct.cufunction(device_kernel, tt) === ct.cufunction(device_kernel, tt; sm_arch=device_arch)
+    @test ct.cufunction(device_kernel, tt).fun ===
+          ct.cufunction(device_kernel, tt; sm_arch=device_arch).fun
     # tileiras generates architecture-specific code, so other targets cannot run here.
     other_arch = device_arch == v"10.0" ? v"12.0" : v"10.0"
     @test_throws "Cannot execute" ct.cufunction(device_kernel, tt; sm_arch=other_arch)
+end
+
+@testset "launch options select their own kernel" begin
+    function options_kernel(a)
+        ct.store(a, 1, fill(1.0f0, (16,)))
+        return
+    end
+    a = CUDA.zeros(Float32, 16)
+    tt = Tuple{Core.Typeof(ct.cuTileconvert(a))}
+    plain = ct.cufunction(options_kernel, tt)
+    hinted = ct.cufunction(options_kernel, tt; occupancy=2)
+    @test hinted.fun !== plain.fun
+    @test ct.cufunction(options_kernel, tt).fun === plain.fun
+    @test ct.cufunction(options_kernel, tt; occupancy=2).fun === hinted.fun
+    # options of the same type, but other values
+    lookup(occupancy) = ct.cufunction(options_kernel, tt; occupancy).fun
+    @test lookup(4) !== hinted.fun
+    @test lookup(2) === hinted.fun
 end
 
 @testset "resource usage queries" begin
@@ -59,8 +78,8 @@ end
     end for _ in 1:8]
     kernels = fetch.(tasks)
     kernel = first(kernels)
-    @test all(k -> k === kernel, kernels)
-    @test ct.cufunction(context_kernel) === kernel
+    @test all(k -> k.fun === kernel.fun, kernels)
+    @test ct.cufunction(context_kernel).fun === kernel.fun
     kernel()
     CUDA.synchronize()
 
@@ -70,8 +89,8 @@ end
         CUDA.CuContext(CUDA.device()) do other_ctx
             CUDA.context!(other_ctx) do
                 other_kernel = ct.cufunction(context_kernel)
-                @test other_kernel !== kernel
-                @test ct.cufunction(context_kernel) === other_kernel
+                @test other_kernel.fun !== kernel.fun
+                @test ct.cufunction(context_kernel).fun === other_kernel.fun
                 stream = CUDA.CuStream()
                 try
                     other_kernel(; stream)
@@ -82,7 +101,7 @@ end
                 end
             end
         end
-        @test ct.cufunction(context_kernel) === kernel
+        @test ct.cufunction(context_kernel).fun === kernel.fun
         @test ct.compile_or_lookup(job).cubin === cubin
     end
 end
