@@ -162,6 +162,16 @@ import REPL
             # without any.
             precompile(Tuple{typeof(Core.kwcall), NamedTuple{(:alias_groups,), Tuple{Tuple{}}},
                              typeof(cufunction), typeof(vadd_1d), Type{tt}})
+            # `@cuda`, whose generated functions' generators are shared by
+            # every kernel with as many arguments.
+            arr = CuArray{T, 1, CUDACore.DeviceMemory}
+            precompile(Tuple{typeof(Core.kwcall),
+                             NamedTuple{(:launch_kwargs,), Tuple{NamedTuple{(:blocks,), Tuple{Int}}}},
+                             typeof(CUDACore.kernel_pipeline), TileBackend, typeof(vadd_1d),
+                             Val{true}, arr, arr, arr, Constant{Int, 1024}})
+            precompile(compile_and_launch, (TileBackend, Vector{Managed}, Val{true},
+                                            NamedTuple{(:blocks,), Tuple{Int}}, NamedTuple{(), Tuple{}},
+                                            typeof(vadd_1d), tt.parameters...))
         end
 
         # 2D vec_add: multi-dim block IDs and shapes.
@@ -218,5 +228,27 @@ import REPL
     # Converting the arrays most kernels take.
     for T in (Float32, Float16), N in 1:4
         precompile(cuTileconvert, (CuArray{T, N, CUDACore.DeviceMemory},))
+        precompile(kernel_convert, (TileBackend, CuArray{T, N, CUDACore.DeviceMemory},
+                                    Vector{Managed}))
+    end
+
+    # The generated functions of a broadcast, whose generators every broadcast
+    # shares.
+    let arr = CuArray{Float32, 1, CUDACore.DeviceMemory},
+        ta = TileArray{Float32, 1, Int32, ArraySpec{1}(128, true)},
+        bc = Broadcasted{TiledStyle{1}, Nothing, typeof(+), Tuple{Tiled{arr}, Tiled{arr}}}
+        precompile(convert_and_broadcast, (Vector{Managed}, Tuple{NTuple{2, Tuple{Bool}}, Tuple{Int}, Tuple{}},
+                                           Tuple{Int}, bc, arr, arr, arr))
+        precompile(extrude, (Broadcasted{Nothing, Nothing, typeof(+), Tuple{Tiled{arr}, Tiled{arr}}},
+                             Tuple{ta, ta}, Val{((true,), (true,))}, KernelAdaptor))
+    end
+
+    # Launching the parameters of up to four arrays of rank one or two, which
+    # every kernel taking them shares (see `compile_and_launch`).
+    for T in (Float32, Float16), N in 1:2, n in 1:4
+        P = Tuple{Iterators.flatten(ntuple(_ -> (Ptr{T}, ntuple(_ -> Int32, 2N)...), n))...}
+        precompile(Tuple{typeof(Core.kwcall), NamedTuple{(:blocks,), Tuple{Int}},
+                         typeof(CUDACore.managed_kernel_launch), TileBackend, ParamsKernel, P,
+                         Vector{Managed}})
     end
 end
