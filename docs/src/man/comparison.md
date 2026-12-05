@@ -391,9 +391,9 @@ code-generation construct when compile-time unrolling is actually required.
 
 Enum members follow Julia's capitalization: `PaddingMode.NEG_ZERO` is
 `ct.PaddingMode.NegZero`, `MemoryOrder.ACQ_REL` is `ct.MemoryOrder.AcqRel`, and
-For arithmetic, `RoundingMode.RN`/`RZ`/`RM`/`RP` are
-`ct.Rounding.NearestEven`/`Zero`/`NegInf`/`PosInf`. Per-conversion rounding uses
-Base's `RoundNearest`/`RoundToZero`/`RoundDown`/`RoundUp`; Python's
+For arithmetic, `RoundingMode.RN`/`RZ`/`RM`/`RP`/`APPROX`/`FULL` are
+`ct.Rounding.NearestEven`/`Zero`/`NegInf`/`PosInf`/`Approx`/`Full`. Per-conversion
+rounding uses Base's `RoundNearest`/`RoundToZero`/`RoundDown`/`RoundUp`; Python's
 `RoundingMode.RA` is `RoundNearestTiesAway`. Julia exposes no arithmetic
-equivalent of `RoundingMode.FULL` or `.RZI`, nor of `MemoryScope.NONE`, while
+equivalent of `RoundingMode.RZI`, nor of `MemoryScope.NONE`, while
 weak ordering is expressed through `memory_order` instead.

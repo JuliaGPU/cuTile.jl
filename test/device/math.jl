@@ -309,3 +309,45 @@ end
     @cuda backend=cuTile half_kernel(outh, CuArray(xh))
     @test Array(outh) ≈ [log1p.(xh[:, 1]) expm1.(xh[:, 2])] rtol=eps(Float16)
 end
+
+@testset "Rounding.Full Float32 division" begin
+    function full_div_kernel(out::ct.TileArray{Float32,1}, a::ct.TileArray{Float32,1}, b::ct.TileArray{Float32,1})
+        x = ct.load(a, 1, (32,))
+        y = ct.load(b, 1, (32,))
+        q = ct.@fpmode rounding_mode=ct.Rounding.Full begin
+            x ./ y
+        end
+        ct.store(out, 1, q)
+        return
+    end
+    xs = Float32[
+        1f38, 3f38, 2f0^126, 2f0^127, 1f0,
+        1f-40, 1f-39, 2f0^-126, 2f0^-127, 0f0,
+        -0f0, 1f0, -1f0, 0f0, Inf32, 1f0,
+        Inf32, 1f0, 3f0, 7f0, 1f20, 1f-20,
+        1f0, 2f0, 5f0, 11f0, 13f0, 17f0, 19f0, 23f0, 29f0, 31f0,
+    ]
+    ys = Float32[
+        1f38, 2f38, 2f0^126, 2f0^127, 1f38,
+        1f-40, 1f-39, 2f0^-126, 2f0^-127, 1f0,
+        1f0, 0f0, 0f0, 0f0, 2f0, Inf32,
+        Inf32, 3f0, 7f0, 11f0, 1f-20, 1f20,
+        1f0, 3f0, 7f0, 13f0, 17f0, 19f0, 23f0, 29f0, 31f0, 37f0,
+    ]
+    out = CUDA.zeros(Float32, 32)
+    @cuda backend=cuTile full_div_kernel(out, CuArray(xs), CuArray(ys))
+    got = Array(out)
+    ref = xs ./ ys
+    # Full-range division must not underflow to 0 for |b| > 2^126.
+    @test got[1] ≈ 1f0 rtol=2 * eps(Float32)
+    @test got[2] ≈ 1.5f0 rtol=2 * eps(Float32)
+    @test got[3] ≈ 1f0 rtol=2 * eps(Float32)
+    @test got[4] ≈ 1f0 rtol=2 * eps(Float32)
+    @test got[6] ≈ 1f0 rtol=2 * eps(Float32)
+    @test got[10] === 0f0 && got[11] === -0f0
+    @test got[12] === Inf32 && got[13] === -Inf32 && isnan(got[14]) && isnan(got[17])
+    for i in eachindex(got)
+        isfinite(ref[i]) || continue
+        @test isapprox(got[i], ref[i]; rtol=2 * eps(Float32), atol=0f0)
+    end
+end

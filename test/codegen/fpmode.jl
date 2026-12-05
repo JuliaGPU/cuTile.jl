@@ -462,6 +462,19 @@ end
             return
         end
     end
+    @test @filecheck begin
+        @check_label "entry"
+        @check "divf {{.*}} rounding<full>"
+        code_tiled(Tuple{TA,TA}) do a, b
+            x = ct.load(a, 1, (16,))
+            y = ct.load(b, 1, (16,))
+            r = ct.@fpmode rounding_mode=ct.Rounding.Full begin
+                x ./ y
+            end
+            ct.store(a, 1, r)
+            return
+        end
+    end
 end
 
 @testset "exp only takes approximate rounding" begin
