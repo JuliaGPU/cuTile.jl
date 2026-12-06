@@ -55,11 +55,49 @@ end
 # the unordered predicate uniformly so `NaN != NaN` returns `true`.
 @overlay Base.:(!=)(x::T, y::T) where {T <: ScalarFloat} = Intrinsics.cmpf(x, y, ComparisonPredicate.NotEqual, ComparisonOrdering.Unordered)
 
-# shifts (Julia's << includes range checking, bitcast, branching — complex)
-@overlay Base.:<<(x::ScalarInt, y::Integer) = Intrinsics.shli(x, y)
-@overlay Base.:>>(x::Signed, y::Integer) = Intrinsics.shri(x, y, Signedness.Signed)
-@overlay Base.:>>(x::Unsigned, y::Integer) = Intrinsics.shri(x, y, Signedness.Unsigned)
-@overlay Base.:>>>(x::ScalarInt, y::Integer) = Intrinsics.shri(x, y, Signedness.Unsigned)
+# shifts. Julia's take a count of any integer type: one at or past the width
+# shifts every bit out, and a negative one shifts the other way. Tile IR's take
+# a count of the shifted value's type that lies below its width, so each
+# instruction is given such a count and the other cases are selected around
+# it. These are overlays rather than a lowering of `shl_int` and friends so
+# that Julia folds the selects for a constant count, leaving at most one
+# instruction.
+const ScalarSigned = Union{SignedInts...}
+const ScalarUnsigned = Union{UnsignedInts...}
+
+# A count below the width fits every integer type.
+shift_count(x::Signed, count::Unsigned) = signed(count) % typeof(x)
+shift_count(x::Unsigned, count::Unsigned) = count % typeof(x)
+
+@overlay function Base.:<<(x::ScalarInt, count::ScalarUnsigned)
+    width = oftype(count, 8 * sizeof(x))
+    shifted = Intrinsics.shli(x, shift_count(x, count & (width - one(count))))
+    ifelse(count < width, shifted, zero(x))
+end
+@overlay function Base.:>>>(x::ScalarInt, count::ScalarUnsigned)
+    width = oftype(count, 8 * sizeof(x))
+    shifted = Intrinsics.shri(x, shift_count(x, count & (width - one(count))), Signedness.Unsigned)
+    ifelse(count < width, shifted, zero(x))
+end
+@overlay Base.:>>(x::ScalarUnsigned, count::ScalarUnsigned) = x >>> count
+# An arithmetic shift is already all sign bits at the width less one.
+@overlay function Base.:>>(x::ScalarSigned, count::ScalarUnsigned)
+    last = oftype(count, 8 * sizeof(x) - 1)
+    Intrinsics.shri(x, shift_count(x, min(count, last)), Signedness.Signed)
+end
+
+# Base defines these for an `Int` count only; other signed counts take a generic
+# method that widens them to `Int` and branches on the range.
+@overlay Base.:<<(x::ScalarInt, count::ScalarSigned) =
+    ifelse(count >= zero(count), x << unsigned(count), x >> unsigned(-count))
+@overlay Base.:>>(x::ScalarInt, count::ScalarSigned) =
+    ifelse(count >= zero(count), x >> unsigned(count), x << unsigned(-count))
+@overlay Base.:>>>(x::ScalarInt, count::ScalarSigned) =
+    ifelse(count >= zero(count), x >>> unsigned(count), x << unsigned(-count))
+# Base's generic method branches on a `Bool` count too.
+@overlay Base.:<<(x::ScalarInt, count::Bool) = x << UInt8(count)
+@overlay Base.:>>(x::ScalarInt, count::Bool) = x >> UInt8(count)
+@overlay Base.:>>>(x::ScalarInt, count::Bool) = x >>> UInt8(count)
 
 
 ## tile arithmetic

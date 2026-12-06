@@ -2782,6 +2782,29 @@ end
             end
         end
     end
+    @testset "shifts by a constant count" begin
+        # A count of another type than the shifted value, or a negative one,
+        # still lowers to the one instruction.
+        @test @filecheck begin
+            @check_label "entry"
+            code_tiled(Tuple{ct.TileArray{Int32,1,Int32,spec_i32}}) do a
+                pid = ct.bid(1)
+                tile = ct.load(a, pid, (16,))
+                @check_not "{{cmpi|select|mini|shri}}"
+                @check "shli"
+                Base.donotdelete(map(x -> x << 4, tile))
+                @check_not "{{cmpi|select|mini|sh[lr]i}}"
+                @check "shri"
+                Base.donotdelete(map(x -> x >> 0x08, tile))
+                @check_not "{{cmpi|select|mini|sh[lr]i}}"
+                @check "shri"
+                Base.donotdelete(map(x -> x << -4, tile))
+                @check_not "{{cmpi|select|mini|sh[lr]i}}"
+                @check "return"
+                return
+            end
+        end
+    end
     @testset "bitwise NOT (~)" begin
         @test @filecheck begin
             @check_label "entry"

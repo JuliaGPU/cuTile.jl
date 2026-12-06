@@ -47,7 +47,7 @@ Base.Broadcast.broadcastable(t::Tile) = t
 # in operations.jl.
 @inline function Base.copy(bc::Broadcasted{TileStyle})
     args = _materialize_args(bc.args)
-    promoted = _promote_to_tiles(args...)
+    promoted = _promote_args(bc.f, args)
     S = _broadcast_shapes(promoted...)
     broadcasted = _broadcast_all(S, promoted...)
     _apply_broadcast(bc.f, broadcasted...)
@@ -74,6 +74,12 @@ end
 @inline function _promote_to_tiles(args::Tuple, all::Tuple)
     (_promote_to_tile(args[1], all), _promote_to_tiles(Base.tail(args), all)...)
 end
+
+# A shift's result has the type of the shifted value, so its count needs no
+# promotion; narrowing it would change a count that does not fit.
+_promote_args(f, args::Tuple) = _promote_to_tiles(args...)
+_promote_args(::Union{typeof(<<), typeof(>>), typeof(>>>)},
+              (x, count)::Tuple{Tile, Integer}) = (x, Tile(count))
 
 @inline _promote_to_tile(a::Tile, ::Tuple) = a
 @inline _promote_to_tile(a::Base.RefValue, ::Tuple) = a
