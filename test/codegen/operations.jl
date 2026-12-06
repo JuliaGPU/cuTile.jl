@@ -1326,6 +1326,18 @@ spec4d = ct.ArraySpec{4}(16, true)
             end
         end
 
+        # A result that uses no tile argument fills a tile of their shape.
+        @test @filecheck begin
+            @check_label "entry"
+            code_tiled(Tuple{ct.TileArray{Float32,2,Int32,spec2d}}) do a
+                pid = ct.bid(1)
+                tile = ct.load(a, pid, (4, 16))
+                @check "constant <f32: 2.000000e+00> : tile<16x4xf32>"
+                Base.donotdelete(map(x -> 2f0, tile))
+                return
+            end
+        end
+
         # mapreduce(abs, +, tile) should emit AbsFOp then ReduceOp
         @test @filecheck begin
             @check_label "entry"

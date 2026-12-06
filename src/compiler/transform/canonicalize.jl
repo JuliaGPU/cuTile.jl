@@ -87,7 +87,8 @@ lower_intr_pass!(sci::StructuredIRCode) = rewrite_patterns!(sci, INTRINSIC_RULES
 #
 # For to_scalar(x): replaces all uses with x, updates types to x's tile type.
 # For from_scalar(x, S): replaces all uses with x, updates types. Then deletes
-# the instruction.
+# the instruction. An x that no tile entered is a scalar still, and fills a
+# tile of shape S instead.
 #
 # This eliminates the scalar/tile duality that complicates codegen and pattern
 # matching. Scalars now only can exist as literal values embedded in the IR.
@@ -105,7 +106,9 @@ function scalar_elim_pass!(sci::StructuredIRCode)
     # Phase 2: Propagate tile types from operands to results.
     propagate_tile_types!(sci.entry)
 
-    # Phase 3: Eliminate from_scalar (operand now has correct tile type)
+    # Phase 3: Eliminate from_scalar (operand now has correct tile type, or
+    # is made a tile of it)
+    fill_unshaped_results!(sci)
     eliminate_calls!(sci, Intrinsics.from_scalar)
 
     for block in eachblock(sci)
@@ -127,6 +130,28 @@ function eliminate_calls!(sci::StructuredIRCode, func)
         for inst in to_delete
             delete!(block, inst)
         end
+    end
+end
+
+# A lifted function's result has the shape of the tiles it was computed from.
+# One computed from none of them (`map(x -> 0f0, tile)`, or an `f` whose
+# branch on a constant condition left a constant) is a scalar still, so
+# `from_scalar(x, S)` becomes a tile of shape `S` filled with it.
+function fill_unshaped_results!(sci::StructuredIRCode)
+    for block in eachblock(sci), inst in instructions(block)
+        call = resolve_call(block, inst[:stmt])
+        call === nothing && continue
+        func, ops = call
+        func === Intrinsics.from_scalar || continue
+        result_type = value_type(inst)
+        result_type === nothing && continue
+        result_type = CC.widenconst(result_type)
+        result_type isa DataType && result_type <: Tile || continue
+        isempty(size(result_type)) && continue
+        operand_type = tile_operand_type(block, ops[1])
+        operand_type isa DataType && operand_type <: Tile && !isempty(size(operand_type)) && continue
+        inst[:stmt] = Expr(:call, Intrinsics.constant, size(result_type), ops[1], eltype(result_type))
+        inst[:flag] = inferred_flags(Intrinsics.constant)
     end
 end
 

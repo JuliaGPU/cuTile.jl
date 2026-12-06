@@ -546,6 +546,26 @@ end
 
 end # where / ifelse broadcasting
 
+@testset "broadcast function whose result uses no tile" begin
+    # The result is a scalar, constant or computed from the block index, and
+    # fills a tile of the arguments' shape.
+    function unshaped_result_kernel(out::ct.TileArray{Float32,2}, x::ct.TileArray{Float32,1})
+        pid = ct.bid(1)
+        v = ct.load(x, pid, (16,))
+        ct.store(out, (pid, 1), reshape(map(_ -> 2f0, v), (16, 1)))
+        ct.store(out, (pid, 2), reshape((_ -> Float32(pid)).(v), (16, 1)))
+        return
+    end
+
+    n = 64
+    x = CUDA.rand(Float32, n)
+    out = CUDA.zeros(Float32, n, 2)
+
+    @cuda backend=cuTile blocks=cld(n, 16) unshaped_result_kernel(out, x)
+
+    @test Array(out) == [fill(2f0, n) repeat(Float32.(1:cld(n, 16)), inner=16)]
+end
+
 @testset "max / min broadcasting" begin
 
 @testset "max. float tile-tile" begin
