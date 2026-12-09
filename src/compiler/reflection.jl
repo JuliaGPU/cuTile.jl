@@ -29,8 +29,7 @@ If always_inline=true (default), forces all functions to be inlined.
 """
 function code_ircode(mi::MethodInstance; world::UInt=Base.get_world_counter(),
                      always_inline::Bool=true)
-    interp = cuTileInterpreter(inference_cache(world); always_inline)
-    result = CC.typeinf_ircode(interp, mi, nothing)
+    result = invoke_frozen(infer_ircode, mi, world, always_inline)
 
     if result === nothing
         throw(ErrorException("Type inference failed for $mi"))
@@ -39,6 +38,9 @@ function code_ircode(mi::MethodInstance; world::UInt=Base.get_world_counter(),
     ir, rettype = result
     return ir, rettype
 end
+
+infer_ircode(mi::MethodInstance, world::UInt, always_inline::Bool) =
+    CC.typeinf_ircode(cuTileInterpreter(inference_cache(world); always_inline), mi, nothing)
 
 # The entry of the kernel function `f` in `const_argtypes`. Only a singleton is
 # seeded as a constant: the values a closure captures are kernel parameters.
@@ -99,8 +101,9 @@ end
 
 # The Julia-level stages need only inference: without target keywords, they
 # skip the job (and the toolchain probe behind its default bytecode version).
-function emit_julia(@nospecialize(f), @nospecialize(argtypes); world::UInt)
-    argtypes, const_argtypes = unwrap_argtypes(f, Base.to_tuple_type(argtypes))
+# Takes the signature as `unwrap_argtypes` splits it.
+function emit_julia(@nospecialize(f), @nospecialize(argtypes),
+                    @nospecialize(const_argtypes::Union{Tuple, Nothing}), world::UInt)
     mi = kernel_method_instance(f, argtypes, world)
     cache = inference_cache(world)
     inferred = const_argtypes === nothing ? infer(cache, mi) :
@@ -111,6 +114,13 @@ end
 
 #=============================================================================
  Stages
+
+ Reflection runs the compiler through `invoke_frozen`, as a launch does, so
+ that packages loaded after cuTile don't make it recompile, and so that it
+ shows what a launch compiles. The kernel is still looked up and inferred in
+ `world`, by default the latest. The results are printed outside, where
+ methods defined after cuTile loaded are visible; inside, the compiler calls
+ such methods (e.g. an exception's `showerror`) with `invokelatest`.
 =============================================================================#
 
 """
@@ -122,19 +132,20 @@ Keyword arguments are those of [`tile_job`](@ref); without any, no toolchain
 or device is needed.
 """
 function code_typed(job::TileJob)
-    ir, rettype = emit_julia(job)
+    ir, rettype = invoke_frozen(emit_julia, job)
     [ir => rettype]
 end
 function code_typed(@nospecialize(f), @nospecialize(argtypes);
                     world::UInt=Base.get_world_counter(), kwargs...)
     isempty(kwargs) || return code_typed(tile_job(f, argtypes; world, kwargs...))
-    ir, rettype = emit_julia(f, argtypes; world)
+    argtypes, const_argtypes = unwrap_argtypes(f, Base.to_tuple_type(argtypes))
+    ir, rettype = invoke_frozen(emit_julia, f, argtypes, const_argtypes, world)
     [ir => rettype]
 end
 
 GPUCompiler.code_typed(job::TileJob) = code_typed(job)
 function GPUCompiler.code_warntype(io::IO, job::TileJob; debuginfo::Symbol=:default)
-    inferred = infer(job)
+    inferred = invoke_frozen(infer, job)
     src = @something get_source(inferred) error("No inferred source for $(job.source)")
     GPUCompiler.code_warntype(io, src, inferred_rettype(inferred); debuginfo)
 end
@@ -149,27 +160,34 @@ unless `optimize=false`. Keyword arguments are those of [`tile_job`](@ref);
 without any, no toolchain or device is needed.
 """
 function code_structured(job::TileJob; optimize::Bool=true)
-    ir, rettype = emit_julia(job)
+    ir, rettype = invoke_frozen(emit_julia, job)
     code_structured(ir, rettype; optimize, job.config.alias_groups,
                     const_argtypes=const_argtypes_vector(job))
 end
 function code_structured(@nospecialize(f), @nospecialize(argtypes);
                          world::UInt=Base.get_world_counter(), optimize::Bool=true, kwargs...)
     isempty(kwargs) || return code_structured(tile_job(f, argtypes; world, kwargs...); optimize)
-    ir, rettype = emit_julia(f, argtypes; world)
-    _, const_argtypes = unwrap_argtypes(f, Base.to_tuple_type(argtypes))
+    argtypes, const_argtypes = unwrap_argtypes(f, Base.to_tuple_type(argtypes))
+    ir, rettype = invoke_frozen(emit_julia, f, argtypes, const_argtypes, world)
     code_structured(ir, rettype; optimize,
                     const_argtypes=const_argtypes === nothing ? nothing : collect(Any, const_argtypes))
 end
 function code_structured(ir::CC.IRCode, rettype; optimize::Bool=true,
                          alias_groups::AliasGroups=(),
                          const_argtypes::Union{Vector{Any}, Nothing}=nothing)
-    sci, rettype, _ = emit_structured(ir, rettype)
+    sci = invoke_frozen(structurize, ir, rettype, optimize, alias_groups, const_argtypes)
+    [sci => rettype]
+end
+
+function structurize(ir::CC.IRCode, @nospecialize(rettype), optimize::Bool,
+                     @nospecialize(alias_groups::AliasGroups),
+                     const_argtypes::Union{Vector{Any}, Nothing})
+    sci, _, _ = emit_structured(ir, rettype)
     if optimize
         sci = copy(sci)
         run_passes!(sci; alias_groups, const_argtypes)
     end
-    [sci => rettype]
+    return sci
 end
 
 """
@@ -188,7 +206,7 @@ Set `remarks=true` to also run `tileiras` and print its optimization remarks.
 This requires `tileiras` 13.4 or newer.
 """
 function code_tiled(io::IO, job::TileJob; debuginfo::Bool=false, remarks::Bool=false)
-    (; bytecode, opt_level) = emit_tile(job)
+    (; bytecode, opt_level) = invoke_frozen(emit_tile, job)
     bytecode_version = job.config.target.bytecode_version
     print(io, disassemble_tileir(bytecode, bytecode_version; debuginfo))
     if remarks
@@ -226,7 +244,7 @@ the job of an actual launch, use [`@device_code_ptx`](@ref).
     The PTX is recorded by `tileiras` in an undocumented CUBIN section and may
     go away.
 """
-code_ptx(io::IO, job::TileJob) = print(io, extract_ptx(compile(job)))
+code_ptx(io::IO, job::TileJob) = print(io, extract_ptx(invoke_frozen(compile, job)))
 code_ptx(io::IO, @nospecialize(f), @nospecialize(argtypes); kwargs...) =
     code_ptx(io, tile_job(f, argtypes; kwargs...))
 code_ptx(job::TileJob) = code_ptx(stdout, job)
@@ -243,7 +261,7 @@ the Tile IR with `tileiras` and disassembling the resulting CUBIN with
 `nvdisasm`. Keyword arguments are those of [`tile_job`](@ref). For the binary
 a launch actually loaded, use `CUDA.@device_code_sass`.
 """
-code_sass(io::IO, job::TileJob) = print(io, disassemble_cubin(compile(job)))
+code_sass(io::IO, job::TileJob) = print(io, disassemble_cubin(invoke_frozen(compile, job)))
 code_sass(io::IO, @nospecialize(f), @nospecialize(argtypes); kwargs...) =
     code_sass(io, tile_job(f, argtypes; kwargs...))
 code_sass(job::TileJob) = code_sass(stdout, job)
@@ -404,7 +422,7 @@ function dump_tile_job(job::TileJob; dir::AbstractString, debuginfo::Bool=true)
         write(path(".structured.jl"), sprint(println, first(only(code_structured(job)))))
     end
     tile = stage("Tile IR bytecode") do
-        emitted = emit_tile(job; debuginfo)
+        emitted = invoke_frozen(emit_tile, job; debuginfo)
         write(path(".tile"), emitted.bytecode)
         emitted
     end

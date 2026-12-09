@@ -406,3 +406,34 @@ end
         end
     end
 end
+
+# Reflection runs the compiler in the world cuTile was loaded in, as launches do,
+# while kernels and the methods they call are looked up in the latest world.
+struct WorldProbe end
+world_probe() = WorldProbe()
+world_helper() = 1
+world_kernel() = world_helper()
+
+@testset "world" begin
+    @testset "compiler methods defined later are not used" begin
+        ir, rettype = only(ct.code_typed(world_probe, Tuple{}))
+        @test rettype === WorldProbe
+        @eval ct.emit_structured(::ct.CC.IRCode, ::Type{WorldProbe}) =
+            error("compiler method defined after cuTile loaded")
+        @test_throws "defined after cuTile loaded" ct.emit_structured(ir, rettype)
+        @test last(only(ct.code_structured(ir, rettype))) === WorldProbe
+        @test last(only(ct.code_structured(world_probe, Tuple{}))) === WorldProbe
+    end
+
+    @testset "kernels are looked up in the latest world" begin
+        @test last(only(ct.code_typed(world_kernel, Tuple{}))) === Int
+        world = Base.get_world_counter()
+        @eval world_helper() = 1.0
+        @test last(only(ct.code_typed(world_kernel, Tuple{}))) === Float64
+        @test last(only(ct.code_typed(world_kernel, Tuple{}; world))) === Int
+        @test last(only(ct.code_structured(world_kernel, Tuple{}))) === Float64
+        mi = ct.lookup_method_instance(world_kernel, Tuple{})
+        @test last(ct.code_ircode(mi)) === Float64
+        @test last(ct.code_ircode(mi; world)) === Int
+    end
+end

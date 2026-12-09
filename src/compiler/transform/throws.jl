@@ -117,7 +117,9 @@ function exception_message(sci::StructuredIRCode, def_index, block::Block,
 
     ex = thrown_exception(sci, def_index, block, exception)
     if ex !== nothing
-        return sprint(showerror, ex)
+        # `invokelatest`: the compiler runs in the world frozen at `__init__`,
+        # older than the `showerror` of an exception type defined later.
+        return Base.invokelatest(sprint, showerror, ex)
     end
 
     T = thrown_type(block, exception)

@@ -102,10 +102,11 @@ public launch, cufunction, TileKernel, TileBackend, DefaultBackend, Tiled, ByTar
 
 # World age captured at __init__ time. The compilation pipeline
 # (typeinf!, codegen, bytecode emission) is invoked in this world via
-# `invoke_frozen` so that precompiled native code stays usable even after
-# later-loaded packages would otherwise invalidate it. Default to typemax(UInt)
-# so that during precompilation (before __init__ runs) `invoke_in_world` clamps
-# to the current world and behaves normally.
+# `invoke_frozen`, by launches and reflection, so that precompiled native code
+# stays usable even after later-loaded packages would otherwise invalidate it.
+# Default to typemax(UInt) so that during precompilation (before __init__ runs)
+# `invoke_in_world` clamps to the current world and behaves normally. Setting it
+# to typemax(UInt) again makes the compiler pick up changes made with Revise.
 const _initialization_world = Ref{UInt}(typemax(UInt))
 
 """
