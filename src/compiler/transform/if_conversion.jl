@@ -14,7 +14,9 @@
 # throwing arm in `unreachable`, so the arm yields nothing. Once the assertion
 # holds, every lane takes the other arm, which therefore runs unchanged even if
 # it has side effects. When nothing follows the branch, Julia places the rest
-# of the enclosing block in that arm.
+# of the enclosing block in that arm. A failed assertion may let the kernel
+# keep running, though, so divisions are made safe in these arms too,
+# including in control flow the continuing arm keeps.
 
 function is_shaped_condition(block::Block, @nospecialize(cond))
     T = tile_operand_type(block, cond)
@@ -79,8 +81,9 @@ end
 
 # Integer division is undefined for a zero divisor, and signed division also
 # for MIN / -1, even if the quotient is then discarded: tileiras assumes the
-# divisor is valid and drops the select that guarded it. Divide by 1 instead
-# for those inputs, which only changes results that were undefined anyway.
+# divisor is valid and drops the select or assertion that guarded it. Divide
+# by 1 instead for those inputs, which only changes results that were
+# undefined anyway.
 const INTEGER_DIVISIONS = (Intrinsics.divi, Intrinsics.fldi, Intrinsics.cldi, Intrinsics.remi)
 
 function make_division_safe!(r::Rewriter, block::Block, inst::Instruction, func, ops)
@@ -105,6 +108,19 @@ function make_division_safe!(r::Rewriter, block::Block, inst::Instruction, func,
     divisor = insert(Expr(:call, Intrinsics.select, invalid, one(T), y),
                      shaped(T, invalid, y), Intrinsics.select)
     replace_stmt!(r, block, ssavalue(inst), Expr(:call, func, x, divisor, signedness))
+end
+
+function make_divisions_safe!(r::Rewriter, op::ControlFlowOp)
+    for block in IRStructurizer.blocks(op), inst in collect(instructions(block))
+        stmt = inst[:stmt]
+        if stmt isa ControlFlowOp
+            make_divisions_safe!(r, stmt)
+            continue
+        end
+        call = resolve_call(block, stmt)
+        call !== nothing && call[1] in INTEGER_DIVISIONS &&
+            make_division_safe!(r, block, inst, call...)
+    end
 end
 
 function convert_if!(r::Rewriter, parent::Block, inst::Instruction, op::IfOp)
@@ -165,6 +181,9 @@ function convert_if!(r::Rewriter, parent::Block, inst::Instruction, op::IfOp)
                               flag=inferred_flags(Intrinsics.assert))
                 rinst[:type] = Nothing
                 continue
+            elseif stmt isa ControlFlowOp
+                make_divisions_safe!(r, stmt)
+                continue
             end
             call = resolve_call(region, stmt)
             call === nothing && continue
@@ -178,7 +197,7 @@ function convert_if!(r::Rewriter, parent::Block, inst::Instruction, op::IfOp)
                                           flag=inferred_flags(Intrinsics.ori))
                 replace_stmt!(r, region, ssavalue(rinst),
                               Expr(:call, Intrinsics.assert, ssavalue(weakened), ops[2]))
-            elseif selected && func in INTEGER_DIVISIONS
+            elseif func in INTEGER_DIVISIONS
                 make_division_safe!(r, region, rinst, func, ops)
             end
         end

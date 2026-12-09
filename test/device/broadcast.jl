@@ -1015,6 +1015,37 @@ end
     @test Array(out)[:, 6] == [x > 0 ? 100 ÷ Int32(7) : Int32(0) for x in vec(x)]
 end
 
+@testset "guarded integer division that throws" begin
+    d(x) = x != Int32(0) ? Int32(100) ÷ x : throw(DivideError())
+    function div_kernel(a::ct.TileArray{Int32,1})
+        ct.store(a, 1, d.(ct.load(a, 1, (16,))))
+        return
+    end
+    x = Int32[-8:-1; 1:8]
+    a = CuArray(x)
+    @cuda backend=cuTile div_kernel(a)
+    @test Array(a) == d.(x)
+
+    # A failed assertion crashes the CUDA context, so this runs in a subprocess.
+    script = """
+    using CUDA, cuTile
+    import cuTile as ct
+    d(x) = x != Int32(0) ? Int32(100) ÷ x : throw(DivideError())
+    function div_kernel(a::ct.TileArray{Int32,1})
+        ct.store(a, 1, d.(ct.load(a, 1, (16,))))
+        return
+    end
+    a = CuArray(Int32[1:7; 0; 9:16])
+    @cuda backend=cuTile div_kernel(a)
+    CUDA.synchronize()
+    """
+    cmd = `$(Base.julia_cmd()) --project=$(Base.active_project()) -e $script`
+    output = IOBuffer()
+    proc = run(pipeline(ignorestatus(cmd); stdout=output, stderr=output))
+    @test proc.exitcode != 0
+    @test contains(String(take!(output)), "DivideError: integer division error")
+end
+
 @testset "assertions in flattened branches" begin
     # The domain check of `asin` is only asserted for elements that call it.
     clamped_asin(x) = abs(x) > 1f0 ? 0f0 : asin(x)
