@@ -40,6 +40,28 @@ end
     end
 end
 
+@testset "no_wrap — loop whose span does not fit in an Int" begin
+    # The loop visits i = -2^63 and -2^61, so `j + j` wraps on the second
+    # iteration (j = 3 * 2^61 - 1) and must not be flagged.
+    spec = ct.ArraySpec{1}(16, true)
+    @test @filecheck begin
+        @check_label "entry"
+        code_tiled(Tuple{ct.TileArray{Int64,1,Int32,spec}}) do a
+            acc = zeros(Int64, (16,))
+            i = typemin(Int64)
+            while i < Int64(1) << 61
+                j = i + typemax(Int64)
+                acc = acc .+ (j + j)
+                i += Int64(3) << 61
+            end
+            ct.store(a, 1, acc)
+            return
+        end
+        @check "[[J:%[0-9]+]] = addi %loopIdx"
+        @check "addi [[J]], [[J]] : tile<i64>"
+    end
+end
+
 #=============================================================================
  Direct-API tests for `prove_no_wrap`. Pin the lattice → flag mapping
  so future changes to the bounds analysis don't silently regress
