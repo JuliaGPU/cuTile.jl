@@ -45,8 +45,8 @@ lattice element type is `T`. Concrete analyses subtype this and implement:
 - `top(a)::T`     — the "maximally loose" element. Returned by the default
   `init_arg` and used for unknown-op transfer fallback. `tmerge(x, top) == top`.
 - `tmerge(a, x::T, y::T)::T` — least upper bound. Must be monotone and commute.
-- `T` must support `==` — the driver uses equality on `T` to detect when a
-  merge made no progress (short-circuits the `dirty` flag).
+- `T` must support `==` — the driver treats a merge whose result is `===` or
+  `==` to the old element as no progress (short-circuits the `dirty` flag).
 - `transfer(a, result, func, ops, block, inst)::T` — lattice element for the
   result of a resolved call. `result` is the live `DataflowResult` being built
   (read-only; use `result[op]` to query operand anchors).
@@ -302,7 +302,9 @@ function record!(analysis::ForwardAnalysis{T}, result::DataflowResult,
     if has_value(result, key)
         old = result[key]
         merged = tmerge(analysis, old, new_val)
-        merged == old && return
+        # Identity first: a NaN constant merged with itself is unchanged, but
+        # not `==` to itself.
+        (merged === old || merged == old) && return
         result[key] = merged
     else
         is_bottom(analysis, new_val) && return  # don't pollute the dict with ⊥
