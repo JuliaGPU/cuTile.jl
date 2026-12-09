@@ -10,8 +10,9 @@ struct SeededDecoy end
 seeded_probe(x) = x
 seeded_probe(::SeededDecoy) = nothing
 
-function seeded_decoy_inferred()
-    for mi in Base.specializations(only(methods(seeded_probe, Tuple{SeededDecoy})))
+# Whether cuTile inferred the method of `f` that `argtypes` selects.
+function decoy_inferred(f, argtypes)
+    for mi in Base.specializations(only(methods(f, argtypes)))
         isdefined(mi, :cache) || continue
         ci = mi.cache
         while true
@@ -31,11 +32,35 @@ end
 
 @testset "constant arguments are not inferred generically" begin
     ct.code_typed(seeded_decoy_kernel, Tuple{SeededArray, SeededArray, ct.Constant{Int,32}})
-    @test !seeded_decoy_inferred()
+    @test !decoy_inferred(seeded_probe, Tuple{SeededDecoy})
     world = Base.get_world_counter()
     mi = ct.kernel_method_instance(seeded_decoy_kernel,
                                    Tuple{SeededArray, SeededArray, Int}, world)
     @test !haskey(ct.inference_cache(world), mi)
+end
+
+# A helper is inferred with its shape argument as a plain `Int` before the constant
+# is propagated, and then its tile is `Any`. Julia 1.13 does not infer a `broadcasted`
+# call that matches a method at an abstract signature, and cuTile does the same on
+# older versions: inferring it, with everything inlined, can walk into the matching
+# broadcast methods of other packages and never finish (#360).
+seeded_bcast_probe(x) = x * 2f0
+Base.Broadcast.broadcasted(::typeof(seeded_bcast_probe), ::SeededDecoy) = nothing
+
+function seeded_bcast_helper(a, c, n::Int)
+    t = ct.load(a, ct.bid(1), (n,))
+    ct.store(c, ct.bid(1), seeded_bcast_probe.(t))
+    return
+end
+seeded_bcast_kernel(a, c) = seeded_bcast_helper(a, c, 32)
+
+@testset "broadcasts over an untyped tile are not inferred" begin
+    tiled = sprint(io -> ct.code_tiled(io, seeded_bcast_kernel,
+                                       Tuple{SeededArray, SeededArray}; sm_arch=v"10.0"))
+    @test occursin("mulf", tiled)
+    ct.code_typed(seeded_bcast_helper, Tuple{SeededArray, SeededArray, Int})
+    @test !decoy_inferred(Base.Broadcast.broadcasted,
+                          Tuple{typeof(seeded_bcast_probe), SeededDecoy})
 end
 
 # With four methods, generic inference of `seeded_scale(Val(n))` gives up

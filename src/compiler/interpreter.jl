@@ -267,6 +267,42 @@ else   # 1.11: synchronous, edges auto-tracked via stmt_edges
     end
 end
 
+# Julia 1.13 infers a call to `broadcasted` only when every method it matches has a
+# concrete signature (JuliaLang/julia#61504); apply the same rule on older versions.
+# A helper is inferred with a plain `Int` for its tile shape before the constant is
+# propagated, and there `broadcasted` sees an untyped tile. Inferring that call, with
+# everything inlined, walks into the matching broadcast methods of other packages:
+# with Microfloats loaded, compilation then never finishes (#360).
+@static if !hasfield(Core.TypeName, :concrete_only)
+    function CC.abstract_call_gf_by_type(interp::cuTileInterpreter, @nospecialize(f),
+            arginfo::CC.ArgInfo, si::CC.StmtInfo, @nospecialize(atype),
+            sv::CC.AbsIntState, max_methods::Int)
+        if f === Base.Broadcast.broadcasted &&
+           has_abstract_match(interp, arginfo, atype, max_methods)
+            meta = CC.CallMeta(Any, Any, CC.Effects(), CC.NoCallInfo())
+            return @static isdefined(CC, :Future) ? CC.Future(meta) : meta
+        end
+        return @invoke CC.abstract_call_gf_by_type(interp::CC.AbstractInterpreter, f::Any,
+            arginfo::CC.ArgInfo, si::CC.StmtInfo, atype::Any, sv::CC.AbsIntState,
+            max_methods::Int)
+    end
+
+    function has_abstract_match(interp::cuTileInterpreter, arginfo::CC.ArgInfo,
+                                @nospecialize(atype), max_methods::Int)
+        @static if isdefined(CC, :find_method_matches)   # 1.12
+            matches = CC.find_method_matches(interp, arginfo.argtypes, atype; max_methods)
+            matches isa CC.FailedMethodMatch && return false
+            return any(m -> !CC.isdispatchtuple(m.match.spec_types), matches.applicable)
+        else   # 1.11
+            matches = CC.find_matching_methods(CC.typeinf_lattice(interp),
+                arginfo.argtypes, atype, CC.method_table(interp),
+                CC.InferenceParams(interp).max_union_splitting, max_methods)
+            matches isa CC.FailedMethodMatch && return false
+            return any(m -> !CC.isdispatchtuple(m.spec_types), matches.applicable)
+        end
+    end
+end
+
 # Force inlining of all functions with source code.
 #
 # Julia's inliner stores per-function inlining cost in a fixed-width integer
