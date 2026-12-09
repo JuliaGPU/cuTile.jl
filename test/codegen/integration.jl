@@ -94,6 +94,12 @@ end
  Integration Tests
 =============================================================================#
 
+# The compiler runs in the world cuTile was loaded in, before this was defined.
+struct LateError <: Exception
+    code::Int
+end
+Base.showerror(io::IO, err::LateError) = print(io, "LateError: code ", err.code)
+
 @testset "Integration" begin
     @testset "vector add kernel" begin
         spec = ct.ArraySpec{1}(16, true)
@@ -839,6 +845,16 @@ end
                         return
                     end
                     checked(x)
+                    return
+                end
+            end
+        end
+
+        @testset "exception type defined after loading cuTile" begin
+            @test @filecheck begin
+                @check "assert {{.*}}LateError: code 7"
+                code_tiled(Tuple{Int32}) do x
+                    x > Int32(0) || throw(LateError(7))
                     return
                 end
             end
