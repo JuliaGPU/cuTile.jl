@@ -87,7 +87,11 @@ end
 # Compute the *ideal* (overflow-unaware) result range for the op,
 # then check whether it fits in the destination width as a signed and/
 # or unsigned integer. Returns the corresponding `IntegerOverflow`
-# flag — `NW` if both, `NSW`/`NUW` if one, `None` otherwise.
+# flag — `NW` if both, `NSW`/`NUW` if one, `None` otherwise. A flag is
+# a claim about the operation on its operands' bits read as signed or
+# unsigned, so the operands must also fit that reading: -1 is a large
+# unsigned value (`-1 + 1` wraps unsigned), and 2^31 a negative signed
+# one in 32 bits.
 function prove_no_wrap(@nospecialize(func), width::Int, a::IntRange, b::IntRange)
     # Exact-zero shortcut for multiplication: `0 × anything = 0` is
     # never wrapping, regardless of the other operand's range.
@@ -110,8 +114,10 @@ function prove_no_wrap(@nospecialize(func), width::Int, a::IntRange, b::IntRange
 
     (lo === nothing || hi === nothing) && return IntegerOverflow.None
 
-    fits_signed = lo >= signed_min(width) && hi <= signed_max(width)
-    fits_unsigned = lo >= 0 && hi <= unsigned_max(width)
+    in_signed(l, h) = l >= signed_min(width) && h <= signed_max(width)
+    in_unsigned(l, h) = l >= 0 && h <= unsigned_max(width)
+    fits_signed = in_signed(a.lo, a.hi) && in_signed(b.lo, b.hi) && in_signed(lo, hi)
+    fits_unsigned = in_unsigned(a.lo, a.hi) && in_unsigned(b.lo, b.hi) && in_unsigned(lo, hi)
 
     return fits_signed && fits_unsigned ? IntegerOverflow.NW :
            fits_signed                  ? IntegerOverflow.NSW :

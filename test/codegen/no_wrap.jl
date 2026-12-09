@@ -62,6 +62,23 @@ end
     end
 end
 
+@testset "no_wrap — an index that can be negative gets no unsigned flag" begin
+    # i + 2 is in [1, 7], but for i = -1 the unsigned add wraps.
+    spec = ct.ArraySpec{1}(16, true)
+    @test @filecheck begin
+        @check_label "entry"
+        code_tiled(Tuple{ct.TileArray{Float32,1,Int32,spec}, ct.TileArray{Float32,1,Int32,spec}}) do a, b
+            acc = zeros(Float32, (16,))
+            for i in Int32(-1):Int32(5)
+                acc = acc + ct.load(a, i + Int32(2), (16,))
+            end
+            ct.store(b, 1, acc)
+            return
+        end
+        @check "addi %loopIdx, %cst_2_i32 overflow<no_signed_wrap>"
+    end
+end
+
 #=============================================================================
  Direct-API tests for `prove_no_wrap`. Pin the lattice → flag mapping
  so future changes to the bounds analysis don't silently regress
@@ -98,4 +115,13 @@ end
     @test prove_no_wrap(Intrinsics.muli, 32,
                         IntRange(0, 1 << 16), IntRange(0, 1 << 16)) ==
           cuTile.IntegerOverflow.None
+
+    # The result fits both ways, but an operand does not: -1 is 2^32 - 1
+    # unsigned, so `-1 + 1` wraps unsigned → NSW only.
+    @test prove_no_wrap(Intrinsics.addi, 32, IntRange(-1, 5), IntRange(1, 1)) ==
+          cuTile.IntegerOverflow.NSW
+    # 2^31 is -2^31 signed, so `2^31 - (2^31 - 1)` wraps signed → NUW only.
+    @test prove_no_wrap(Intrinsics.subi, 32, IntRange(1 << 31, 1 << 31),
+                        IntRange((1 << 31) - 1, (1 << 31) - 1)) ==
+          cuTile.IntegerOverflow.NUW
 end
