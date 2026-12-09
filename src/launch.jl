@@ -6,7 +6,7 @@
 # per job configuration on the kernel's inference result.
 
 using ObjectFile: ObjectFile, readmeta, Sections
-using CUDACore: CUDACore, CuArray, CuModule, CuFunction, CuContext, context, cudacall,
+using CUDACore: CUDACore, CuArray, CuPtr, Managed, CuModule, CuFunction, CuContext, context, cudacall,
                 device, capability, AbstractBackend, AbstractKernel, kernel_convert,
                 kernel_compile
 using CUDA_Compiler_jll
@@ -22,13 +22,21 @@ using Adapt: Adapt, adapt
 `Adapt.jl` adaptor used to convert host-side launch arguments into their
 kernel-side counterparts. `AbstractArray`s become `TileArray`s; `Type`
 values become `Constant`s. User-defined structs containing arrays compose
-naturally via `Adapt.adapt_structure`.
+naturally via `Adapt.adapt_structure`. A rule that converts an array itself
+should do so with `Adapt.adapt(to, array)`, so that a launch knows which
+memory the kernel uses.
 
 This is the cuTile analogue of `CUDACore.KernelAdaptor`.
 """
-struct KernelAdaptor end
+struct KernelAdaptor
+    # The memory of the converted arrays, for a launch to acquire on its stream
+    # (see `CUDACore.with_managed`); without it, conversion takes the pointers
+    # for use on the task's stream.
+    managed::Union{Nothing, Vector{Managed}}
+end
+KernelAdaptor() = KernelAdaptor(nothing)
 
-Adapt.adapt_storage(::KernelAdaptor, arr::AbstractArray) = TileArray(arr)
+Adapt.adapt_storage(to::KernelAdaptor, arr::AbstractArray) = kernel_tilearray(arr, arr, to.managed)
 Adapt.adapt_storage(::KernelAdaptor, t::Type) = Constant(t)
 
 # Adapt's defaults for `PermutedDimsArray` and `SubArray` recurse by
@@ -36,8 +44,33 @@ Adapt.adapt_storage(::KernelAdaptor, t::Type) = Constant(t)
 # pattern because `TileArray` isn't `<:AbstractArray` — strided-wrapper
 # state is absorbed into its `sizes`/`strides` fields directly. Short-circuit
 # the recursion so the whole wrapper becomes a single TileArray.
-Adapt.adapt_structure(::KernelAdaptor, arr::PermutedDimsArray) = TileArray(arr)
-Adapt.adapt_structure(::KernelAdaptor, arr::SubArray) = TileArray(arr)
+Adapt.adapt_structure(to::KernelAdaptor, arr::PermutedDimsArray) =
+    kernel_tilearray(arr, parent(arr), to.managed)
+Adapt.adapt_structure(to::KernelAdaptor, arr::SubArray) = kernel_tilearray(arr, arr, to.managed)
+
+# `arr`, whose memory starts at that of `base`.
+kernel_tilearray(arr, base, ::Nothing) = tilearray(arr, device_pointer(base), nothing)
+kernel_tilearray(arr, base, managed::Vector{Managed}) =
+    tilearray(arr, managed_pointer(base, managed), nothing)
+
+# The device address of `arr`, whose memory is recorded in `managed` rather than
+# taken for use on the task's stream: like CUDACore's conversion of a `CuArray`
+# for its own kernels, so that the launch orders the kernel after earlier uses
+# of the memory on other streams. Other arrays take their pointer as usual.
+function managed_pointer(arr::CuArray{T}, managed::Vector{Managed}) where {T}
+    memory = CUDACore.check_capture(arr.data)[]
+    push!(managed, memory)
+    return reinterpret(Ptr{T}, convert(CuPtr{T}, memory.mem) + arr.offset)
+end
+# (as `Base.unsafe_convert(::Type{CuPtr{T}}, ::SubArray)` does for these views)
+managed_pointer(V::SubArray{T, N, <:CuArray, <:Tuple{Vararg{Base.RangeIndex}}},
+                managed::Vector{Managed}) where {T, N} =
+    managed_pointer(parent(V), managed) + Base._memory_offset(V.parent, map(first, V.indices)...)
+managed_pointer(V::SubArray{T, N, <:CuArray,
+                            <:Tuple{Vararg{Union{Base.RangeIndex, Base.ReshapedUnitRange}}}},
+                managed::Vector{Managed}) where {T, N} =
+    managed_pointer(parent(V), managed) + (Base.first_index(V) - 1) * CUDACore.aligned_sizeof(T)
+managed_pointer(arr::AbstractArray, ::Vector{Managed}) = device_pointer(arr)
 
 """
     cuTileconvert(x)
@@ -76,6 +109,8 @@ The default cuTile backend, looked up by `@cuda backend=cuTile`. Returns a
 DefaultBackend() = TileBackend()
 
 CUDACore.kernel_convert(::TileBackend, x) = cuTileconvert(x)
+CUDACore.kernel_convert(::TileBackend, x, managed::Vector{Managed}) =
+    adapt(KernelAdaptor(managed), x)
 
 CUDACore.kernel_compile(::TileBackend, f::F, tt::TT=Tuple{}; kwargs...) where {F,TT} =
     cufunction(f, tt; kwargs...)
@@ -1140,12 +1175,10 @@ function launch(@nospecialize(f), grid, args...;
                 dependent::Bool=false,
                 stream=CUDACore.stream(),
                 name::Union{String, Nothing}=nothing)
-    f = cuTileconvert(f)
-    converted = map(cuTileconvert, args)
-    tt = Tuple{map(Core.Typeof, converted)...}
-    kernel = cufunction(f, tt; sm_arch, opt_level, num_ctas, occupancy, num_worker_warps, name,
-                        alias_groups=alias_groups(converted...))
-    kernel(converted...; blocks=grid, dependent, stream)
+    # As `@cuda` does, so that the launch acquires its arrays' memory on `stream`.
+    CUDACore.kernel_pipeline(TileBackend(), f, Val(true), args...;
+                             launch_kwargs=(; blocks=grid, dependent, stream),
+                             sm_arch, opt_level, num_ctas, occupancy, num_worker_warps, name)
     return nothing
 end
 

@@ -6,6 +6,18 @@ merged pull requests, see the [GitHub
 releases](https://github.com/JuliaGPU/cuTile.jl/releases).
 
 
+## v1.2.1 (unreleased)
+
+*Bug fixes*:
+
+- A `@cuda backend=cuTile stream=s` or `cuTile.launch(...; stream=s)` launch is
+  ordered after earlier work on its `CuArray` arguments (and strided views of
+  them) on other streams, and later work on them waits for it, like a CUDA.jl
+  launch. Before, a launch on a stream other than the task's could read data
+  that was still being written, or have its results read before it finished.
+  cuTile.jl now requires CUDACore 6.5.
+
+
 ## v1.2 (December 2026)
 
 *Breaking changes*:
