@@ -2268,6 +2268,34 @@ end
             end
         end
 
+        # So does one in the arm that continues past a throw, also in control
+        # flow that arm keeps: a failed assertion may let the lanes that took
+        # the throw run on.
+        @test @filecheck begin
+            @check_label "entry"
+            @check_not "if"
+            @check "[[DIVISOR:%.+]] = select"
+            @check "divi {{.*}}, [[DIVISOR]] signed"
+            code_tiled(Tuple{ct.TileArray{Int32,1,Int32,spec1d}}) do a
+                tile = ct.load(a, 1, (16,))
+                d(x) = x != Int32(0) ? Int32(100) ÷ x : throw(DivideError())
+                ct.store(a, 1, d.(tile))
+                return
+            end
+        end
+        @test @filecheck begin
+            @check_label "entry"
+            @check "if"
+            @check "[[DIVISOR:%.+]] = select"
+            @check "divi {{.*}}, [[DIVISOR]] signed"
+            code_tiled(Tuple{ct.TileArray{Int32,1,Int32,spec1d}, Bool}) do a, c
+                tile = ct.load(a, 1, (16,))
+                d(x) = x == Int32(0) ? throw(DivideError()) : c ? Int32(100) ÷ x : x
+                ct.store(a, 1, d.(tile))
+                return
+            end
+        end
+
         # A `@boundscheck` in an arm is folded before flattening.
         @test @filecheck begin
             @check_label "entry"
