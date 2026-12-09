@@ -134,6 +134,11 @@ using IRStructurizer: StructuredIRCode, Block, BlockArgument, ForOp, ContinueOp
     # Unknown step: `iv < upper` alone still bounds the IV.
     r, iv = mk_for(0, 10, Argument(2))
     @test r[iv] == cuTile.IntRange(0, 9)
+
+    # `upper - lower` = 5 * 2^61 does not fit in an Int and wraps to -step.
+    # The loop visits -2^63 and -2^61, so the last IV is not `upper - step`.
+    r, iv = mk_for(typemin(Int), 1 << 61, 3 << 61)
+    @test r[iv] == cuTile.IntRange(typemin(Int), (1 << 61) - 1)
 end
 
 @testset "bounds — exti consults signedness" begin

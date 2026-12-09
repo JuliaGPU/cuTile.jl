@@ -225,10 +225,12 @@ end
 
 # ForOp iterates `iv ∈ [lower, upper)` with stride `step > 0`, so
 # `upper.hi - 1` is always a sound upper bound on the IV. The sharper
-# `upper - step` (the last IV taken) requires the trip length to divide
-# the step — slt/sle-promoted while loops with `step > 1` overshoot it
-# otherwise (0:4:10 visits 8, not 10 - 4 = 6) — so it is used only when
-# `lower`, `upper`, and `step` are exact and the divisibility holds.
+# `upper - step` (the last IV taken) requires the step to divide
+# `upper - lower` — slt/sle-promoted while loops with `step > 1` overshoot
+# it otherwise (0:4:10 visits 8, not 10 - 4 = 6) — so it is used only when
+# `lower`, `upper`, and `step` are exact and the divisibility holds. The
+# divisibility compares remainders, since `upper - lower` may not fit in
+# an `Int`.
 function compute_iv_range(a::BoundsAnalysis, r::DataflowResult, op::ForOp)
     lower = operand_value(a, r, op.lower)
     upper = operand_value(a, r, op.upper)
@@ -239,7 +241,7 @@ function compute_iv_range(a::BoundsAnalysis, r::DataflowResult, op::ForOp)
     if iv_hi !== nothing &&
        step !== nothing && step.lo !== nothing && step.lo == step.hi && step.lo > 1 &&
        lower !== nothing && lower.lo !== nothing && lower.lo == lower.hi &&
-       upper.lo == upper.hi && mod(upper.hi - lower.lo, step.lo) == 0
+       upper.lo == upper.hi && mod(upper.hi, step.lo) == mod(lower.lo, step.lo)
         iv_hi = sub_or_nothing(upper.hi, step.lo)
     end
     return IntRange(iv_lo, iv_hi)
