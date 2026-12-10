@@ -895,7 +895,8 @@ function emit_reduce!(ctx::CGCtx, args)
     results = encode_ReduceOp!(cb, reduced_tile_types, operand_values,
                                axis, identities, scalar_tile_types) do block_args
         swapped = swap_pairs(block_args)
-        emit_subprogram!(ctx, func, body_arg_types, swapped, body_type_ids; fpmode=fpmode_operand(args))
+        emit_subprogram!(ctx, func, body_arg_types, swapped, body_type_ids;
+                         op="reduction", fpmode=fpmode_operand(args))
     end
 
     # Julia semantics: reintroduce reduced dimension as size 1 via ReshapeOp
@@ -1067,7 +1068,8 @@ function emit_intrinsic!(ctx::CGCtx, ::typeof(Intrinsics.scan), args)
     results = encode_ScanOp!(cb, output_tile_types, operand_values,
                              axis, reverse, identities, scalar_tile_types) do block_args
         swapped = swap_pairs(block_args)
-        emit_subprogram!(ctx, func, body_arg_types, swapped, body_type_ids; fpmode=fpmode_operand(args))
+        emit_subprogram!(ctx, func, body_arg_types, swapped, body_type_ids;
+                         op="scan", fpmode=fpmode_operand(args))
     end
 
     # Return multi-value CGVal (tuple)

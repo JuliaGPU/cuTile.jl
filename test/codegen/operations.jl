@@ -108,6 +108,18 @@ spec4d = ct.ArraySpec{4}(16, true)
                 return
             end
         end
+
+        # Tile IR rejects side effects in a scan body.
+        @test_throws "an assertion (\"negative\") is not supported in the combiner of a scan" code_tiled(
+            Tuple{ct.TileArray{Float32,1,Int32,spec1d}}) do a
+            tile = ct.load(a, ct.bid(1), (16,))
+            r = accumulate(tile; dims=1, init=0.0f0) do acc, elem
+                ct.@assert elem >= 0.0f0 "negative"
+                acc + elem
+            end
+            ct.store(a, ct.bid(1), r)
+            return
+        end
     end
     # TODO: unpack - unpack tiles
 
@@ -1134,6 +1146,38 @@ spec4d = ct.ArraySpec{4}(16, true)
             pid = ct.bid(1)
             tile = ct.load(a, pid, (4, 16))
             Base.donotdelete(ct.Intrinsics.reduce((tile,), 2, +, (0.0f0,)))
+            return
+        end
+
+        # Tile IR rejects side effects in a reduce body.
+        @test_throws "an assertion (\"negative\") is not supported in the combiner of a reduction" code_tiled(
+            Tuple{ct.TileArray{Float32,2,Int32,spec2d}}) do a
+            tile = ct.load(a, ct.bid(1), (4, 16))
+            r = reduce(tile; dims=2, init=0.0f0) do acc, elem
+                ct.@assert elem >= 0.0f0 "negative"
+                acc + elem
+            end
+            ct.store(a, ct.bid(1), r)
+            return
+        end
+        @test_throws "a throw (ArgumentError: negative) is not supported in the combiner of a reduction" code_tiled(
+            Tuple{ct.TileArray{Float32,2,Int32,spec2d}}) do a
+            tile = ct.load(a, ct.bid(1), (4, 16))
+            r = reduce(tile; dims=2, init=0.0f0) do acc, elem
+                elem < 0.0f0 && throw(ArgumentError("negative"))
+                acc + elem
+            end
+            ct.store(a, ct.bid(1), r)
+            return
+        end
+        @test_throws "printing is not supported in the combiner of a reduction" code_tiled(
+            Tuple{ct.TileArray{Float32,2,Int32,spec2d}}) do a
+            tile = ct.load(a, ct.bid(1), (4, 16))
+            r = reduce(tile; dims=2, init=0.0f0) do acc, elem
+                println(elem)
+                acc + elem
+            end
+            ct.store(a, ct.bid(1), r)
             return
         end
 
