@@ -42,6 +42,9 @@ on it, to 64 bits. A scalar of an explicit type such as `Int64(1)` is converted
 too. A value the element type cannot hold is not reliably caught: an integer
 constant, as in `uint8_tile .+ 300`, is a compile-time error, but a run-time
 integer can wrap around and a floating-point value can round to infinity.
+A part of the broadcast expression that involves only scalars, such as `x .* y`
+in `tile .+ x .* y`, is computed once in the scalars' own types, and its result
+follows the same rules as a scalar argument.
 
 Functions whose operands Julia keeps independently typed are exempt when
 broadcast directly, because there the conversion would change the result

@@ -60,8 +60,19 @@ end
 # element-wise indexing. Two separate IR ops (e.g. mulf then addf) IS the
 # correct output. The intermediate from_scalar/to_scalar pairs between
 # stages are zero-cost (just CGVal type reinterpretation at codegen time).
+#
+# A sub-expression over scalars only, like `y .* z` in `t .+ y .* z`, is a 0-d
+# `Broadcasted` node. Base's `copy` evaluates it to its value. A number is then
+# promoted like a scalar argument written directly; any other value (a `Ref`, a
+# tuple, a type) is wrapped so that it reaches the function as is.
 @inline _materialize_arg(x) = x
 @inline _materialize_arg(bc::Broadcasted{TileStyle}) = copy(bc)
+@inline _materialize_arg(bc::Broadcasted{Base.Broadcast.DefaultArrayStyle{0}}) =
+    _scalar_arg(copy(bc))
+
+@inline _scalar_arg(x::Number) = x
+@inline _scalar_arg(x) = Ref(x)
+@inline _scalar_arg(::Type{T}) where {T} = Ref{Type{T}}(T)
 @inline _materialize_args(::Tuple{}) = ()
 @inline _materialize_args(args::Tuple) =
     (_materialize_arg(args[1]), _materialize_args(Base.tail(args))...)
