@@ -639,8 +639,8 @@ end
 mutable struct TileCompilerResults
     cubin::Union{Nothing, Vector{UInt8}}
     # linear-scanned by context; usually holds a single entry
-    kernels::Vector{Tuple{CuContext, Any}}
-    TileCompilerResults() = new(nothing, Tuple{CuContext, Any}[])
+    kernels::Vector{Tuple{CuContext, CuFunction}}
+    TileCompilerResults() = new(nothing, Tuple{CuContext, CuFunction}[])
 end
 
 # The results of every job of a kernel, attached by CompilerCaching to the
@@ -736,8 +736,8 @@ end
 
 # Caller holds job_results_lock.
 function find_kernel(res::TileCompilerResults, ctx::CuContext)
-    for (cached_ctx, kernel) in res.kernels
-        cached_ctx === ctx && return kernel
+    for (cached_ctx, fun) in res.kernels
+        cached_ctx === ctx && return fun
     end
     return nothing
 end
@@ -771,8 +771,10 @@ target of `(::TileKernel)(args...; blocks, …)` calls. Concrete subtype of
 struct TileKernel{F, TT} <: AbstractKernel{F, TT}
     f::F
     fun::CuFunction
-    # The `cufunction` options `fun` was compiled with, and the overlap labels
-    # (see `overlap_labels`) of the alias groups among them.
+    # The options given to `cufunction`, from which variants for other argument
+    # types or overlap patterns are compiled (an omitted `sm_arch` then means the
+    # active device's), and the overlap labels (see `overlap_labels`) of their
+    # alias groups.
     opts::NamedTuple
     labels::Vector{Int}
 end
@@ -802,23 +804,44 @@ Mirrors `CUDACore.cufunction` but produces a [`TileKernel`](@ref). Results are
 stored on the kernel's Julia `CodeInstance`, so invalidation rides on Julia's
 normal CI lifecycle.
 """
-function cufunction(@nospecialize(f), tt::Type{<:Tuple}=Tuple{};
+function cufunction(f::F, tt::Type{TT}=Tuple{};
                     sm_arch::Union{VersionNumber, Nothing}=nothing,
                     opt_level::Union{Int, Nothing}=nothing,
                     num_ctas::Union{Int, Nothing}=nothing,
                     occupancy::Union{Int, Nothing}=nothing,
                     num_worker_warps::Union{Int, Nothing}=nothing,
                     name::Union{String, Nothing}=nothing,
-                    alias_groups::AliasGroups=())
+                    alias_groups::AliasGroups=()) where {F, TT<:Tuple}
+    opts = (; sm_arch, opt_level, num_ctas, occupancy, num_worker_warps, name, alias_groups)
+    # Kernels are looked up in the latest world rather than the caller's, so that a
+    # redefinition shows on the next launch even from code that is already running.
+    world = Base.get_world_counter()
+    fun, labels = GPUCompiler.cached_lookup(KernelLookup(f, tt, opts, world),
+                                            Tuple{CuFunction, Vector{Int}}, F, TT,
+                                            (context(), world, opts))
+    return TileKernel{F, TT}(f, fun, opts, labels)
+end
+
+# What `cufunction` runs when the kernel isn't cached: a callable struct rather
+# than a closure, whose type would differ for every kernel.
+struct KernelLookup
+    f::Any
+    tt::Type
+    opts::NamedTuple
+    world::UInt
+end
+
+function (l::KernelLookup)()
+    (; f, tt, opts, world) = l
     # `tileiras` generates architecture-specific code (`sm_100a`), so a kernel
     # only runs on the exact architecture it was compiled for. Reflection may
     # target other architectures; execution cannot.
     device_arch = device_sm_arch()
-    if sm_arch === nothing
-        sm_arch = device_arch
-    elseif sm_arch != device_arch
+    if opts.sm_arch === nothing
+        opts = merge(opts, (; sm_arch=device_arch))
+    elseif opts.sm_arch != device_arch
         throw(ArgumentError(
-            "Cannot execute code compiled for $(format_sm_arch(sm_arch)) on $(device()) " *
+            "Cannot execute code compiled for $(format_sm_arch(opts.sm_arch)) on $(device()) " *
             "(compute capability $device_arch); omit `sm_arch` or pass the device's"))
     end
 
@@ -829,8 +852,9 @@ function cufunction(@nospecialize(f), tt::Type{<:Tuple}=Tuple{};
     # invalidated by any package that defines methods on Base.Compiler hooks
     # like `OptimizationParams(::AbstractInterpreter)`. To reuse precompiled
     # native code, run the pipeline in the world captured at __init__.
-    opts = (; sm_arch, opt_level, num_ctas, occupancy, num_worker_warps, name, alias_groups)
-    invoke_frozen(cufunction_compile, f, tt, argtypes, const_argtypes, opts)::TileKernel{Core.Typeof(f), tt}
+    fun = invoke_frozen(cufunction_compile, f, argtypes, const_argtypes, opts, world)::CuFunction
+    labels = groups_to_labels(opts.alias_groups, array_leaves(tt.parameters))
+    return fun, labels
 end
 
 # Inner compilation routine; called via `invoke_frozen` so its method dispatches
@@ -838,38 +862,30 @@ end
 # even when later-loaded packages would otherwise have invalidated it. It isn't
 # specialized on the constant arguments or the options, whose types differ
 # with the constants given, which options are set, and the alias grouping.
-Base.@nospecializeinfer function cufunction_compile(@nospecialize(f), @nospecialize(tt),
-                                                    @nospecialize(argtypes),
+Base.@nospecializeinfer function cufunction_compile(@nospecialize(f), @nospecialize(argtypes),
                                                     @nospecialize(const_argtypes::Union{Tuple, Nothing}),
-                                                    @nospecialize(opts::NamedTuple))
-    world = Base.get_world_counter()
+                                                    @nospecialize(opts::NamedTuple), world::UInt)
     job = tile_job(kernel_method_instance(f, argtypes, world), world; const_argtypes, opts...)
     res = compile_or_lookup(job)
 
-    # Resolve the kernel for the active context. `CuFunction`s are session-local
+    # Resolve the function for the active context. `CuFunction`s are session-local
     # handles, so they live in the results struct's linear cache rather than being
     # persisted; the scan is almost always over a single entry.
     ctx = context()
-    cached_kernel = Base.@lock job_results_lock find_kernel(res, ctx)
-    cached_kernel === nothing || return with_function(cached_kernel, f)
-    labels = groups_to_labels(opts.alias_groups, array_leaves(tt.parameters))
-    kernel = TileKernel{Core.Typeof(f), tt}(f, link(job, res), opts, labels)
+    fun = Base.@lock job_results_lock find_kernel(res, ctx)
+    fun === nothing || return fun
+    fun = link(job, res)
     # don't cache session-local handles while generating output: the results struct
     # is serialized into the package image along with its inference result.
     if ccall(:jl_generating_output, Cint, ()) != 1
         Base.@lock job_results_lock begin
-            cached_kernel = find_kernel(res, ctx)
-            cached_kernel === nothing || return with_function(cached_kernel, f)
-            push!(res.kernels, (ctx, kernel))
+            cached = find_kernel(res, ctx)
+            cached === nothing || return cached
+            push!(res.kernels, (ctx, fun))
         end
     end
-    return kernel
+    return fun
 end
-
-# `k` launching `f` instead of `k.f`. Closures of one type share a compiled
-# kernel, but pass their own captured values.
-with_function(k::TileKernel{F, TT}, f::F) where {F, TT} =
-    k.f === f ? k : TileKernel{F, TT}(f, k.fun, k.opts, k.labels)
 
 # Tile IR has a 24-bit grid limit per dimension.
 const MAX_GRID_DIM = (1 << 24) - 1
@@ -1123,9 +1139,16 @@ end
 
 # `@cuda` compiles from the converted arguments' types, so compile for their
 # overlap pattern here rather than for disjoint arrays and then a variant.
-CUDACore.kernel_compile(call::CUDACore.KernelCall{TileBackend}; kwargs...) =
-    kernel_compile(call.backend, call.f, Tuple{map(Core.Typeof, call.arguments)...};
-                   kwargs..., alias_groups=alias_groups(call.arguments...))
+function CUDACore.kernel_compile(call::CUDACore.KernelCall{TileBackend}; kwargs...)
+    tt = Tuple{map(Core.Typeof, call.arguments)...}
+    # The type of a grouping differs with the grouping, so only the common case,
+    # disjoint arrays, keeps the lookup's type known here.
+    if all(iszero, overlap_labels(call.arguments...))
+        return kernel_compile(call.backend, call.f, tt; kwargs..., alias_groups=())
+    end
+    return kernel_compile(call.backend, call.f, tt;
+                          kwargs..., alias_groups=alias_groups(call.arguments...))
+end
 
 
 #=============================================================================

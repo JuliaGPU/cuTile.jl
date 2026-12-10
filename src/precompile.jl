@@ -157,6 +157,11 @@ import REPL
             precompile(alias_groups, Tuple(tt.parameters))
             precompile(Tuple{typeof(Core.kwcall), NamedTuple{(:blocks,), Tuple{Int}},
                              TileKernel{typeof(vadd_1d), tt}, tt.parameters...})
+            # The kernel lookup `@cuda` makes. Its miss path depends only on which
+            # options are passed, so this compiles it for every kernel launched
+            # without any.
+            precompile(Tuple{typeof(Core.kwcall), NamedTuple{(:alias_groups,), Tuple{Tuple{}}},
+                             typeof(cufunction), typeof(vadd_1d), Type{tt}})
         end
 
         # 2D vec_add: multi-dim block IDs and shapes.
@@ -205,6 +210,13 @@ import REPL
 
     # Launching needs a GPU, which precompilation can't assume, but the launch
     # path's compilation entry point is the same for every kernel.
-    precompile(cufunction_compile, (Any, Any, Any, Union{Tuple, Nothing}, NamedTuple))
+    precompile(cufunction_compile, (Any, Any, Union{Tuple, Nothing}, NamedTuple, UInt))
+    precompile(Tuple{KernelLookup})
+    precompile(add_tilearray_type!, (TileArrayTypes, Any, Val))
     precompile(array_leaves, (Core.SimpleVector,))
+
+    # Converting the arrays most kernels take.
+    for T in (Float32, Float16), N in 1:4
+        precompile(cuTileconvert, (CuArray{T, N, CUDACore.DeviceMemory},))
+    end
 end

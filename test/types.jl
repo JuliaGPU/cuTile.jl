@@ -119,6 +119,32 @@ end
     @test ct.indextype(ct.TileArray(empty)) === Int32
     @test_throws ArgumentError ct.TileArray(small; index=UInt32)
 
+    # Arrays of one element type, rank and index type still get the spec of their
+    # own layout, however many conversions came before.
+    # More layouts than the memo keeps (every alignment and row count gives a
+    # distinct one), so that the first ones are evicted and then come back.
+    layouts = [(addr, (rows, 3)) for addr in (128, 192, 160, 144, 136, 132) for rows in (2, 4, 8)]
+    convert_layout((addr, dims)) =
+        ct.TileArray(TestDeviceArray(CUDA.CuPtr{Float32}(addr), Int64.(dims), (Int64(1), Int64(dims[1]))))
+    expected_spec((addr, dims)) =
+        ct.compute_array_spec(Ptr{Float32}(addr), Int32.(dims), (Int32(1), Int32(dims[1])))
+    # Start from an empty memo: test files that ran earlier in this process may
+    # have converted arrays with some of these layouts.
+    @atomic ct.tilearray_types(Float32, Val(2), Int32).entries = Pair{Any, Val}[]
+    foreach(convert_layout, layouts)
+    memo = @atomic ct.tilearray_types(Float32, Val(2), Int32).entries
+    @test length(memo) == ct.TILEARRAY_TYPES_SIZE
+    first_layout = ct.array_layout(Ptr{Float32}(128), (Int32(2), Int32(3)), (Int32(1), Int32(2)))
+    @test !any(entry -> entry.first === first_layout, memo)
+    for layout in [layouts; layouts[1:3]]
+        @test ct.array_spec(typeof(convert_layout(layout))) === expected_spec(layout)
+    end
+    # Layouts that differ only in whether their elements overlap.
+    overlapping = TestDeviceArray(CUDA.CuPtr{Float32}(128), (Int64(5), Int64(5)), (Int64(1), Int64(4)))
+    disjoint = TestDeviceArray(CUDA.CuPtr{Float32}(128), (Int64(5), Int64(5)), (Int64(1), Int64(8)))
+    @test ct.array_spec(typeof(ct.TileArray(overlapping))).may_alias_internally
+    @test !ct.array_spec(typeof(ct.TileArray(disjoint))).may_alias_internally
+
     # Codegen assumes non-negative strides (#321); reversed views must not convert.
     reversed = TestDeviceArray(ptr, (Int64(16), Int64(8)), (Int64(1), -Int64(16)))
     @test_throws ArgumentError ct.TileArray(reversed)
