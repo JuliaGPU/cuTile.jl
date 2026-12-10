@@ -130,3 +130,65 @@ end
         @test Array(scalar) == Float32[low]
     end
 end
+
+function int_rem(a::ct.TileArray{S,1}, b::ct.TileArray{D,1}) where {S,D}
+    ct.store(b, 1, ct.load(a, 1, (32,)) .% D)
+    return
+end
+
+function int_rem_scalar(x::Integer, b::ct.TileArray{D,1}) where {D}
+    ct.store(b, Int32(1), x % D)
+    return
+end
+
+function int_convert(a::ct.TileArray{S,1}, b::ct.TileArray{D,1},
+                     c::ct.TileArray{D,1}) where {S,D}
+    tile = ct.load(a, 1, (32,))
+    ct.store(b, 1, D.(tile))
+    ct.store(c, 1, tile)
+    return
+end
+
+function int_convert_scalar(x::Integer, b::ct.TileArray{D,1},
+                            c::ct.TileArray{D,1}) where {D}
+    ct.store(b, Int32(1), D(x))
+    ct.store(c, Int32(1), convert(D, x))
+    return
+end
+
+@testset "integer conversion between signednesses" begin
+    # The edges of every integer type that the source can represent.
+    edges = Int128[0, 1, -1]
+    for bits in (8, 16, 32, 64)
+        half = Int128(2)^(bits - 1)
+        append!(edges, (half - 1, half, 2half - 1, 2half, -half, -half - 1))
+    end
+
+    for S in (Int8, Int16, Int32, Int64), D in (UInt8, UInt16, UInt32, UInt64),
+        (S, D) in ((S, D), (D, S))
+        values = unique(S[x for x in edges if typemin(S) <= x <= typemax(S)])
+        a = CuArray([values; zeros(S, 32 - length(values))])
+        b = CUDA.zeros(D, 32)
+        @cuda backend=cuTile int_rem(a, b)
+        @test Array(b) == Array(a) .% D
+        for x in values
+            b = CUDA.zeros(D, 1)
+            @cuda backend=cuTile int_rem_scalar(x, b)
+            @test Array(b) == [x % D]
+        end
+
+        # Constructors where Julia's cannot throw: an unsigned source into a
+        # wider signed type.
+        S <: Unsigned && sizeof(D) > sizeof(S) || continue
+        b, c = CUDA.zeros(D, 32), CUDA.zeros(D, 32)
+        @cuda backend=cuTile int_convert(a, b, c)
+        @test Array(b) == D.(Array(a))
+        @test Array(c) == D.(Array(a))
+        for x in values
+            b, c = CUDA.zeros(D, 1), CUDA.zeros(D, 1)
+            @cuda backend=cuTile int_convert_scalar(x, b, c)
+            @test Array(b) == [D(x)]
+            @test Array(c) == [D(x)]
+        end
+    end
+end
