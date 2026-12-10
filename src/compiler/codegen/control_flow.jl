@@ -157,6 +157,12 @@ function emit_for_op!(ctx::CGCtx, op::ForOp, @nospecialize(parent_result_type), 
 
     (lower_tv === nothing || upper_tv === nothing || step_tv === nothing) &&
         throw(IRError("Cannot resolve ForOp bounds"))
+    for tv in (lower_tv, upper_tv, step_tv)
+        isempty(tile_shape(tv)) || throw(IRError(
+            "Cannot loop over per-element bounds (a tile of size " *
+            "$(Tuple(ColMajorShape(tile_shape(tv)).dims))); a loop in a function lifted over " *
+            "a tile cannot depend on the element's value"))
+    end
     eltype(CC.widenconst(lower_tv.jltype)) === eltype(CC.widenconst(upper_tv.jltype)) === eltype(CC.widenconst(step_tv.jltype)) ||
         throw(IRError("ForOp bounds must all have the same element type"))
     iv_jl_type = lower_tv.jltype

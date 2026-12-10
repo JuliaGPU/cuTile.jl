@@ -96,7 +96,8 @@ lower_intr_pass!(sci::StructuredIRCode) = rewrite_patterns!(sci, INTRINSIC_RULES
 # A scalar function lifted over a tile (`f.(tile)`, `map(f, tile)`) becomes
 # scalar code operating on `to_scalar` results. Its control flow ends up in
 # nested regions, so shapes are propagated over the whole tree in program
-# order. A branch on a shaped condition is later flattened by `if_convert!`.
+# order. A branch on a shaped condition is later flattened by `if_convert!`;
+# a loop carry that takes a shaped value becomes a tile itself.
 
 function scalar_elim_pass!(sci::StructuredIRCode)
     # Phase 1: Eliminate to_scalar (forward tile-typed operand). Uses may be
@@ -105,6 +106,7 @@ function scalar_elim_pass!(sci::StructuredIRCode)
 
     # Phase 2: Propagate tile types from operands to results.
     propagate_tile_types!(sci.entry)
+    fill_unshaped_values!(sci)
 
     # Phase 3: Eliminate from_scalar (operand now has correct tile type, or
     # is made a tile of it)
@@ -155,12 +157,17 @@ function fill_unshaped_results!(sci::StructuredIRCode)
     end
 end
 
-# Broadcast shape of the shaped tiles among `types`, or `nothing` when no type
-# is a tile. Incompatible shapes keep the first one; codegen reports those.
+# Broadcast shape of the shaped tiles among `types`, or `nothing` when none is
+# shaped. Incompatible shapes keep the first one; codegen reports those.
+#
+# A value computed from 0-d tiles only stays a scalar until
+# `promote_scalar_types!`: in a loop, an operand that is a scalar when the body
+# is first typed may become shaped once a carry does, and the value must then
+# take its shape.
 function broadcast_tile_shape(types)
     shape = nothing
     for T in types
-        T isa DataType && T <: Tile || continue
+        is_shaped_tile_type(T) || continue
         s = size(T)
         shape = shape === nothing ? s :
                 try Base.Broadcast.broadcast_shape(shape, s) catch; shape end
@@ -181,7 +188,10 @@ end
 function propagate_tile_types!(block::Block)
     for inst in instructions(block)
         stmt = inst[:stmt]
-        if stmt isa ControlFlowOp
+        if stmt isa Union{ForOp, LoopOp, WhileOp}
+            propagate_loop_types!(inst, stmt)
+            continue
+        elseif stmt isa ControlFlowOp
             foreach(propagate_tile_types!, IRStructurizer.blocks(stmt))
             stmt isa IfOp && propagate_if_type!(block, inst, stmt)
             continue
@@ -240,6 +250,135 @@ function propagate_if_type!(block::Block, inst::Instruction, op::IfOp)
     end
     inst[:type] = Tuple{params...}
 end
+
+# A carry of a loop in a lifted function may start as a scalar and take a
+# shaped value in the body (`s = 0; for ...; s += x; end`), or start as one
+# (`s = x`). Its block argument then gets that shape, and the body is typed
+# again with it until no carry changes. All shaped values in a lifted function
+# have one shape, so each carry changes at most once. The loop's results have
+# the types of its carries; `fill_unshaped_values!` later makes the scalars
+# that enter a shaped carry tiles.
+#
+# Tile IR loops take scalar bounds and conditions; codegen rejects a loop
+# whose trip count depends on the element's value.
+function propagate_loop_types!(inst::Instruction, op)
+    while true
+        foreach(propagate_tile_types!, IRStructurizer.blocks(op))
+        widen_carries!(inst, op) || break
+    end
+
+    # The results are the leading carries.
+    RT = CC.widenconst(inst[:type])
+    RT isa DataType && RT <: Tuple && !any(Base.isvarargtype, RT.parameters) || return
+    lc = carries(op)
+    inst[:type] = Tuple{(i <= length(lc) && is_shaped_tile_type(body_arg(lc[i]).type) ?
+                         body_arg(lc[i]).type : P for (i, P) in enumerate(RT.parameters))...}
+end
+
+loop_exits(op::Union{ForOp, LoopOp}) = IRStructurizer.reachable_exits(op.body)
+loop_exits(op::WhileOp) = [IRStructurizer.reachable_exits(op.before);
+                           IRStructurizer.reachable_exits(op.after)]
+
+# Give each scalar carry of `op` the broadcast shape of the values it takes.
+# Returns whether any carry changed.
+function widen_carries!(inst::Instruction, op)
+    exits = loop_exits(op)
+    changed = false
+    for c in carries(op)
+        arg = body_arg(c)
+        is_token_type(arg.type) && continue
+        T = CC.widenconst(arg.type)
+        T <: Number && !(T <: Tile) || continue
+        types = Any[tile_operand_type(inst.block, init_value(c))]
+        for (region, term) in exits
+            c.index <= length(operands(term)) &&
+                push!(types, tile_operand_type(region, term_value(c, term)))
+        end
+        shape = broadcast_tile_shape(types)
+        shape === nothing && continue
+        NT = Tile{T, Tuple{shape...}}
+        retype_block_arg!(op, IRStructurizer.body_block(op), c.index, NT)
+        op isa WhileOp && retype_block_arg!(op, op.after, c.index, NT)
+        changed = true
+    end
+    return changed
+end
+
+function retype_block_arg!(op, region::Block, i::Int, @nospecialize(T))
+    arg = region.args[i]
+    new_arg = BlockArgument(arg.id, T)
+    for b in IRStructurizer.blocks(op)
+        replace_uses!(b, arg, new_arg)
+    end
+    region.args[i] = new_arg
+end
+
+# A shaped loop carry or branch result may still receive a value computed from
+# no tile: a constant or one derived from the block index, as a carry's
+# initial value, from the loop body (`s = pid`), or from a branch arm
+# (`c ? x + 1 : 0`, or the guard Julia puts around a loop that may not run).
+# Such a value fills a tile of the result's shape. A branch on a shaped
+# condition is flattened into selects instead, which broadcast.
+#
+# This runs once all types are known: a value that is a scalar when its loop or
+# branch is first typed may become a tile once an enclosing loop's carry does.
+function fill_unshaped_values!(sci::StructuredIRCode)
+    for block in eachblock(sci), inst in collect(instructions(block))
+        op = inst[:stmt]
+        if op isa IfOp
+            fill_unshaped_yields!(block, inst, op)
+        elseif op isa Union{ForOp, LoopOp, WhileOp}
+            fill_unshaped_carries!(block, inst, op)
+        end
+    end
+end
+
+function fill_unshaped_yields!(block::Block, inst::Instruction, op::IfOp)
+    is_shaped_condition(block, op.condition) && return
+    RT = CC.widenconst(inst[:type])
+    RT isa DataType && RT <: Tuple || return
+    for region in (op.then_region, op.else_region)
+        term = terminator(region)
+        term isa YieldOp || continue
+        for (i, P) in enumerate(RT.parameters)
+            i <= length(term.values) || break
+            term.values[i] = fill_unshaped!(region, term.values[i], P) do stmt, type, flag
+                push!(region, stmt, type; flag)
+            end
+        end
+    end
+end
+
+function fill_unshaped_carries!(block::Block, inst::Instruction, op)
+    exits = loop_exits(op)
+    for c in carries(op)
+        T = body_arg(c).type
+        init_value!(c, fill_unshaped!(block, init_value(c), T) do stmt, type, flag
+            insert_before!(block, inst, stmt, type; flag)
+        end)
+        for (region, term) in exits
+            c.index <= length(operands(term)) || continue
+            term_value!(c, term, fill_unshaped!(region, term_value(c, term), T) do stmt, type, flag
+                push!(region, stmt, type; flag)
+            end)
+        end
+    end
+end
+
+# `val`, or, when no tile entered it, a tile of type `T` filled with it by an
+# instruction that `insert(stmt, type, flag)` places in `block`. A shaped `val`
+# has the shape of `T` already: `map` takes tiles of one shape, and
+# broadcasting brings its arguments to one first.
+function fill_unshaped!(insert, block::Block, @nospecialize(val), @nospecialize(T))
+    is_shaped_tile_type(T) || return val
+    val isa Undef && return Undef(T)
+    is_shaped_tile_type(tile_operand_type(block, val)) && return val
+    fill = insert(Expr(:call, Intrinsics.constant, size(T), val, eltype(T)), T,
+                  inferred_flags(Intrinsics.constant))
+    return ssavalue(fill)
+end
+
+is_shaped_tile_type(@nospecialize(T)) = T isa DataType && T <: Tile && !isempty(size(T))
 
 function promote_scalar_types!(block::Block)
     # Phase 4: Promote any remaining scalar Number types to 0D tiles.
