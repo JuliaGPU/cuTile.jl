@@ -60,19 +60,27 @@ for T in UnsignedInts, S in UnsignedInts
     end
 end
 
+# An unsigned source fits every wider signed type, so Julia's constructor cannot
+# throw for these. The other mixed-signedness constructors check for an
+# `InexactError` (`UInt8(Int8(-1))`), so a wrapping overlay for them would not be
+# consistent with Base; use `x % T` to wrap.
+for T in SignedInts, S in UnsignedInts
+    sizeof(T) > sizeof(S) || continue
+    @eval @overlay $T(x::$S) = Intrinsics.exti(x, $T, Signedness.Unsigned)
+end
+
 # Bool to integer (zero-extend: false→0, true→1)
 for T in (SignedInts..., UnsignedInts...)
     @eval @overlay $T(x::Bool) = Intrinsics.exti(x, $T, Signedness.Unsigned)
 end
 
-# Integer extension/truncation (via rem) - T and S both used in body
-@overlay Base.rem(x::T, ::Type{S}) where {T <: Signed, S <: Signed} =
-    sizeof(S) > sizeof(T) ? Intrinsics.exti(x, S, Signedness.Signed) :
-    sizeof(S) < sizeof(T) ? Intrinsics.trunci(x, S) : x
-
-@overlay Base.rem(x::T, ::Type{S}) where {T <: Unsigned, S <: Unsigned} =
-    sizeof(S) > sizeof(T) ? Intrinsics.exti(x, S, Signedness.Unsigned) :
-    sizeof(S) < sizeof(T) ? Intrinsics.trunci(x, S) : x
+# Integer extension/truncation (via rem). Tile IR integers are signless: a
+# wider target extends by the source's signedness, a narrower one truncates,
+# and one of equal width keeps the bits.
+@overlay Base.rem(x::T, ::Type{S}) where {T <: ScalarInt, S <: ScalarInt} =
+    S === T ? x :
+    sizeof(S) > sizeof(T) ? Intrinsics.exti(x, S, T <: Signed ? Signedness.Signed : Signedness.Unsigned) :
+    sizeof(S) < sizeof(T) ? Intrinsics.trunci(x, S) : Intrinsics.bitcast(x, S)
 
 # Float to float
 for T in Floats, S in Floats

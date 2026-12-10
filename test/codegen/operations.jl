@@ -1553,13 +1553,55 @@ end
         end
     end
 
-    # TODO: exti - sign/zero extend integer
     # TODO: ftoi - float to integer
     # TODO: itof - integer to float
     # TODO: int_to_ptr - integer to pointer
     # TODO: ptr_to_int - pointer to integer
     # TODO: ptr_to_ptr - pointer cast
-    # TODO: trunci - truncate integer
+
+    @testset "exti and trunci between signednesses" begin
+        # Widening extends by the source's signedness, whatever the target's.
+        @test @filecheck begin
+            @check_label "entry"
+            code_tiled(Tuple{ct.TileArray{UInt8,1,Int32,spec1d}, ct.TileArray{Int64,1,Int32,spec1d}}) do a, b
+                tile = ct.load(a, 1, (16,))
+                @check "exti {{.*}} unsigned : tile<16xi8> -> tile<16xi64>"
+                ct.store(b, 1, Int64.(tile))
+                return
+            end
+        end
+        @test @filecheck begin
+            @check_label "entry"
+            code_tiled(Tuple{ct.TileArray{Int8,1,Int32,spec1d}, ct.TileArray{UInt32,1,Int32,spec1d}}) do a, b
+                tile = ct.load(a, 1, (16,))
+                @check "exti {{.*}} signed : tile<16xi8> -> tile<16xi32>"
+                ct.store(b, 1, tile .% UInt32)
+                return
+            end
+        end
+
+        @test @filecheck begin
+            @check_label "entry"
+            code_tiled(Tuple{ct.TileArray{Int16,1,Int32,spec1d}, ct.TileArray{UInt8,1,Int32,spec1d}}) do a, b
+                tile = ct.load(a, 1, (16,))
+                @check "trunci {{.*}} : tile<16xi16> -> tile<16xi8>"
+                ct.store(b, 1, tile .% UInt8)
+                return
+            end
+        end
+
+        # Equal widths share a signless Tile IR type, so nothing is emitted.
+        @test @filecheck begin
+            @check_label "entry"
+            @check_not "exti"
+            @check_not "trunci"
+            @check_not "bitcast"
+            code_tiled(Tuple{ct.TileArray{Int32,1,Int32,spec1d}, ct.TileArray{UInt32,1,Int32,spec1d}}) do a, b
+                ct.store(b, 1, ct.load(a, 1, (16,)) .% UInt32)
+                return
+            end
+        end
+    end
 
     @testset "ftof" begin
         # Float32 -> Float16
