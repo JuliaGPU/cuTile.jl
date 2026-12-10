@@ -97,6 +97,13 @@ end
 # Returns nothing when no override applies (fallback).
 efunc(@nospecialize(f), effects::CC.Effects) = nothing
 
+# The exception type of an intrinsic call. An intrinsic's placeholder body cannot
+# throw, so inference finds `Union{}`; one whose `efunc` declares that it may
+# throw needs a wider type, or inference treats its callers as `nothrow` again
+# and drops a call whose result is unused.
+intrinsic_exct(@nospecialize(exct), effects::CC.Effects) =
+    effects.nothrow || exct !== Union{} ? exct : Any
+
 # Predicate for functions defined in the Intrinsics module.
 # These get NoCallInfo() so they stay as Expr(:call) rather than Expr(:invoke).
 isintrinsic(@nospecialize(f)) = isa(f, Function) && parentmodule(f) === Intrinsics
@@ -198,9 +205,10 @@ end
         rt = t.rt_override !== nothing ? t.rt_override : cm.rt
         efunc_override = t.is_intr ? efunc(t.f, cm.effects) : nothing
         effects = efunc_override !== nothing ? efunc_override : cm.effects
+        exct = t.is_intr ? intrinsic_exct(cm.exct, effects) : cm.exct
         info = t.is_intr ? CC.NoCallInfo() : cm.info
         info = sp !== nothing ? SubprogramCallInfo(info, sp.info) : info
-        t.wrapped[] = CC.CallMeta(rt, cm.exct, effects, info, cm.refinements)
+        t.wrapped[] = CC.CallMeta(rt, exct, effects, info, cm.refinements)
         return true
     end
 end
@@ -259,9 +267,10 @@ else   # 1.11: synchronous, edges auto-tracked via stmt_edges
         rt = rt_override !== nothing ? rt_override : result.rt
         efunc_override = is_intr ? efunc(f, result.effects) : nothing
         effects = efunc_override !== nothing ? efunc_override : result.effects
+        exct = is_intr ? intrinsic_exct(result.exct, effects) : result.exct
         info = is_intr ? CC.NoCallInfo() : result.info
         if is_intr || rt_override !== nothing
-            return CC.CallMeta(rt, result.exct, effects, info)
+            return CC.CallMeta(rt, exct, effects, info)
         end
         return result
     end

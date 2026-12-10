@@ -864,6 +864,22 @@ signed_or_int32(x::Int32) = x == 77 ? throw(ArgumentError("Int32 method")) : x
             end
         end
 
+        @testset "assertion in a foldable helper whose result is unused" begin
+            # `:foldable` asserts that a function has no side effects, not that
+            # it cannot throw, so the call must keep its assertion.
+            @test @filecheck begin
+                @check "assert {{.*}}x must be positive"
+                code_tiled(Tuple{Int32}) do x
+                    Base.@assume_effects :foldable function positive(y)
+                        ct.@assert y > Int32(0) "x must be positive"
+                        return y
+                    end
+                    positive(x)
+                    return
+                end
+            end
+        end
+
         @testset "runtime-dependent message falls back to the exception type" begin
             @test @filecheck begin
                 @check "assert {{.*}}ArgumentError was thrown"
