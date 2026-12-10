@@ -361,8 +361,61 @@ end
  Subprogram compilation
 =============================================================================#
 
+# Tile IR allows only operations without memory effects in the body of a
+# `reduce` or `scan`, so its verifier rejects an assertion (which is also what a
+# throw lowers to), a print or a memory access in a combiner. Describe such a
+# statement for the diagnostic, or return `nothing`.
+function region_side_effect(sci::StructuredIRCode, block::Block, @nospecialize(stmt))
+    stmt isa ThrowNode && return "a throw ($(stmt.message))"
+    call = resolve_call(block, stmt)
+    call === nothing && return nothing
+    func, args = call
+    if func === Intrinsics.assert
+        # Codegen drops an assertion that holds trivially.
+        IRStructurizer.const_value(sci, args[1]) === Some(true) && return nothing
+        message = IRStructurizer.const_value(sci, args[2])
+        return message === nothing ? "an assertion" : "an assertion ($(repr(something(message))))"
+    elseif func === Intrinsics.print_tko
+        return "printing"
+    elseif classify_memory_op(func) !== MEM_NONE
+        return "`$func`"
+    end
+    return nothing
+end
+
 """
-    emit_subprogram!(ctx, func, arg_types, block_args, block_type_ids; fpmode) -> Vector{Value}
+    check_region_body!(ctx, sci, op) -> Bool
+
+Record a diagnostic for every statement of the subprogram `sci` that Tile IR
+does not allow in the body of the region operation `op` (`"reduction"` or
+`"scan"`), with the stack of the statement compiling the subprogram as its outer
+frames. Returns whether there were any.
+"""
+function check_region_body!(ctx::CGCtx, sci::StructuredIRCode, op::String)
+    outer = source_location(ctx.sci, ctx.current_ssa_idx)
+    found = false
+    for block in eachblock(sci), inst in instructions(block)
+        stmt = inst[:stmt]
+        if stmt isa Union{ForOp, WhileOp, LoopOp}
+            # The verifier also rejects a loop with a pure body: its
+            # `continue` and `break` terminators don't implement the
+            # memory-effect interface, so it can't prove the loop effect-free.
+            msg = "a loop is not supported in the combiner of a $op: Tile IR " *
+                  "does not allow loops there"
+        else
+            what = region_side_effect(sci, block, stmt)
+            what === nothing && continue
+            msg = "$what is not supported in the combiner of a $op: Tile IR allows " *
+                  "only operations without side effects there"
+        end
+        push!(ctx.errors, CodegenError(msg, [outer; source_location(sci, inst.ssa_idx)]))
+        found = true
+    end
+    return found
+end
+
+"""
+    emit_subprogram!(ctx, func, arg_types, block_args, block_type_ids; op, fpmode) -> Vector{Value}
 
 Compile a Julia function into the current region body. Resolves `func` via the cuTile
 pipeline (inference → StructuredIRCode → passes), creates a sub-context,
@@ -373,6 +426,8 @@ the yielded result values.
 - `arg_types`: Julia types for each block arg (e.g., `[Tile{Float32, Tuple{}}]` repeated)
 - `block_args`: IR `Value`s from the enclosing region (e.g., `[acc, elem]`)
 - `block_type_ids`: `TypeId`s corresponding to each block arg
+- `op`: the region operation the function is the body of (`"reduction"` or
+  `"scan"`), for diagnostics
 - `fpmode`: the `FPMode` of the operation the function is compiled for, which
   the function's own `@fpmode` scopes refine
 
@@ -380,7 +435,7 @@ A `YieldOp` is emitted with the return value(s).
 """
 function emit_subprogram!(ctx::CGCtx, func, arg_types::Vector,
                           block_args::Vector{Value}, block_type_ids::Vector{TypeId};
-                          fpmode::FPMode)
+                          op::String, fpmode::FPMode)
     F = typeof(func)
     if !is_ghost_type(F)
         throw(IRError("emit_subprogram!: function argument $(F) (sizeof=$(sizeof(F))) is not " *
@@ -406,6 +461,10 @@ function emit_subprogram!(ctx::CGCtx, func, arg_types::Vector,
     catch e
         e isa CodegenErrors || rethrow()
         append!(ctx.errors, e.errors)
+        ctx.touched_poison = true
+        throw(IRError("subprogram failed to compile"))
+    end
+    if check_region_body!(ctx, sci, op)
         ctx.touched_poison = true
         throw(IRError("subprogram failed to compile"))
     end
