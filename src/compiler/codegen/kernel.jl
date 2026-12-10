@@ -395,10 +395,19 @@ function check_region_body!(ctx::CGCtx, sci::StructuredIRCode, op::String)
     outer = source_location(ctx.sci, ctx.current_ssa_idx)
     found = false
     for block in eachblock(sci), inst in instructions(block)
-        what = region_side_effect(sci, block, inst[:stmt])
-        what === nothing && continue
-        msg = "$what is not supported in the combiner of a $op: Tile IR allows " *
-              "only operations without side effects there"
+        stmt = inst[:stmt]
+        if stmt isa Union{ForOp, WhileOp, LoopOp}
+            # The verifier also rejects a loop with a pure body: its
+            # `continue` and `break` terminators don't implement the
+            # memory-effect interface, so it can't prove the loop effect-free.
+            msg = "a loop is not supported in the combiner of a $op: Tile IR " *
+                  "does not allow loops there"
+        else
+            what = region_side_effect(sci, block, stmt)
+            what === nothing && continue
+            msg = "$what is not supported in the combiner of a $op: Tile IR allows " *
+                  "only operations without side effects there"
+        end
         push!(ctx.errors, CodegenError(msg, [outer; source_location(sci, inst.ssa_idx)]))
         found = true
     end

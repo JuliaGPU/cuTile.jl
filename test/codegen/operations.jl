@@ -120,6 +120,18 @@ spec4d = ct.ArraySpec{4}(16, true)
             ct.store(a, ct.bid(1), r)
             return
         end
+        @test_throws "a loop is not supported in the combiner of a scan" code_tiled(
+            Tuple{ct.TileArray{Float32,1,Int32,spec1d}}) do a
+            tile = ct.load(a, ct.bid(1), (16,))
+            r = accumulate(tile; dims=1, init=0.0f0) do acc, elem
+                while elem > 1.0f0
+                    elem *= 0.5f0
+                end
+                acc + elem
+            end
+            ct.store(a, ct.bid(1), r)
+            return
+        end
     end
     # TODO: unpack - unpack tiles
 
@@ -1175,6 +1187,38 @@ spec4d = ct.ArraySpec{4}(16, true)
             tile = ct.load(a, ct.bid(1), (4, 16))
             r = reduce(tile; dims=2, init=0.0f0) do acc, elem
                 println(elem)
+                acc + elem
+            end
+            ct.store(a, ct.bid(1), r)
+            return
+        end
+        # Its verifier rejects a loop there too, even one without side effects,
+        # but accepts a branch.
+        @test @filecheck begin
+            @check_label "entry"
+            code_tiled(Tuple{ct.TileArray{Float32,2,Int32,spec2d}}) do a
+                tile = ct.load(a, ct.bid(1), (4, 16))
+                @check "reduce"
+                @check "= if"
+                r = reduce(tile; dims=2, init=0.0f0) do acc, elem
+                    if elem > acc
+                        y = acc * 2.0f0 + elem
+                    else
+                        y = acc - elem * 3.0f0
+                    end
+                    y
+                end
+                ct.store(a, ct.bid(1), r)
+                return
+            end
+        end
+        @test_throws "a loop is not supported in the combiner of a reduction" code_tiled(
+            Tuple{ct.TileArray{Float32,2,Int32,spec2d}}) do a
+            tile = ct.load(a, ct.bid(1), (4, 16))
+            r = reduce(tile; dims=2, init=0.0f0) do acc, elem
+                for _ in 1:4
+                    elem *= 0.5f0
+                end
                 acc + elem
             end
             ct.store(a, ct.bid(1), r)
