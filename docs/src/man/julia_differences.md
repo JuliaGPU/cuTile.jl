@@ -25,26 +25,28 @@ Loops whose trip count depends on the element's value are not supported.
 
 ## Unchecked conversions are explicit
 
-Integer conversions check their values as in Julia: `T(x)`, `convert(T, x)` and
-storing a tile into an array of another integer type keep the value or report
-an `InexactError`, like any other exception (see above). `Int8(Int16(300))` and
-`UInt32(Int8(-1))` fail.
+Conversions to an integer type check their values as in Julia: `T(x)`,
+`convert(T, x)` and storing a tile into an array of another element type keep
+the value or report an `InexactError`. `Int8(Int16(300))`, `UInt32(Int8(-1))`,
+`Int32(3.5f0)` and `Int32(NaN32)` fail. `trunc(Int32, x)` and
+`round(Int32, x, RoundToZero)` fail only when the truncated value is out of
+range. Like other exceptions (see above), a failed check is a device-side
+assertion: it prints `InexactError` with the failing positions, and the launch
+fails. A conversion of a constant that always runs and does not fit fails
+compilation instead.
 
-`x % T` is the unchecked form: it keeps the low bits of `x`, as in Julia, and
-`reinterpret(T, x)` keeps the bits of a value of the same width. A check costs a
-few comparisons and an assertion per element. That is nothing for a constant,
-which Julia converts at compile time, and little in a kernel limited by memory
-bandwidth, but an assertion inside a compute-bound loop can dominate it:
-converting an `Int64` tile to `Int32` once per iteration of a loop ran 6–8× slower
-with the check than with `% Int32` on an RTX 5080. Where a value is known to
-fit, write `x % T`.
-
-
-## Some operations are non-throwing
-
-Float-to-integer conversions such as `Int32(x)`, `trunc(Int32, x)`, and
-`round(Int32, x, RoundToZero)` truncate toward zero rather than throwing
-`InexactError`. They behave like Julia's explicit `unsafe_trunc` primitive.
+The unchecked forms are explicit, as in Julia: `x % T` keeps the low bits of an
+integer, `unsafe_trunc(T, x)` truncates a float toward zero with an unspecified
+result out of range, and `reinterpret(T, x)` keeps the bits of a value of the
+same width. A check costs a few comparisons and an assertion per element. On an
+RTX 5080, that cost nothing for a constant that fits, which Julia converts at
+compile time, or for a kernel converting a 2^26-element `Int64` array to
+`Int32`, which is limited by memory bandwidth. Inside a compute-bound loop it
+can dominate: converting an `Int64` tile to `Int32` once per iteration of a loop
+ran 6–8× slower with the check than with `% Int32`. Where a value is known to
+fit, use the unchecked form. Tile IR does not allow an assertion in the function
+combining the elements of a `reduce` or `accumulate`, so convert before the
+reduction, or use the unchecked form there.
 
 
 ## Scalars in a broadcast take the tile's element type

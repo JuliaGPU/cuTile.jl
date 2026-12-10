@@ -121,28 +121,61 @@ for F in Floats
     end
 end
 
-# Float to integer (round with RoundToZero)
-for F in Floats, I in (SignedInts..., UnsignedInts...)
-    @eval @overlay function Base.round(::Type{$I}, x::$F, ::Base.Rounding.RoundingMode{:ToZero})
-        # TODO: assert that x is within bounds etc
-        unsafe_trunc($I, x)
+# Float to integer. As in Julia, `I(x)` requires an integer within the range of
+# `I`, `trunc(I, x)` (and `round(I, x, RoundToZero)`) a value that truncates
+# into it, and both report an `InexactError` otherwise; `unsafe_trunc` does not
+# check. The bounds are Base's (base/float.jl): `typemin(I) - 1` is exact in
+# `F` when `I` is unsigned or narrower than `F`; otherwise no float lies
+# strictly between it and `typemin(I)`, and `typemax(I)` rounds up to the
+# exclusive bound `typemax(I) + 1`.
+"""
+    truncates_into(I, x) -> Bool
+
+Whether Julia's `trunc(I, x)` returns rather than throwing an `InexactError`.
+Conversions in a kernel assert this before truncating.
+"""
+function truncates_into end
+
+for F in (Float32, Float64), I in (SignedInts..., UnsignedInts...)
+    if I <: Unsigned || sizeof(I) < sizeof(F)
+        trunc_lo = :($(F(typemin(I)) - one(F)) < x)
+        hi = F(typemax(I)) + one(F)
+    else
+        trunc_lo = :($(F(typemin(I))) <= x)
+        hi = F(typemax(I))
     end
+    @eval converts_exactly(::Type{$I}, x::$F) =
+        ($(F(typemin(I))) <= x) & (x < $hi) & (floor(x) == x)
+    @eval truncates_into(::Type{$I}, x::$F) = $trunc_lo & (x < $hi)
+end
+# Every value of a narrower float is a `Float32` value.
+for F in (Float16, BFloat16, TFloat32)
+    @eval converts_exactly(::Type{I}, x::$F) where {I <: ScalarInt} =
+        converts_exactly(I, Float32(x))
+    @eval truncates_into(::Type{I}, x::$F) where {I <: ScalarInt} =
+        truncates_into(I, Float32(x))
 end
 
-# Float to integer (direct constructor)
-for F in Floats
-    for I in SignedInts
-        @eval @overlay function $I(x::$F)
-            # TODO: assert that x is within bounds etc
-            unsafe_trunc($I, x)
-        end
+# Execution can continue past a failed assertion, and `ftoi` of a value it
+# cannot represent is undefined, so a value that fails the check converts zero.
+for F in Floats, I in (SignedInts..., UnsignedInts...)
+    y = F in (Float32, Float64) ? :x : :(Float32(x))
+    @eval @overlay function $I(x::$F)
+        y = $y
+        exact = converts_exactly($I, y)
+        Intrinsics.assert(exact, $("InexactError: $I(::$(nameof(F)))"))
+        unsafe_trunc($I, ifelse(exact, y, zero(y)))
     end
-    for I in UnsignedInts
-        @eval @overlay function $I(x::$F)
-            # TODO: assert that x is within bounds etc
-            unsafe_trunc($I, x)
-        end
+    @eval @overlay function Base.round(::Type{$I}, x::$F, ::Base.Rounding.RoundingMode{:ToZero})
+        y = $y
+        into = truncates_into($I, y)
+        Intrinsics.assert(into, $("InexactError: trunc($I, ::$(nameof(F)))"))
+        unsafe_trunc($I, ifelse(into, y, zero(y)))
     end
+end
+# BFloat16s defines `trunc` itself rather than through `round`.
+for I in (SignedInts..., UnsignedInts...)
+    @eval @overlay Base.trunc(::Type{$I}, x::BFloat16) = round($I, x, RoundToZero)
 end
 
 

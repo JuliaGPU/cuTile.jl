@@ -1641,7 +1641,6 @@ end
         end
     end
 
-    # TODO: ftoi - float to integer
     # TODO: itof - integer to float
     # TODO: int_to_ptr - integer to pointer
     # TODO: ptr_to_int - pointer to integer
@@ -1744,6 +1743,47 @@ end
             @check "assert {{.*}}\"InexactError: Int32(::Int64)\""
             code_tiled(Tuple{Int64}) do x
                 Int32(x)
+                return
+            end
+        end
+    end
+
+    @testset "checked float to integer conversion" begin
+        # The constructor requires an integer within range.
+        @test @filecheck begin
+            @check_label "entry"
+            @check "cmpf"
+            @check "cmpf"
+            @check "floor"
+            @check "cmpf"
+            @check "assert {{.*}}\"InexactError: Int32(::Float32)\""
+            @check "[[X:%[^ ]+]] = select"
+            @check "ftoi [[X]]"
+            code_tiled(Tuple{ct.TileArray{Float32,1,Int32,spec1d}, ct.TileArray{Int32,1,Int32,spec1d}}) do a, b
+                ct.store(b, 1, Int32.(ct.load(a, 1, (16,))))
+                return
+            end
+        end
+
+        # `trunc` only requires a value within range.
+        @test @filecheck begin
+            @check_label "entry"
+            @check_not "floor"
+            @check "assert {{.*}}\"InexactError: trunc(Int32, ::Float32)\""
+            @check "[[X:%[^ ]+]] = select"
+            @check "ftoi [[X]]"
+            code_tiled(Tuple{ct.TileArray{Float32,1,Int32,spec1d}, ct.TileArray{Int32,1,Int32,spec1d}}) do a, b
+                ct.store(b, 1, trunc.(Int32, ct.load(a, 1, (16,))))
+                return
+            end
+        end
+
+        # `unsafe_trunc` checks nothing.
+        @test @filecheck begin
+            @check_label "entry"
+            @check_not "assert"
+            code_tiled(Tuple{ct.TileArray{Float32,1,Int32,spec1d}, ct.TileArray{Int32,1,Int32,spec1d}}) do a, b
+                ct.store(b, 1, unsafe_trunc.(Int32, ct.load(a, 1, (16,))))
                 return
             end
         end
@@ -2261,10 +2301,14 @@ end
                 tile = ct.load(a, ct.bid(1), (16,))
                 @check "[[X:%.+]], {{.*}} = load_view_tko"
                 @check "[[F:%.+]] = floor [[X]]"
-                @check "ftoi [[F]]"
+                @check "assert"
+                @check "[[FI:%[^ ]+]] = select {{.*}}, [[F]], "
+                @check "ftoi [[FI]]"
                 Base.donotdelete(floor.(Int32, tile))
                 @check "[[C:%.+]] = ceil [[X]]"
-                @check "ftoi [[C]]"
+                @check "assert"
+                @check "[[CI:%[^ ]+]] = select {{.*}}, [[C]], "
+                @check "ftoi [[CI]]"
                 Base.donotdelete(ceil.(Int32, tile))
                 return
             end
