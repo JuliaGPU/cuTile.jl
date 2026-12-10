@@ -41,32 +41,35 @@ const SignedInts = (Int8, Int16, Int32, Int64)
 const UnsignedInts = (UInt8, UInt16, UInt32, UInt64)
 const Floats = (Float16, BFloat16, Float32, TFloat32, Float64)
 
-# Integer to integer (specific type pairs for promotion/truncation)
-for T in SignedInts, S in SignedInts
-    T === S && continue
-    if sizeof(T) > sizeof(S)
-        @eval @overlay $T(x::$S) = Intrinsics.exti(x, $T, Signedness.Signed)
-    else
-        @eval @overlay $T(x::$S) = Intrinsics.trunci(x, $T)
-    end
-end
+"""
+    converts_exactly(T, x) -> Bool
 
-for T in UnsignedInts, S in UnsignedInts
-    T === S && continue
-    if sizeof(T) > sizeof(S)
-        @eval @overlay $T(x::$S) = Intrinsics.exti(x, $T, Signedness.Unsigned)
-    else
-        @eval @overlay $T(x::$S) = Intrinsics.trunci(x, $T)
-    end
-end
+Whether Julia's `T(x)` keeps the value of `x` rather than throwing an
+`InexactError`. Conversions in a kernel assert this before converting.
+"""
+function converts_exactly end
 
-# An unsigned source fits every wider signed type, so Julia's constructor cannot
-# throw for these. The other mixed-signedness constructors check for an
-# `InexactError` (`UInt8(Int8(-1))`), so a wrapping overlay for them would not be
-# consistent with Base; use `x % T` to wrap.
-for T in SignedInts, S in UnsignedInts
-    sizeof(T) > sizeof(S) || continue
-    @eval @overlay $T(x::$S) = Intrinsics.exti(x, $T, Signedness.Unsigned)
+# Integer to integer. As in Julia, a conversion keeps the value or reports an
+# `InexactError`; `x % T` is the wrapping form. The check compares `x` against
+# the bounds of `T` that the source type can exceed, so a lossless pair needs
+# none, and an equal-width change of signedness tests only the sign.
+for T in (SignedInts..., UnsignedInts...), S in (SignedInts..., UnsignedInts...)
+    T === S && continue
+    lo = max(Int128(typemin(T)), Int128(typemin(S)))
+    hi = min(Int128(typemax(T)), Int128(typemax(S)))
+    checks = Expr[]
+    lo > typemin(S) && push!(checks, :(x >= $(S(lo))))
+    hi < typemax(S) && push!(checks, :(x <= $(S(hi))))
+    if isempty(checks)
+        @eval converts_exactly(::Type{$T}, x::$S) = true
+        @eval @overlay $T(x::$S) = x % $T
+    else
+        @eval converts_exactly(::Type{$T}, x::$S) = $(foldl((a, b) -> :($a & $b), checks))
+        @eval @overlay function $T(x::$S)
+            Intrinsics.assert(converts_exactly($T, x), $("InexactError: $T(::$S)"))
+            x % $T
+        end
+    end
 end
 
 # Bool to integer (zero-extend: false→0, true→1)

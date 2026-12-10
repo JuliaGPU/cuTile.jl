@@ -1691,6 +1691,64 @@ end
         end
     end
 
+    @testset "checked integer conversion" begin
+        # A narrowing conversion asserts that the value lies within the target's
+        # range before truncating.
+        @test @filecheck begin
+            @check_label "entry"
+            @check "cmpi less_than_or_equal {{.*}} signed"
+            @check "cmpi less_than_or_equal {{.*}} signed"
+            @check "andi"
+            @check "assert {{.*}}\"InexactError: Int8(::Int16)\""
+            @check "trunci {{.*}} : tile<16xi16> -> tile<16xi8>"
+            code_tiled(Tuple{ct.TileArray{Int16,1,Int32,spec1d}, ct.TileArray{Int8,1,Int32,spec1d}}) do a, b
+                ct.store(b, 1, Int8.(ct.load(a, 1, (16,))))
+                return
+            end
+        end
+
+        # An equal-width change of signedness only tests the sign.
+        @test @filecheck begin
+            @check_label "entry"
+            @check "cmpi less_than_or_equal {{.*}} unsigned"
+            @check_not "andi"
+            @check "assert {{.*}}\"InexactError: Int32(::UInt32)\""
+            @check_not "trunci"
+            code_tiled(Tuple{ct.TileArray{UInt32,1,Int32,spec1d}, ct.TileArray{Int32,1,Int32,spec1d}}) do a, b
+                ct.store(b, 1, ct.load(a, 1, (16,)))
+                return
+            end
+        end
+
+        # A lossless conversion and the wrapping `%` check nothing.
+        @test @filecheck begin
+            @check_label "entry"
+            @check_not "assert"
+            code_tiled(Tuple{ct.TileArray{Int16,1,Int32,spec1d}, ct.TileArray{Int64,1,Int32,spec1d}}) do a, b
+                ct.store(b, 1, Int64.(ct.load(a, 1, (16,))))
+                return
+            end
+        end
+        @test @filecheck begin
+            @check_label "entry"
+            @check_not "assert"
+            code_tiled(Tuple{ct.TileArray{Int16,1,Int32,spec1d}, ct.TileArray{Int8,1,Int32,spec1d}}) do a, b
+                ct.store(b, 1, ct.load(a, 1, (16,)) .% Int8)
+                return
+            end
+        end
+
+        # The check stays when the conversion's result is unused.
+        @test @filecheck begin
+            @check_label "entry"
+            @check "assert {{.*}}\"InexactError: Int32(::Int64)\""
+            code_tiled(Tuple{Int64}) do x
+                Int32(x)
+                return
+            end
+        end
+    end
+
     @testset "ftof" begin
         # Float32 -> Float16
         @test @filecheck begin

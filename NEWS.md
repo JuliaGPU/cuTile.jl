@@ -8,6 +8,15 @@ releases](https://github.com/JuliaGPU/cuTile.jl/releases).
 
 ## v1.3 (unreleased)
 
+*Breaking changes*:
+
+- Integer conversions in kernels behave as in Julia: `T(x)`, `convert(T, x)`
+  and storing a tile into an array of another integer type keep the value or
+  report an `InexactError` as a device-side assertion. Before, a narrowing
+  conversion such as `Int8(x)` wrapped. Write `x % T` to wrap. The check is free
+  for constants and costs little in memory-bound kernels, but in a compute-bound
+  loop prefer `x % T` where the value is known to fit.
+
 *Minor changes*:
 
 - Launching a kernel costs less host time: a launch with two array arguments
