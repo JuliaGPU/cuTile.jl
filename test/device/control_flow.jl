@@ -278,6 +278,27 @@ end
     @test all(Array(out) .≈ 2.0f0)
 end
 
+@testset "for loop whose body only overwrites a variable" begin
+    # The overwritten `s + pid` is dead, which leaves the loop with nothing to
+    # do; removing it must not leave behind a use of its bounds.
+    function overwrite_kernel(out::ct.TileArray{Int32,1}, n::Int32)
+        pid = ct.bid(1)
+        s = Int32(0)
+        for i in Int32(1):n
+            s = s + pid
+            s = pid
+        end
+        out[pid] = s + pid
+        return
+    end
+
+    for n in Int32.((0, 3))
+        out = CUDA.zeros(Int32, 4)
+        @cuda backend=cuTile blocks=4 overwrite_kernel(out, n)
+        @test Array(out) == (n > 0 ? 2 : 1) .* (1:4)
+    end
+end
+
 @testset "tuple argument consumed by two loops" begin
     # Two sweeps over the same array passed inside a tuple; the second loop
     # used to reference an AssumeOp emitted inside the first loop's body.

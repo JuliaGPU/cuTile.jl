@@ -43,28 +43,13 @@ Check if `x` is a trackable value in the dependency graph.
 is_trackable_value(@nospecialize(x)) = x isa SSAValue || x isa BlockArgument || x isa Argument
 
 """
-    get_stmt_operands(s) -> Vector{Any}
+    get_stmt_operands(block, s) -> Vector{Any}
 
-Extract operand values from a statement (Expr, JoinTokensNode, TokenResultNode, etc.).
-Only returns values that are trackable in the dependency graph.
+The trackable values a statement reads. Alias statements (a bare `SSAValue`,
+`Argument` or `PiNode`) read the value they forward.
 """
-function get_stmt_operands(@nospecialize(s))
-    result = Any[]
-    if s isa Expr
-        start = s.head === :invoke ? 3 : 2
-        for i in start:length(s.args)
-            is_trackable_value(s.args[i]) && push!(result, s.args[i])
-        end
-    elseif s isa JoinTokensNode
-        for t in s.tokens
-            is_trackable_value(t) && push!(result, t)
-        end
-    elseif s isa TokenResultNode
-        push!(result, SSAValue(s.mem_op_ssa))
-    end
-    # MakeTokenNode has no operands
-    return result
-end
+get_stmt_operands(block::Block, @nospecialize(s)) =
+    Any[op for op in operands(block, s) if is_trackable_value(op)]
 
 """
     must_keep(inst) -> Bool
@@ -96,6 +81,9 @@ function must_keep(block::Block, @nospecialize(s))
 
     # ReturnNode: always keep
     s isa ReturnNode && return true
+
+    # Alias statements only forward a value
+    (s isa SSAValue || s isa Argument || s isa PiNode) && return false
 
     call = resolve_call(block, s)
     if call !== nothing
@@ -236,14 +224,14 @@ function _build_dataflow_graph!(graph::Dict{Any, Vector{Any}},
         else
             # Regular instruction — skip if already handled by a CF result dep builder
             if !haskey(graph, val)
-                operands = get_stmt_operands(s)
+                operands = get_stmt_operands(block, s)
                 deps = copy(operands)
                 innermost_cf !== nothing && push!(deps, innermost_cf)
                 graph[val] = deps
             end
 
             if must_keep(block, inst)
-                operands = get_stmt_operands(s)
+                operands = get_stmt_operands(block, s)
                 push!(roots, val)
                 for op in operands
                     push!(roots, op)
