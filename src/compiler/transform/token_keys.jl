@@ -17,6 +17,12 @@ end
 # Union type for all token keys
 const TokenKey = Union{AliasTokenKey, AcquireTokenKey}
 
+# The current token of every lane. Ordered, as the pass joins tokens in the
+# order it finds their lanes: the hashes of the keys depend on the identity of
+# cuTile's types, which changes whenever the package is compiled, and the
+# emitted code must not, e.g. for it to identify a tuning record.
+const TokenMap = OrderedDict{TokenKey, Any}
+
 # Helper constructors
 """
     last_op_key(alias_set::AliasSet) -> AliasTokenKey
