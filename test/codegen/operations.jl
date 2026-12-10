@@ -2387,6 +2387,38 @@ end
         end
     end
 
+    @testset "loops in broadcast functions" begin
+        # A carry that takes the element's value is a tile throughout the loop,
+        # its scalar initial value filled to the tile's shape.
+        @test @filecheck begin
+            @check_label "entry"
+            @check "for {{.*}} iter_values({{.*}}) -> (tile<16xi32>)"
+            @check "addi {{.*}} : tile<16xi32>"
+            @check "continue {{.*}} : tile<16xi32>"
+            code_tiled(Tuple{ct.TileArray{Int32,1,Int32,spec1d}}) do a
+                tile = ct.load(a, 1, (16,))
+                ct.store(a, 1, map(v -> (s = Int32(0); for i in Int32(1):Int32(3); s += v; end; s), tile))
+                return
+            end
+        end
+
+        # A loop whose trip count depends on the element's value is reported,
+        # not passed to tileiras.
+        @test_throws "Cannot loop on a per-element condition" code_tiled(
+                Tuple{ct.TileArray{Int32,1,Int32,spec1d}}) do a
+            tile = ct.load(a, 1, (16,))
+            ct.store(a, 1, map(v -> (s = v; while s * s < Int32(20); s += Int32(1); end; s), tile))
+            return
+        end
+        @test_throws "Cannot loop over per-element bounds" code_tiled(
+                Tuple{ct.TileArray{Int32,1,Int32,spec1d}}) do a
+            pid = ct.bid(1)
+            tile = ct.load(a, 1, (16,))
+            ct.store(a, 1, map(v -> (s = v; while s < Int32(20); s += pid; end; s), tile))
+            return
+        end
+    end
+
     @testset "log1p and expm1 divide approximately" begin
         # Their quotients only correct larger terms; IEEE division would check
         # its range and call a slow path for every element.

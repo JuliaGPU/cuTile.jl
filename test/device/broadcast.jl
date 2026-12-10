@@ -1000,6 +1000,75 @@ end
     @test O[:, 5:8] == piecewise.(X)
 end
 
+@testset "scalar functions with loops" begin
+    # A loop whose trip count is the same for all elements runs once for the
+    # whole tile, its carries holding a value per element.
+    acc(v) = (s = Int32(0); for i in Int32(1):Int32(3); s += v; end; s)
+    from_value(v) = (s = v; for i in Int32(1):Int32(3); s += v; end; s)
+    dynamic(v, n) = (s = Int32(0); for i in Int32(1):n; s += v; end; s)
+    uniform_while(v, n) = (s = Int32(0); k = Int32(1); while k * k <= n; s += v; k += Int32(1); end; s)
+    early_exit(v, n) = (s = Int32(1); for i in Int32(1):Int32(10); i > n && break; s = s * Int32(2) + v; end; s)
+    reset(v, n) = (s = Int32(0); for i in Int32(1):Int32(3); s = n > i ? s + Int32(1) : Int32(0); s += v; end; s)
+    nested(v, n) = (s = Int32(0); for i in Int32(1):Int32(2); u = s; for j in Int32(1):n; u += v; end; s = u + Int32(1); end; s)
+    # `b` is a 0-d tile; `s + b` takes the shape of `s` once `s` has one.
+    with_0d(v, b) = (s = Int32(0); for i in Int32(1):Int32(3); s = (s + b) + v; end; s)
+
+    function loop_kernel(out::ct.TileArray{Int32,2}, x::ct.TileArray{Int32,1})
+        pid = ct.bid(1)
+        t = ct.load(x, pid, (16,))
+        b = t[1]
+        ct.store(out, (pid, 1), reshape(map(acc, t), (16, 1)))
+        ct.store(out, (pid, 2), reshape(map(from_value, t), (16, 1)))
+        ct.store(out, (pid, 3), reshape(map(v -> dynamic(v, pid), t), (16, 1)))
+        ct.store(out, (pid, 4), reshape(map(v -> uniform_while(v, pid), t), (16, 1)))
+        ct.store(out, (pid, 5), reshape(map(v -> early_exit(v, pid), t), (16, 1)))
+        ct.store(out, (pid, 6), reshape(map(v -> reset(v, pid), t), (16, 1)))
+        ct.store(out, (pid, 7), reshape(map(v -> nested(v, pid), t), (16, 1)))
+        ct.store(out, (pid, 8), reshape(map(v -> with_0d(v, b), t), (16, 1)))
+        return
+    end
+
+    n = 64
+    x = Int32.(1:n)
+    out = CUDA.zeros(Int32, n, 8)
+    @cuda backend=cuTile blocks=cld(n, 16) loop_kernel(out, CuArray(x))
+
+    pids = Int32.(cld.(1:n, 16))
+    firsts = x[16 .* (pids .- 1) .+ 1]
+    O = Array(out)
+    @test O[:, 1] == acc.(x)
+    @test O[:, 2] == from_value.(x)
+    @test O[:, 3] == dynamic.(x, pids)
+    @test O[:, 4] == uniform_while.(x, pids)
+    @test O[:, 5] == early_exit.(x, pids)
+    @test O[:, 6] == reset.(x, pids)
+    @test O[:, 7] == nested.(x, pids)
+    @test O[:, 8] == with_0d.(x, firsts)
+end
+
+@testset "scalar functions with branches on a uniform condition" begin
+    # A condition that is the same for all elements keeps the branch. An arm
+    # whose value uses no tile, constant or computed from the block index,
+    # must still yield a tile of the result's shape.
+    function uniform_branch_kernel(out::ct.TileArray{Int32,2}, x::ct.TileArray{Int32,1})
+        pid = ct.bid(1)
+        t = ct.load(x, pid, (16,))
+        ct.store(out, (pid, 1), reshape(map(v -> pid == 1 ? v + Int32(1) : Int32(7), t), (16, 1)))
+        ct.store(out, (pid, 2), reshape(map(v -> pid != 1 ? pid * Int32(10) : v, t), (16, 1)))
+        return
+    end
+
+    n = 64
+    x = Int32.(1:n)
+    out = CUDA.zeros(Int32, n, 2)
+    @cuda backend=cuTile blocks=cld(n, 16) uniform_branch_kernel(out, CuArray(x))
+
+    pids = cld.(1:n, 16)
+    O = Array(out)
+    @test O[:, 1] == ifelse.(pids .== 1, x .+ Int32(1), Int32(7))
+    @test O[:, 2] == ifelse.(pids .!= 1, Int32.(pids) .* Int32(10), x)
+end
+
 @testset "guarded integer division" begin
     # Both arms run, so the divisions must not see the zero divisors (or
     # typemin / -1) their branches exclude.
