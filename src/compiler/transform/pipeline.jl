@@ -279,6 +279,9 @@ Base.@nospecializeinfer function run_passes!(sci::StructuredIRCode;
                                              @nospecialize(const_argtypes::Union{Vector{Any}, Nothing}=nothing),
                                              fpmode::FPMode=FPMode(),
                                              world::Union{UInt, Nothing}=nothing)
+    # First, so that every later pass sees branches that yield: the token pass
+    # extends the yields, and if-conversion only flattens arms that yield.
+    hoist_returns!(sci.entry)
     lower_throws!(sci; world, const_argtypes)
     resolve_boundscheck!(sci)
     canonicalize!(sci)
