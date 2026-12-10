@@ -14,7 +14,8 @@ public atomic_store_add, atomic_store_max, atomic_store_min,
 # then pass to a single set of intrinsics.
 # ============================================================================
 
-# Scalar index -> 0D pointer tile
+# Scalar index -> 0D pointer tile. No bounds mask covers it, so an index that
+# does not fit in `I` fails its conversion rather than wrapping.
 @inline function _atomic_ptr_and_mask(array::TileArray{T, <:Any, I}, index::Integer;
                                       mask=nothing,
                                       check_bounds::Bool=true) where {T, I}
@@ -29,14 +30,10 @@ end
                                        indices::NTuple{N, Tile{<:Integer}};
                                        mask=nothing,
                                        check_bounds::Bool=true) where {T, N, I}
-    indices_0 = ntuple(Val(N)) do d
-        indices[d] .- one(eltype(indices[d]))
-    end
-
     S = reduce(broadcast_shape, ntuple(d -> size(indices[d]), Val(N)))
 
     array_indices = ntuple(Val(N)) do d
-        convert(Tile{I}, broadcast_to(indices_0[d], S))
+        _array_indices(I, broadcast_to(indices[d], S), check_bounds)
     end
 
     linear_idx = reduce(.+, ntuple(Val(N)) do d

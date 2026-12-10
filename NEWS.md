@@ -56,6 +56,12 @@ releases](https://github.com/JuliaGPU/cuTile.jl/releases).
 - A view whose step is known only at run time, such as `@view a[2:step:n]`,
   compiles: computing its length needed `flipsign`, which had no Tile IR
   lowering ([#415](https://github.com/JuliaGPU/cuTile.jl/pull/415)).
+- `gather`, `scatter`, tile-indexed atomics and gather/scatter views treat an
+  index that lies outside the array's index type, or an `Int8` or `UInt8`
+  index below 1, as out of bounds. Before, it could wrap to an element in
+  range: an `Int64` index past `typemax(Int32)` into an `Int32`-indexed array,
+  or index `UInt8(0)`, which became element 256
+  ([#415](https://github.com/JuliaGPU/cuTile.jl/pull/415)).
 
 
 ## v1.2 (December 2026)

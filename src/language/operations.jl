@@ -685,14 +685,27 @@ end
     load(arr, (index,), shape; kwargs...)
 end
 
-@inline function _gather_scatter_sparse_index(::Type{I}, index::Tile{J}) where
-        {I<:Integer, J<:Integer}
-    convert(Tile{I}, index .- one(J))
-end
+# Convert 1-based indices to 0-based offsets of the array's index type `I`
+# (`Int32` or `Int64`), which holds every in-bounds offset. With a bounds check,
+# an index that does not fit in `I` becomes `typemax(I)` for the check to
+# exclude: subtracting one in a narrower type or wrapping it into `I` could
+# bring it into range, and a checked conversion would fail where an
+# out-of-bounds index is only masked. Without one, the caller promises indices
+# in bounds, which fit.
+@inline _array_indices(::Type{I}, indices::Tile, check_bounds::Bool) where {I} =
+    check_bounds ? _array_index.(I, indices) : (indices .% I) .- one(I)
+@inline _array_index(::Type{I}, i::J) where {I, J <: Integer} =
+    J === I ? i - one(I) : ifelse(converts_exactly(I, i), (i % I) - one(I), typemax(I))
+@inline _array_index(::Type{I}, i::Bool) where {I} = I(i) - one(I)
+
+@inline _gather_scatter_sparse_index(::Type{I}, index::Tile) where {I<:Integer} =
+    _array_indices(I, index, true)
 
 Base.@constprop :aggressive function _gather_scatter_dense_index(
         ::Type{I}, index::AbstractUnitRange{J}) where {I<:Integer, J<:Integer}
     Intrinsics.assert(first(index) >= one(J), "GatherScatterView: dense range start must be ≥ 1")
+    # A start that does not fit in `I` fails its conversion: unlike a sparse
+    # index, it cannot be moved out of bounds without `start + i` overflowing.
     I(first(index)) - one(I)
 end
 # `:` starts at element 1 (0-based 0); its extent comes from the load/store shape.
@@ -1000,8 +1013,7 @@ tile = ct.gather(arr, indices; mask=valid_mask, padding_value=-1.0f0)
                         check_bounds::Bool=true,
                         latency::Union{Int, Nothing}=nothing) where
         {T, I, J <: Integer}
-    indices_0 = indices .- one(J)
-    array_indices = convert(Tile{I}, indices_0)
+    array_indices = _array_indices(I, indices, check_bounds)
     ptr_tile = Intrinsics.offset(Tile(array.ptr), array_indices)
 
     bounds_mask = check_bounds ? _bounds_mask_1d(array_indices, array) : nothing
@@ -1028,15 +1040,9 @@ Indices are 1-indexed. Index tiles are broadcast to a common shape.
                         check_bounds::Bool=true,
                         latency::Union{Int, Nothing}=nothing) where
         {T, I, J0 <: Integer, J1 <: Integer}
-    idx0_0 = indices[1] .- one(J0)
-    idx1_0 = indices[2] .- one(J1)
-
     S = broadcast_shape(size(indices[1]), size(indices[2]))
-    idx0_bc = broadcast_to(idx0_0, S)
-    idx1_bc = broadcast_to(idx1_0, S)
-
-    idx0_array = convert(Tile{I}, idx0_bc)
-    idx1_array = convert(Tile{I}, idx1_bc)
+    idx0_array = _array_indices(I, broadcast_to(indices[1], S), check_bounds)
+    idx1_array = _array_indices(I, broadcast_to(indices[2], S), check_bounds)
 
     stride0_0d = Tile(array.strides[1])
     stride1_0d = Tile(array.strides[2])
@@ -1076,8 +1082,7 @@ ct.scatter(arr, indices, result_tile; mask=valid_mask)
                          latency::Union{Int, Nothing}=nothing) where
         {T, I, J <: Integer, S}
     stored = convert(Tile{T}, tile)
-    indices_0 = indices .- one(J)
-    array_indices = convert(Tile{I}, indices_0)
+    array_indices = _array_indices(I, indices, check_bounds)
     ptr_tile = Intrinsics.offset(Tile(array.ptr), array_indices)
 
     bounds_mask = check_bounds ? _bounds_mask_1d(array_indices, array) : nothing
@@ -1104,18 +1109,12 @@ Indices are 1-indexed. Index tiles and value tile must broadcast to same shape.
         {T, I, J0 <: Integer, J1 <: Integer}
     stored = convert(Tile{T}, tile)
 
-    # Convert to 0-indexed
-    idx0_0 = indices[1] .- one(J0)
-    idx1_0 = indices[2] .- one(J1)
-
     # Broadcast indices to common shape
     S = broadcast_shape(broadcast_shape(size(indices[1]), size(indices[2])), size(stored))
-    idx0_bc = broadcast_to(idx0_0, S)
-    idx1_bc = broadcast_to(idx1_0, S)
     tile_bc = broadcast_to(stored, S)
 
-    idx0_array = convert(Tile{I}, idx0_bc)
-    idx1_array = convert(Tile{I}, idx1_bc)
+    idx0_array = _array_indices(I, broadcast_to(indices[1], S), check_bounds)
+    idx1_array = _array_indices(I, broadcast_to(indices[2], S), check_bounds)
 
     # Get strides and broadcast to tile shape
     stride0_0d = Tile(array.strides[1])
