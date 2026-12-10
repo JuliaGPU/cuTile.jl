@@ -116,7 +116,8 @@ Base.@nospecializeinfer function emit_kernel!(writer::BytecodeWriter, func_buf::
 
     # Run the pass pipeline (normalize, optimize, token ordering, DCE).
     # Returns the dataflow results consumed at consumer codegen sites.
-    ctx.divby_info, ctx.bounds_info = run_passes!(sci; alias_groups, const_argtypes)
+    ctx.divby_info, ctx.bounds_info = run_passes!(sci; alias_groups, const_argtypes,
+                                                         world=ctx.cache.world)
 
     # Wrap each TileArray-derived flat kernel-arg `Value` with the
     # `AssumeOp` chain its `ArraySpec` justifies, *before* any consumer
@@ -401,7 +402,7 @@ function emit_subprogram!(ctx::CGCtx, func, arg_types::Vector,
     # `@fpmode` setting) join the kernel's, and the statement compiling the
     # subprogram is poisoned without a diagnostic of its own.
     sub_divby, sub_bounds = try
-        run_passes!(sci; fpmode)
+        run_passes!(sci; fpmode, world)
     catch e
         e isa CodegenErrors || rethrow()
         append!(ctx.errors, e.errors)

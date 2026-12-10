@@ -162,7 +162,7 @@ without any, no toolchain or device is needed.
 function code_structured(job::TileJob; optimize::Bool=true)
     ir, rettype = invoke_frozen(emit_julia, job)
     code_structured(ir, rettype; optimize, job.config.alias_groups,
-                    const_argtypes=const_argtypes_vector(job))
+                    const_argtypes=const_argtypes_vector(job), job.world)
 end
 function code_structured(@nospecialize(f), @nospecialize(argtypes);
                          world::UInt=Base.get_world_counter(), optimize::Bool=true, kwargs...)
@@ -170,22 +170,25 @@ function code_structured(@nospecialize(f), @nospecialize(argtypes);
     argtypes, const_argtypes = unwrap_argtypes(f, Base.to_tuple_type(argtypes))
     ir, rettype = invoke_frozen(emit_julia, f, argtypes, const_argtypes, world)
     code_structured(ir, rettype; optimize,
-                    const_argtypes=const_argtypes === nothing ? nothing : collect(Any, const_argtypes))
+                    const_argtypes=const_argtypes === nothing ? nothing : collect(Any, const_argtypes),
+                    world)
 end
 function code_structured(ir::CC.IRCode, rettype; optimize::Bool=true,
                          alias_groups::AliasGroups=(),
-                         const_argtypes::Union{Vector{Any}, Nothing}=nothing)
-    sci = invoke_frozen(structurize, ir, rettype, optimize, alias_groups, const_argtypes)
+                         const_argtypes::Union{Vector{Any}, Nothing}=nothing,
+                         world::Union{UInt, Nothing}=nothing)
+    sci = invoke_frozen(structurize, ir, rettype, optimize, alias_groups, const_argtypes, world)
     [sci => rettype]
 end
 
 function structurize(ir::CC.IRCode, @nospecialize(rettype), optimize::Bool,
                      @nospecialize(alias_groups::AliasGroups),
-                     const_argtypes::Union{Vector{Any}, Nothing})
+                     const_argtypes::Union{Vector{Any}, Nothing},
+                     world::Union{UInt, Nothing})
     sci, _, _ = emit_structured(ir, rettype)
     if optimize
         sci = copy(sci)
-        run_passes!(sci; alias_groups, const_argtypes)
+        run_passes!(sci; alias_groups, const_argtypes, world)
     end
     return sci
 end

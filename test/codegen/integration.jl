@@ -100,6 +100,10 @@ struct LateError <: Exception
 end
 Base.showerror(io::IO, err::LateError) = print(io, "LateError: code ", err.code)
 
+@noinline spin(x::Int32) = spin(x)
+signed_or_int32(x::Signed) = x == 77 ? throw(ArgumentError("Signed method")) : x
+signed_or_int32(x::Int32) = x == 77 ? throw(ArgumentError("Int32 method")) : x
+
 @testset "Integration" begin
     @testset "vector add kernel" begin
         spec = ct.ArraySpec{1}(16, true)
@@ -867,6 +871,55 @@ Base.showerror(io::IO, err::LateError) = print(io, "LateError: code ", err.code)
                     x > Int32(0) || throw(ArgumentError("invalid value $x"))
                     return
                 end
+            end
+        end
+
+        # Julia evaluates a call on constant arguments at compile time and, if
+        # it throws, leaves the call typed `Union{}` followed by `unreachable`.
+        @testset "call that throws on constant arguments" begin
+            spec = ct.ArraySpec{1}(16, true)
+            @test_throws "InexactError: trunc(Int8, 300)" code_tiled(
+                    Tuple{ct.TileArray{Int8,1,Int32,spec}, ct.Constant{Int,300}}) do a, c
+                t = ct.load(a, 1, (16,))
+                ct.store(a, 1, map(x -> x + Int8(Int16(c)), t))
+                return
+            end
+
+            # A constant kernel argument.
+            @test_throws "InexactError: Int32(3.5f0)" code_tiled(
+                    Tuple{ct.TileArray{Int32,1,Int32,spec}, ct.Constant{Float32,3.5f0}}) do a, c
+                ct.store(a, 1, ct.load(a, 1, (16,)) .+ Int32(c))
+                return
+            end
+
+            @test @filecheck begin
+                @check "assert {{.*}}OverflowError: 2147483647 + 1 overflowed for type Int32"
+                code_tiled(Tuple{Int32}) do x
+                    if x < Int32(0)
+                        Base.Checked.checked_add(typemax(Int32), Int32(1))
+                    end
+                    return
+                end
+            end
+
+            # A builtin inferred `Union{}`, which can't be evaluated again here
+            # (it takes the unresolved bounds-check flag).
+            @test_throws "getfield(::Tuple{Int32, Int32}, ::Int64" code_tiled(Tuple{Int32}) do x
+                (x, Int32(1))[4]
+                return
+            end
+
+            # `Union{}` also covers calls that don't terminate, or that Julia
+            # didn't evaluate: those remain unsupported.
+            @test_throws "Unsupported function call during Tile IR compilation: spin" code_tiled(
+                    Tuple{Int32}) do x
+                x < Int32(0) && spin(x)
+                return
+            end
+            @test_throws "Unsupported function call during Tile IR compilation: signed_or_int32" code_tiled(
+                    Tuple{Int32}) do x
+                x < Int32(0) && invoke(signed_or_int32, Tuple{Signed}, Int32(77))
+                return
             end
         end
     end
