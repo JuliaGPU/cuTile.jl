@@ -10,7 +10,7 @@
 # token and produces an output token. The chain of tokens defines the
 # happens-before ordering between memory accesses.
 #
-# HOW: The pass maintains a `token_map: Dict{TokenKey, Any}` mapping each
+# HOW: The pass maintains a `token_map::TokenMap` mapping each
 # (alias_set, role) pair to its current token SSA value. Two roles exist per
 # alias set:
 #   - LAST_OP:    token from the most recent load or store (RAW/WAR tracking)
@@ -43,17 +43,18 @@ using Core: SSAValue, Argument
 """
     MemoryEffects
 
-Per-block summary of which alias sets are read/written.
+Per-block summary of which alias sets are read/written, in the order of the
+block's first access to each (see `TokenMap` on why the order matters).
 """
 struct MemoryEffects
-    effects::Dict{AliasSet, MemoryEffect}
+    effects::OrderedDict{AliasSet, MemoryEffect}
     has_acquire::Bool
 end
 
-MemoryEffects() = MemoryEffects(Dict{AliasSet, MemoryEffect}(), false)
+MemoryEffects() = MemoryEffects(OrderedDict{AliasSet, MemoryEffect}(), false)
 
 function Base.union(a::MemoryEffects, b::MemoryEffects)
-    result = Dict{AliasSet, MemoryEffect}()
+    result = OrderedDict{AliasSet, MemoryEffect}()
     for (k, v) in a.effects; result[k] = v; end
     for (k, v) in b.effects
         result[k] = max(get(result, k, MEM_NONE), v)
@@ -102,7 +103,7 @@ end
  Token map (IR-level, SSAValue/BlockArgument)
 =============================================================================#
 
-function collect_join_tokens_ir(token_key::TokenKey, token_map::Dict{TokenKey, Any},
+function collect_join_tokens_ir(token_key::TokenKey, token_map::TokenMap,
                                 memory_order=nothing)
     tokens_to_join = Any[token_map[token_key]]
     for (other_key, other_tok) in token_map
@@ -126,7 +127,7 @@ function collect_join_tokens_ir(token_key::TokenKey, token_map::Dict{TokenKey, A
 end
 
 function get_input_token_ir!(block::Block, ref::SSAValue,
-                              token_key::TokenKey, token_map::Dict{TokenKey, Any},
+                              token_key::TokenKey, token_map::TokenMap,
                               memory_order=nothing)
     haskey(token_map, token_key) || return token_map[ACQUIRE_TOKEN_KEY]
     tokens = collect_join_tokens_ir(token_key, token_map, memory_order)
@@ -187,7 +188,7 @@ end
 Collect current tokens for each alias set with memory effects.
 These are appended to ContinueOp/BreakOp/YieldOp when leaving a CF region.
 """
-function get_cf_exit_tokens(effects::MemoryEffects, token_map::Dict{TokenKey, Any})
+function get_cf_exit_tokens(effects::MemoryEffects, token_map::TokenMap)
     tokens = Any[]
     for (alias_set, effect) in effects.effects
         effect == MEM_NONE && continue
@@ -216,7 +217,7 @@ Matches Python's `InnermostLoopInfo` dataclass.
 """
 struct LoopParallelInfo
     parallel_stores::Set{Int}              # SSA indices of eligible stores
-    parent_token_map::Dict{TokenKey, Any}  # token state before the loop
+    parent_token_map::TokenMap             # token state before the loop
 end
 
 """
@@ -392,7 +393,7 @@ end
 
 function token_order_pass!(sci::StructuredIRCode, alias_info::AliasInfo)
     effects_cache = Dict{UInt64, MemoryEffects}()
-    compute_block_memory_effects!(sci.entry, alias_info, effects_cache)
+    entry_effects = compute_block_memory_effects!(sci.entry, alias_info, effects_cache)
 
     # Insert root MakeTokenNode at entry
     root_inst = pushfirst!(sci.entry, MakeTokenNode(), TOKEN_TYPE)
@@ -400,11 +401,13 @@ function token_order_pass!(sci::StructuredIRCode, alias_info::AliasInfo)
 
     # Initialize: all alias sets start at root token. Always include
     # ALIAS_UNIVERSE — unrecognised/unknown operands resolve to it and
-    # must have a seeded last-op / last-store slot.
-    token_map = Dict{TokenKey, Any}()
-    seen_sets = Set{AliasSet}(alias_classes(alias_info))
-    push!(seen_sets, ALIAS_UNIVERSE)
-    for alias_set in seen_sets
+    # must have a seeded last-op / last-store slot. The sets that memory
+    # operations use come first, in program order, which is the order their
+    # tokens are joined in (see `TokenMap`); the others, in whatever order,
+    # only ever hold the root token.
+    token_map = TokenMap()
+    for alias_set in Iterators.flatten((keys(entry_effects.effects), (ALIAS_UNIVERSE,),
+                                        alias_classes(alias_info)))
         token_map[last_op_key(alias_set)] = root_token
         token_map[last_store_key(alias_set)] = root_token
     end
@@ -422,7 +425,7 @@ end
 function transform_block!(block::Block,
                            alias_info::AliasInfo,
                            argtypes::Vector{Any},
-                           token_map::Dict{TokenKey, Any},
+                           token_map::TokenMap,
                            effects_cache::Dict{UInt64, MemoryEffects},
                            loop_effects::Union{MemoryEffects, Nothing},
                            ifelse_effects::Union{MemoryEffects, Nothing},
@@ -448,7 +451,7 @@ end
 
 function transform_statement!(block::Block, inst::Instruction,
                                 alias_info::AliasInfo,
-                                token_map::Dict{TokenKey, Any},
+                                token_map::TokenMap,
                                 parallel_info::Union{LoopParallelInfo, Nothing}=nothing)
     s = inst[:stmt]
     call = resolve_call(block, s)
@@ -532,7 +535,7 @@ function transform_statement!(block::Block, inst::Instruction,
     end
 end
 
-function transform_terminator!(block::Block, token_map::Dict{TokenKey, Any},
+function transform_terminator!(block::Block, token_map::TokenMap,
                                  loop_effects::Union{MemoryEffects, Nothing},
                                  ifelse_effects::Union{MemoryEffects, Nothing},
                                  token_carries=nothing)
@@ -637,7 +640,7 @@ result. Updates `token_map` with SSAValues pointing to the extracted tokens.
 `start_idx` is the 0-based index of the first token result.
 """
 function extract_token_getfields!(parent_block::Block, inst::Instruction, start_idx::Int,
-                                  effects::MemoryEffects, token_map::Dict{TokenKey, Any})
+                                  effects::MemoryEffects, token_map::TokenMap)
     keys = token_keys_for(effects)
     isempty(keys) && return
     last_ref = ssavalue(inst)
@@ -662,7 +665,7 @@ body args are the canonical source.
 """
 function insert_token_result_getfields!(parent_block::Block, inst::Instruction,
                                          block_args, n_user::Int,
-                                         effects::MemoryEffects, token_map::Dict{TokenKey, Any})
+                                         effects::MemoryEffects, token_map::TokenMap)
     length(block_args) > n_user || return
     all_types = Type[is_token_type(arg.type) ? TokenType : arg.type for arg in block_args]
     inst[:type] = isempty(all_types) ? Nothing : Tuple{all_types...}
@@ -676,8 +679,8 @@ Add per-alias-set token carries to a loop via the `carries()` API.
 Returns `(key => CarryRef)` pairs: keys for token_map updates, CarryRef handles
 for `term_value!`, `body_arg`, and `after_arg`.
 """
-function add_token_carries!(loop_carries, body_token_map::Dict{TokenKey, Any},
-                             token_map::Dict{TokenKey, Any}, effects::MemoryEffects)
+function add_token_carries!(loop_carries, body_token_map::TokenMap,
+                             token_map::TokenMap, effects::MemoryEffects)
     token_carry_pairs = Pair[]
     for (alias_set, effect) in effects.effects
         effect == MEM_NONE && continue
@@ -711,7 +714,7 @@ function transform_loop!(parent_block::Block, inst::Instruction,
                            op::Union{ForOp, LoopOp},
                            alias_info::AliasInfo,
                            argtypes::Vector{Any},
-                           token_map::Dict{TokenKey, Any},
+                           token_map::TokenMap,
                            effects_cache::Dict{UInt64, MemoryEffects},
                            parallel_info::Union{LoopParallelInfo, Nothing}=nothing)
     body = op.body

@@ -17,6 +17,7 @@ using CUDACore: CUDACore, CuArray
 
 using BFloat16s: BFloat16
 using EnumX
+using OrderedCollections: OrderedDict
 public BFloat16
 
 import CompilerCaching

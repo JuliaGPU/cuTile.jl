@@ -43,6 +43,35 @@ AT_aliasing = ct.TileArray{Float32, 1, Int32, spec1d_aliasing}
     end
 end
 
+@testset "token_order — tokens are joined in program order" begin
+    # The order must not follow the hashes of the token map's keys, which change
+    # whenever cuTile is compiled: tuning records are keyed by the emitted code.
+    # The loop carries the tokens of its two loads in the order they come, and
+    # the release store joins the tokens of all five loads in that order.
+    @test @filecheck begin
+        @check_label "entry"
+        @check "[[ROOT:%.+]] = make_token"
+        @check "[[A:%.+]] = join_tokens [[ROOT]], %result_token"
+        @check "[[B:%.+]] = join_tokens [[ROOT]], %result_token"
+        @check "[[C:%.+]] = join_tokens [[ROOT]], %result_token"
+        @check ", [[LD:%[^ ]+]] = load_view_tko"
+        @check ", [[LE:%[^ ]+]] = load_view_tko"
+        @check "for"
+        @check "join_tokens %iterArg1, [[LD]] :"
+        @check "join_tokens %iterArg2, [[LE]] :"
+        @check "join_tokens [[ROOT]], [[A]], [[B]], [[C]], %for#1, %for#2 :"
+        code_tiled(Tuple{AT, AT, AT, AT, AT, AT, Int32}) do a, b, c, d, e, f, n
+            t = ct.load(c, 1, (16,)) + ct.load(a, 1, (16,)) + ct.load(e, 1, (16,))
+            for i in 1:n
+                t = t + ct.load(d, 1, (16,)) + ct.load(b, 1, (16,))
+            end
+            ct.store(f, 1, t; memory_order=ct.MemoryOrder.Release,
+                     memory_scope=ct.MemScope.Device)
+            return
+        end
+    end
+end
+
 @testset "token_order — identity IV store is loop-parallel" begin
     # `store(b, i, _)` lowers the index as `subi(iv, 1)` — injective, so the
     # store consumes the pre-loop token and the loop carries no tokens.
