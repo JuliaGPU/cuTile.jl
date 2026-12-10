@@ -178,6 +178,47 @@ end
     @test Array(dst) == Float32.(2:n+1)
 end
 
+@testset "`@cuda` converts arguments with `KernelAdaptor` rules on every launch" begin
+    # A rule may change values, not only types: each launch must use the values
+    # its own conversion produced, also when it reuses a compiled kernel.
+    struct Filler{A} <: Function
+        dst::A
+        value::Float32
+    end
+    ct.Adapt.adapt_structure(to, f::Filler) = Filler(ct.Adapt.adapt(to, f.dst), f.value)
+    ct.Adapt.adapt_structure(to::ct.KernelAdaptor, f::Filler) =
+        Filler(ct.Adapt.adapt(to, f.dst), 2 * f.value)
+    (f::Filler)() = (ct.store(f.dst, 1, fill(f.value, (16,))); nothing)
+    y = CUDA.zeros(Float32, 16)
+    for gain in (0f0, 3f0, 5f0)
+        k = @cuda backend=cuTile Filler(y, gain)()
+        @test Array(y) == fill(2gain, 16)
+    end
+
+    # and for arguments, including a package's own kernel-side array type
+    struct Wrapped{T, A<:AbstractVector{T}} <: AbstractVector{T}
+        parent::A
+        scale::Float32
+    end
+    Base.size(w::Wrapped) = size(w.parent)
+    struct WrappedTileArray{T, A<:ct.TileArray{T, 1}} <: ct.AbstractTileArray{T, 1}
+        parent::A
+        scale::Float32
+    end
+    ct.Adapt.adapt_structure(to::ct.KernelAdaptor, w::Wrapped) =
+        WrappedTileArray(ct.Adapt.adapt(to, w.parent), w.scale + 1f0)
+    function scale_wrapped(dst, w::WrappedTileArray)
+        ct.store(dst, 1, ct.load(w.parent, 1, (256,)) * w.scale)
+        return
+    end
+    x = CUDA.rand(Float32, 257)
+    y = CUDA.zeros(Float32, 256)
+    for (src, scale) in ((view(x, 1:256), 1f0), (view(x, 2:257), 2f0), (view(x, 1:256), 4f0))
+        @cuda backend=cuTile scale_wrapped(y, Wrapped(src, scale))
+        @test Array(y) ≈ Array(src) .* (scale + 1f0)
+    end
+end
+
 @testset "`@cuda` records the memory of converted arrays" begin
     function copy_tiles(dst, src)
         i = ct.bid(1)

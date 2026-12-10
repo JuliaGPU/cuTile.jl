@@ -1,5 +1,13 @@
 using CUDA
 
+# A callable whose kernel-side form differs from its host-side one, to tell
+# whether a broadcast converts the functions in its tree.
+struct Gain{T}
+    gain::T
+end
+(g::Gain)(x) = g.gain * x
+ct.Adapt.adapt_structure(::ct.KernelAdaptor, g::Gain) = Gain(2 * g.gain)
+
 @testset "Tiled broadcast" begin
     @testset "1D element-wise" begin
         n = 1024
@@ -72,6 +80,30 @@ using CUDA
         C = CUDA.zeros(Float32, n)
         ct.@. C = A + 2.0f0
         @test Array(C) ≈ Array(A) .+ 2.0f0
+    end
+
+    @testset "functions are converted" begin
+        n = 1024
+        A = CUDA.rand(Float32, n)
+        C = CUDA.zeros(Float16, n)
+        ct.@. C = Float16(A)
+        @test Array(C) == Float16.(Array(A))
+
+        # also in nested broadcasts, as `Adapt` converts a `Broadcasted`
+        D = CUDA.zeros(Float32, n)
+        g = Gain(3f0)
+        ct.Tiled(D) .= ct.Tiled(A) .+ g.(ct.Tiled(A))
+        @test Array(D) ≈ 7 .* Array(A)
+    end
+
+    @testset "trees with abstract argument types" begin
+        A = CUDA.rand(Float32, 64)
+        B = CUDA.rand(Float32, 64)
+        C = CUDA.zeros(Float32, 64)
+        bc = Base.Broadcast.Broadcasted{ct.TiledStyle{1}, Nothing, typeof(+), Tuple{Any, Any}}(
+            +, (A, ct.Tiled(B)), nothing)
+        Base.Broadcast.materialize!(ct.Tiled(C), bc)
+        @test Array(C) ≈ Array(A) .+ Array(B)
     end
 
     @testset "allocating copy" begin
@@ -246,10 +278,9 @@ using CUDA
 
         # which leaves get copied: ranges decide, so a strided view of the
         # destination's buffer counts even though `Base.mightalias` misses it
-        copies(dest, args...) = let copies = Any[]
-            bc = Base.Broadcast.broadcasted(+, args...)
-            ct.preprocess(bc, ct.cuTileconvert(dest), copies, Val(ndims(dest)))
-            length(copies)
+        copies(dest, args...) = let d = ct.cuTileconvert(dest)
+            leaves = ct.broadcast_leaves(Base.Broadcast.broadcasted(+, args...))
+            count(leaf -> ct.needs_copy(d, ct.cuTileconvert(leaf)), leaves)
         end
         x, y = CUDA.zeros(Float32, 64), CUDA.zeros(Float32, 64)
         @test copies(view(x, 2:33), view(x, 1:2:64), 0f0) == 1
