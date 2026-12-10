@@ -28,6 +28,14 @@ releases](https://github.com/JuliaGPU/cuTile.jl/releases).
   launch. Before, a launch on a stream other than the task's could read data
   that was still being written, or have its results read before it finished.
   cuTile.jl now requires CUDACore 6.5.
+- A scalar broadcast with a tile no longer takes the tile's element type when
+  the function keeps its operands independently typed: `<<`, `>>`, `>>>`,
+  `copysign`, `flipsign`, and the first operand of `oftype`. `1 .<< counts`
+  over a `UInt8` tile of counts returns `Int64` elements, as in Julia, where it
+  used to shift a `UInt8` 1 and return 0 for counts of 8 and more;
+  `copysign.(0.1, tile)` over a `Float16` tile returns `Float64`. Write the
+  narrower type explicitly, as in `Int32(1) .<< counts`, to keep it
+  ([#414](https://github.com/JuliaGPU/cuTile.jl/pull/414)).
 
 
 ## v1.2 (December 2026)
