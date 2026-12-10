@@ -30,6 +30,34 @@ Float-to-integer conversions such as `Int32(x)`, `trunc(Int32, x)`, and
 `InexactError`. They behave like Julia's explicit `unsafe_trunc` primitive.
 
 
+## Scalars in a broadcast take the tile's element type
+
+In Julia, a scalar takes part in promotion: `x .+ 1` over a `Vector{Int32}`
+returns `Int64` elements, and `x .* 2.5` over a `Vector{Float16}` returns
+`Float64`. In a kernel, a scalar argument of a broadcast is first converted to
+the element type of the first tile argument of the same kind (integer,
+floating-point or `Bool`), so `tile .+ 1` stays `Int32` and `tile .* 2.5` stays
+`Float16`. This keeps a literal from widening a narrow tile, and every operation
+on it, to 64 bits. A scalar of an explicit type such as `Int64(1)` is converted
+too. A value the element type cannot hold is not reliably caught: an integer
+constant, as in `uint8_tile .+ 300`, is a compile-time error, but a run-time
+integer can wrap around and a floating-point value can round to infinity.
+
+Functions whose operands Julia keeps independently typed are exempt when
+broadcast directly, because there the conversion would change the result
+instead of preventing a widening: `<<`, `>>`, `>>>` (the count does not affect
+the result type), `copysign` and `flipsign` (only the sign of the second operand
+matters), and `oftype` with a scalar first operand (it names the result type).
+`1 .<< counts` thus returns `Int64` elements for a `UInt8` tile of counts, as in
+Julia; write `Int32(1) .<< counts` for a 32-bit shift. A scalar passed to a
+function that calls these, as in `((x, n) -> x << n).(1, counts)`, is still
+converted.
+
+To get Julia's promotion elsewhere, convert the tile (`Int64.(tile) .+ 1`) or
+use the scalar inside the function rather than passing it as an argument
+(`map(x -> x + 1, tile)` or `(x -> x + 1).(tile)`).
+
+
 ## Tile bounds handling is not `BoundsError`
 
 Julia bounds checks are protective: a correct access has the same result with

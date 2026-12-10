@@ -2431,6 +2431,52 @@ end
                 return
             end
         end
+
+        # Operands that Julia does not promote together keep their own type.
+        @test @filecheck begin
+            @check_label "entry"
+            code_tiled(Tuple{ct.TileArray{UInt8,1,Int32,spec1d}}) do a
+                tile = ct.load(a, 1, (16,))
+                @check "shli {{.*}} : tile<16xi64>"
+                Base.donotdelete(1 .<< tile)
+                return
+            end
+        end
+
+        @test @filecheck begin
+            @check_label "entry"
+            code_tiled(Tuple{ct.TileArray{Float16,1,Int32,spec1d}}) do a
+                tile = ct.load(a, 1, (16,))
+                @check "ori {{.*}} : tile<16xi64>"
+                Base.donotdelete(copysign.(0.1, tile))
+                @check "xori {{.*}} : tile<16xi64>"
+                Base.donotdelete(flipsign.(0.1, tile))
+                return
+            end
+        end
+
+        @test @filecheck begin
+            @check_label "entry"
+            code_tiled(Tuple{ct.TileArray{Int8,1,Int32,spec1d}}) do a
+                tile = ct.load(a, 1, (16,))
+                @check "exti {{.*}} : tile<16xi8> -> tile<16xi64>"
+                Base.donotdelete(oftype.(1, tile))
+                return
+            end
+        end
+
+        # `oftype` converts its second operand to the tile's type anyway, so a
+        # scalar there is narrowed as usual rather than truncated in the kernel.
+        @test @filecheck begin
+            @check_label "entry"
+            code_tiled(Tuple{ct.TileArray{Int8,1,Int32,spec1d}}) do a
+                tile = ct.load(a, 1, (16,))
+                @check_not "trunci"
+                Base.donotdelete(oftype.(tile, 1))
+                @check "return"
+                return
+            end
+        end
     end
 
     @testset "remf" begin

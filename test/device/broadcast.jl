@@ -954,6 +954,32 @@ end
     @test Array(b) == fill(Int32(2), 16)
 end
 
+@testset "scalar operands that keep their own type" begin
+    # The scalar value of a shift and the magnitude of `copysign` and
+    # `flipsign` keep their type next to a narrower tile, as in Julia.
+    function independent_scalars(shifted::ct.TileArray{Int64,1}, counts::ct.TileArray{Int8,1},
+                                 copied::ct.TileArray{Float64,1}, flipped::ct.TileArray{Float64,1},
+                                 signs::ct.TileArray{Float16,1})
+        c = ct.load(counts, 1, (16,))
+        s = ct.load(signs, 1, (16,))
+        ct.store(shifted, 1, 1 .<< c)
+        ct.store(copied, 1, copysign.(0.1, s))
+        ct.store(flipped, 1, flipsign.(0.1, s))
+        return
+    end
+
+    counts = Int8.(0:15)
+    signs = Float16.(-8:7)
+    shifted = CUDA.zeros(Int64, 16)
+    copied = CUDA.zeros(Float64, 16)
+    flipped = CUDA.zeros(Float64, 16)
+    @cuda backend=cuTile independent_scalars(shifted, CuArray(counts), copied, flipped,
+                                             CuArray(signs))
+    @test Array(shifted) == 1 .<< counts
+    @test Array(copied) == copysign.(0.1, signs)
+    @test Array(flipped) == flipsign.(0.1, signs)
+end
+
 @testset "scalar operands in functions broadcast over 2-D tiles" begin
     # Each scalar is the first operand (`x > 0f0` is `0f0 < x`), so the result
     # takes the type of the broadcast scalar.

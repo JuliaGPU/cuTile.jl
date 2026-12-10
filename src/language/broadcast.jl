@@ -75,11 +75,17 @@ end
     (_promote_to_tile(args[1], all), _promote_to_tiles(Base.tail(args), all)...)
 end
 
-# A shift's result has the type of the shifted value, so its count needs no
-# promotion; narrowing it would change a count that does not fit.
+# Some functions keep their operands independently typed: a shift's count does
+# not affect its result type, and `copysign` and `flipsign` take only the sign
+# of their second operand. Narrowing a scalar operand of these to a tile's type
+# changes the result rather than preventing a widening, so scalars keep their
+# own type. `oftype` converts its second operand to the type of its first, so
+# only a scalar first operand is exempt.
 _promote_args(f, args::Tuple) = _promote_to_tiles(args...)
-_promote_args(::Union{typeof(<<), typeof(>>), typeof(>>>)},
-              (x, count)::Tuple{Tile, Integer}) = (x, Tile(count))
+_promote_args(::Union{typeof(<<), typeof(>>), typeof(>>>), typeof(copysign),
+                      typeof(flipsign)}, args::Tuple{Any, Any}) =
+    _promote_to_tiles(args, ())
+_promote_args(::typeof(oftype), args::Tuple{Number, Tile}) = _promote_to_tiles(args, ())
 
 @inline _promote_to_tile(a::Tile, ::Tuple) = a
 @inline _promote_to_tile(a::Base.RefValue, ::Tuple) = a
