@@ -2107,6 +2107,51 @@ end
         end
     end
 
+    @testset "rounding to an integral value" begin
+        # Tile IR has `floor` and `ceil`; `trunc` and `round` choose between them.
+        @test @filecheck begin
+            @check_label "entry"
+            code_tiled(Tuple{ct.TileArray{Float32,1,Int32,spec1d}}) do a
+                tile = ct.load(a, ct.bid(1), (16,))
+                @check "[[X:%.+]], {{.*}} = load_view_tko"
+                @check "[[F:%.+]] = floor [[X]]"
+                @check "ftoi [[F]]"
+                Base.donotdelete(floor.(Int32, tile))
+                @check "[[C:%.+]] = ceil [[X]]"
+                @check "ftoi [[C]]"
+                Base.donotdelete(ceil.(Int32, tile))
+                return
+            end
+        end
+        @test @filecheck begin
+            @check_label "entry"
+            code_tiled(Tuple{ct.TileArray{Float32,1,Int32,spec1d}}) do a
+                tile = ct.load(a, ct.bid(1), (16,))
+                @check "[[X:%.+]], {{.*}} = load_view_tko"
+                @check "[[NEG:%.+]] = cmpf less_than {{.*}}[[X]]"
+                @check "[[C:%.+]] = ceil [[X]]"
+                @check "[[F:%.+]] = floor [[X]]"
+                @check "select [[NEG]], [[C]], [[F]]"
+                Base.donotdelete(trunc.(tile))
+                return
+            end
+        end
+        @test @filecheck begin
+            @check_label "entry"
+            code_tiled(Tuple{ct.TileArray{Float32,1,Int32,spec1d}}) do a
+                tile = ct.load(a, ct.bid(1), (16,))
+                @check "[[X:%.+]], {{.*}} = load_view_tko"
+                @check "[[LO:%.+]] = floor [[X]]"
+                @check "[[HI:%.+]] = ceil [[X]]"
+                @check "subf [[X]], [[LO]]"
+                @check "subf [[HI]], [[X]]"
+                @check "select"
+                Base.donotdelete(round.(tile))
+                return
+            end
+        end
+    end
+
     @testset "tanh rounding_mode honoured under @fpmode" begin
         # On v13.2+ the active @fpmode rounding_mode is forwarded to TanHOp.
         @test @filecheck begin
