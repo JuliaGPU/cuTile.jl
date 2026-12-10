@@ -36,6 +36,9 @@ releases](https://github.com/JuliaGPU/cuTile.jl/releases).
   `copysign.(0.1, tile)` over a `Float16` tile returns `Float64`. Write the
   narrower type explicitly, as in `Int32(1) .<< counts`, to keep it
   ([#414](https://github.com/JuliaGPU/cuTile.jl/pull/414)).
+- A broadcast over a tile can contain a part that involves only scalars, as in
+  `tile .+ x .* y`. It used to fail to compile with an unsupported call to
+  `_promote_to_tile` ([#423](https://github.com/JuliaGPU/cuTile.jl/pull/423)).
 
 
 ## v1.2 (December 2026)

@@ -2464,6 +2464,20 @@ end
             end
         end
 
+        # A sub-expression over scalars only is evaluated once in its own type,
+        # then converted to the tile's like a scalar argument.
+        @test @filecheck begin
+            @check_label "entry"
+            @check "mulf {{.*}} : tile<f32>"
+            @check "ftof {{.*}} : tile<f32> -> tile<f16>"
+            @check "addf {{.*}} : tile<16xf16>"
+            code_tiled(Tuple{ct.TileArray{Float16,1,Int32,spec1d}, Float32, Float32}) do a, x, y
+                tile = ct.load(a, 1, (16,))
+                ct.store(a, 1, tile .+ x .* y)
+                return
+            end
+        end
+
         # Operands that Julia does not promote together keep their own type.
         @test @filecheck begin
             @check_label "entry"

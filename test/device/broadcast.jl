@@ -954,6 +954,54 @@ end
     @test Array(b) == fill(Int32(2), 16)
 end
 
+@testset "scalar sub-expressions in a broadcast" begin
+    # A sub-expression over scalars only is evaluated once in its own types,
+    # then promoted like a scalar argument written directly.
+    function scalar_subexpressions(out::ct.TileArray{Float32,2}, a::ct.TileArray{Float32,1},
+                                   h::ct.TileArray{Float16,1}, shifted::ct.TileArray{Int64,1},
+                                   counts::ct.TileArray{Int8,1},
+                                   x::Float32, y::Float32, z::Float32, i::Int64)
+        t = ct.load(a, 1, (16,))
+        ct.store(out, (1, 1), reshape(t .+ x .+ y .* z, (16, 1)))
+        ct.store(out, (1, 2), reshape(t .+ (x .* (y .+ z)), (16, 1)))
+        ct.store(out, (1, 3), reshape((x .* y) .+ t, (16, 1)))
+        ct.store(out, (1, 4), reshape(t .+ i .* x, (16, 1)))
+        ct.store(out, (1, 5), reshape(t .+ Ref(x) .* y, (16, 1)))
+        ct.store(out, (1, 6), reshape(abs.(t .- convert.(Float32, i)), (16, 1)))
+        # Results that are not numbers reach the function as they are.
+        ct.store(out, (1, 7), reshape(((v, p) -> (v + p[1]) * p[2]).(t, tuple.(x, y)), (16, 1)))
+        c = ct.load(counts, 1, (16,))
+        ct.store(out, (1, 8), reshape(convert.(typeof.(x), c), (16, 1)))
+        ct.store(out, (1, 9), reshape(((v, r) -> v + r.x).(t, Ref.(x)), (16, 1)))
+        ct.store(h, 1, ct.load(h, 1, (16,)) .+ x .* y)
+        ct.store(shifted, 1, (i .- 4) .<< c)
+        return
+    end
+
+    A = rand(Float32, 16)
+    # Zeros keep the addition from rounding away how the product was narrowed.
+    H = [zeros(Float16, 4); rand(Float16, 12)]
+    counts = Int8.(0:15)
+    x, y, z, i = 0.1f0, 3.7f0, 1.3f0, 5
+    out = CUDA.zeros(Float32, 16, 9)
+    h = CuArray(H)
+    shifted = CUDA.zeros(Int64, 16)
+    @cuda backend=cuTile scalar_subexpressions(out, CuArray(A), h, shifted, CuArray(counts),
+                                               x, y, z, i)
+    O = Array(out)
+    @test O[:, 1] == A .+ x .+ y .* z
+    @test O[:, 2] == A .+ (x .* (y .+ z))
+    @test O[:, 3] == (x .* y) .+ A
+    @test O[:, 4] == A .+ i .* x
+    @test O[:, 5] == A .+ Ref(x) .* y
+    @test O[:, 6] == abs.(A .- convert.(Float32, i))
+    @test O[:, 7] == ((v, p) -> (v + p[1]) * p[2]).(A, tuple.(x, y))
+    @test O[:, 8] == convert.(typeof.(x), counts)
+    @test O[:, 9] == ((v, r) -> v + r.x).(A, Ref.(x))
+    @test Array(h) == H .+ Float16(x * y)
+    @test Array(shifted) == (i .- 4) .<< counts
+end
+
 @testset "scalar operands that keep their own type" begin
     # The scalar value of a shift and the magnitude of `copysign` and
     # `flipsign` keep their type next to a narrower tile, as in Julia.
