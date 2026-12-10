@@ -39,6 +39,9 @@ releases](https://github.com/JuliaGPU/cuTile.jl/releases).
 - A broadcast over a tile can contain a part that involves only scalars, as in
   `tile .+ x .* y`. It used to fail to compile with an unsupported call to
   `_promote_to_tile` ([#423](https://github.com/JuliaGPU/cuTile.jl/pull/423)).
+- A view whose step is known only at run time, such as `@view a[2:step:n]`,
+  compiles: computing its length needed `flipsign`, which had no Tile IR
+  lowering ([#415](https://github.com/JuliaGPU/cuTile.jl/pull/415)).
 
 
 ## v1.2 (December 2026)

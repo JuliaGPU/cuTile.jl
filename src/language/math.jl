@@ -46,6 +46,9 @@ end
 
 @overlay Base.abs(x::T) where {T <: ScalarFloat} = Intrinsics.absf(x)
 @overlay Base.abs(x::T) where {T <: Signed} = Intrinsics.absi(x)
+# Tile IR has no flipsign; Base computes the length of a `StepRange` with it.
+@overlay Base.flipsign(x::T, y::T) where {T <: Base.BitSigned} = ifelse(y < zero(y), -x, x)
+@overlay Base.flipsign(x::Base.BitSigned, y::Base.BitSigned) = ifelse(y < zero(y), -x, x)
 
 @overlay Base.isnan(x::T) where {T <: ScalarFloat} = Intrinsics.cmpf(x, x, ComparisonPredicate.NotEqual, ComparisonOrdering.Unordered)
 
