@@ -1326,6 +1326,18 @@ spec4d = ct.ArraySpec{4}(16, true)
             end
         end
 
+        # A result that uses no tile argument fills a tile of their shape.
+        @test @filecheck begin
+            @check_label "entry"
+            code_tiled(Tuple{ct.TileArray{Float32,2,Int32,spec2d}}) do a
+                pid = ct.bid(1)
+                tile = ct.load(a, pid, (4, 16))
+                @check "constant <f32: 2.000000e+00> : tile<16x4xf32>"
+                Base.donotdelete(map(x -> 2f0, tile))
+                return
+            end
+        end
+
         # mapreduce(abs, +, tile) should emit AbsFOp then ReduceOp
         @test @filecheck begin
             @check_label "entry"
@@ -2766,6 +2778,29 @@ end
                 Base.donotdelete(map(x -> x << Int32(4), tile))
                 @check "shri"
                 Base.donotdelete(map(x -> x >> Int32(8), tile))
+                return
+            end
+        end
+    end
+    @testset "shifts by a constant count" begin
+        # A count of another type than the shifted value, or a negative one,
+        # still lowers to the one instruction.
+        @test @filecheck begin
+            @check_label "entry"
+            code_tiled(Tuple{ct.TileArray{Int32,1,Int32,spec_i32}}) do a
+                pid = ct.bid(1)
+                tile = ct.load(a, pid, (16,))
+                @check_not "{{cmpi|select|mini|shri}}"
+                @check "shli"
+                Base.donotdelete(map(x -> x << 4, tile))
+                @check_not "{{cmpi|select|mini|sh[lr]i}}"
+                @check "shri"
+                Base.donotdelete(map(x -> x >> 0x08, tile))
+                @check_not "{{cmpi|select|mini|sh[lr]i}}"
+                @check "shri"
+                Base.donotdelete(map(x -> x << -4, tile))
+                @check_not "{{cmpi|select|mini|sh[lr]i}}"
+                @check "return"
                 return
             end
         end

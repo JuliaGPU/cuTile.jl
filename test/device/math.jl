@@ -126,6 +126,78 @@ end
     @test Array(b) == Array(a) .>> Int32(8)
 end
 
+@testset "shifts by any integer count" begin
+    # As in Julia: the count may be of another type than the shifted value, a
+    # count at or past the width shifts every bit out, and a negative count
+    # shifts the other way.
+    function runtime_shift_kernel(a::ct.TileArray{T,1}, counts::ct.TileArray{C,1},
+                                  l::ct.TileArray{T,1}, r::ct.TileArray{T,1},
+                                  u::ct.TileArray{T,1}) where {T, C}
+        x = ct.load(a, 1, (16,))
+        c = ct.load(counts, 1, (16,))
+        ct.store(l, 1, map(<<, x, c))
+        ct.store(r, 1, map(>>, x, c))
+        ct.store(u, 1, map(>>>, x, c))
+        return
+    end
+    function constant_shift_kernel(a::ct.TileArray{T,1}, l::ct.TileArray{T,1},
+                                   r::ct.TileArray{T,1}, u::ct.TileArray{T,1},
+                                   count) where {T}
+        x = ct.load(a, 1, (16,))
+        ct.store(l, 1, map(v -> v << count, x))
+        ct.store(r, 1, map(v -> v >> count, x))
+        ct.store(u, 1, map(v -> v >>> count, x))
+        return
+    end
+
+    shifted_values(T) = T[typemin(T), typemax(T), one(T), ~zero(T), rand(T, 12)...]
+    function shift_counts(T, C)
+        width = 8 * sizeof(T)
+        wanted = (0, 1, width - 1, width, width + 1, typemax(C), -1, 1 - width, -width, typemin(C))
+        C[c for c in wanted if typemin(C) <= c <= typemax(C)]
+    end
+
+    @testset "$T by run-time $C" for T in (Int8, UInt16, Int32, UInt64),
+                                     C in (Bool, Int8, UInt8, Int32, Int64, UInt64)
+        x = shifted_values(T)
+        y = C[c for (_, c) in zip(x, Iterators.cycle(shift_counts(T, C)))]
+        l, r, u = CUDA.zeros(T, 16), CUDA.zeros(T, 16), CUDA.zeros(T, 16)
+        @cuda backend=cuTile runtime_shift_kernel(CuArray(x), CuArray(y), l, r, u)
+        @test Array(l) == x .<< y
+        @test Array(r) == x .>> y
+        @test Array(u) == x .>>> y
+    end
+
+    @testset "$T by $(repr(count))" for T in (UInt16, Int32),
+                                        count in (3, 0x03, Int8(-3), 8 * sizeof(T), -40)
+        x = shifted_values(T)
+        l, r, u = CUDA.zeros(T, 16), CUDA.zeros(T, 16), CUDA.zeros(T, 16)
+        @cuda backend=cuTile constant_shift_kernel(CuArray(x), l, r, u, ct.Constant(count))
+        @test Array(l) == x .<< count
+        @test Array(r) == x .>> count
+        @test Array(u) == x .>>> count
+    end
+
+    # A scalar count is not narrowed to the element type of the tile.
+    function scalar_shift_kernel(a::ct.TileArray{T,1}, l::ct.TileArray{T,1},
+                                 r::ct.TileArray{T,1}, u::ct.TileArray{T,1},
+                                 count) where {T}
+        x = ct.load(a, 1, (16,))
+        ct.store(l, 1, x .<< count)
+        ct.store(r, 1, x .>> count)
+        ct.store(u, 1, x .>>> count)
+        return
+    end
+    @testset "Int8 by scalar $(repr(count))" for count in (3, 256, 259, -253, typemin(Int64), true)
+        x = shifted_values(Int8)
+        l, r, u = CUDA.zeros(Int8, 16), CUDA.zeros(Int8, 16), CUDA.zeros(Int8, 16)
+        @cuda backend=cuTile scalar_shift_kernel(CuArray(x), l, r, u, count)
+        @test Array(l) == x .<< count
+        @test Array(r) == x .>> count
+        @test Array(u) == x .>>> count
+    end
+end
+
 @testset "combined bitwise ops" begin
     # (a & b) | (a ^ b) \u2014 exercises all three ops in a single kernel
     function combined_bitwise_kernel(a::ct.TileArray{Int32,1}, b::ct.TileArray{Int32,1},
