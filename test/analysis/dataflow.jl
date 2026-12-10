@@ -372,6 +372,17 @@ end
     @test cuTile.tmerge(a, NaN32, NaN32) === NaN32
 end
 
+@testset "constant analysis converges on a NaN constant" begin
+    # The fixpoint loop re-records every value on each pass; a NaN is not `==`
+    # to itself, so it must not count as a change.
+    entry = Block()
+    push!(entry, 1, Expr(:call, cuTile.Intrinsics.constant,
+                         QuoteNode(()), NaN32, Float32), Float32)
+    entry.terminator = ReturnNode(SSAValue(1))
+    sci = StructuredIRCode(Any[Any], Any[], entry, 1)
+    @test cuTile.const_value(cuTile.analyze_constants(sci), SSAValue(1)) === NaN32
+end
+
 
 # ── convergence cap ──────────────────────────────────────────────────────
 

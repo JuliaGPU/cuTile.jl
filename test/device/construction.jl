@@ -36,6 +36,22 @@ end
     @test Array(filled) == Float32[0, 0, 1, 1]
 end
 
+@testset "NaN constants" begin
+    function nan_constants_kernel(filled::ct.TileArray{Float32,1},
+                                  summed::ct.TileArray{Float32,1})
+        ct.store(filled, 1, fill(NaN32, (16,)))
+        ct.store(summed, 1, ct.load(summed, 1, (16,)) .+ NaN32)
+        return
+    end
+
+    filled = CUDA.zeros(Float32, 16)
+    summed = CUDA.ones(Float32, 16)
+    @cuda backend=cuTile blocks=1 nan_constants_kernel(filled, summed)
+
+    @test all(isnan, Array(filled))
+    @test all(isnan, Array(summed))
+end
+
 @testset "tile concatenation" begin
     function tile_concatenation_kernel(input::ct.TileArray{Float32,2},
                                        block::ct.TileArray{Float32,2},
