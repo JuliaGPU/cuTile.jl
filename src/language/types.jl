@@ -679,8 +679,11 @@ struct Constant{T, V}
     end
 end
 
-# Convenience constructors that infer type from value
-Constant(val::T) where {T} = Constant{T, val}()
+# Convenience constructors that infer type from value. Through a `Val`, as
+# dispatching on one is cheaper than calling a type only known at run time, which
+# `Constant(n)` with a run-time `n` (e.g. a tile size chosen at run time) does.
+Constant(val) = new_constant(Val(val))
+new_constant(::Val{V}) where {V} = Constant{typeof(V), V}()
 Constant(val::Type{T}) where {T} = Constant{Type{T}, T}()
 
 # Extract constant value - @inline ensures this folds to a constant in IR
