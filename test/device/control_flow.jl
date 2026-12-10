@@ -70,6 +70,93 @@ end
 
 end
 
+@testset "branch yielding a tuple" begin
+    # A tuple used whole stays one value in Julia's IR; the branch yields its
+    # elements.
+    function tuple_branch_kernel(a::ct.TileArray{Float32,1}, b::ct.TileArray{Float32,1}, n::Int32)
+        pid = ct.bid(1)
+        t = ct.load(a, pid, (16,))
+        p = n > Int32(0) ? ((t .+ 1f0, t), n) : ((t .* 2f0, t), Int32(3))
+        Base.donotdelete(p)
+        (x, y), m = p
+        ct.store(b, pid, x .* y .+ Float32(m))
+        return
+    end
+
+    a = CUDA.rand(Float32, 64)
+    a_cpu = Array(a)
+    for n in (Int32(2), Int32(0))
+        b = CUDA.zeros(Float32, 64)
+        @cuda backend=cuTile blocks=4 tuple_branch_kernel(a, b, n)
+        (x, y), m = n > 0 ? ((a_cpu .+ 1f0, a_cpu), n) : ((a_cpu .* 2f0, a_cpu), Int32(3))
+        @test Array(b) ≈ x .* y .+ Float32(m)
+    end
+end
+
+@testset "loop carrying a tuple" begin
+    # A loop-carried tuple that starts from a tuple argument stays one value in
+    # Julia's IR; the loop carries its elements.
+    function fib(p, n)
+        for _ in Int32(1):n
+            p = (p[2], p[1] + p[2])
+        end
+        return p
+    end
+    function grow(p, x)
+        while p[1][1] < x
+            p = ((p[1][1] + p[2], p[1][2] * 2f0), p[2] + 1f0)
+        end
+        return p
+    end
+    function capped(p, n)
+        for i in Int32(1):n
+            p = (p[2], p[1] + Float32(i))
+            p[1] > 10f0 && break
+        end
+        return p
+    end
+    # The inner loop's tuple becomes an element of the outer loop's.
+    function nested(p, q, n)
+        for i in Int32(1):n
+            for _ in Int32(1):i
+                p = (p[2], p[1] * 0.5f0 + 1f0)
+            end
+            q = (p, q[2] + 1f0)
+        end
+        return q
+    end
+    function tuple_loop_kernel(a::ct.TileArray{Float32,1}, b::ct.TileArray{Float32,2},
+                               n::Int32, p::Tuple{Float32,Float32},
+                               q::Tuple{Tuple{Float32,Float32},Float32})
+        pid = ct.bid(1)
+        t = ct.load(a, pid, (16,))
+        f = fib(p, n)
+        ct.store(b, (pid, 1), reshape(t .* f[1] .+ f[2], (16, 1)))
+        g = grow(q, Float32(n))
+        Base.donotdelete(g)
+        ct.store(b, (pid, 2), reshape(t .+ g[1][1] .+ g[1][2] .+ g[2], (16, 1)))
+        c = capped(p, n)
+        ct.store(b, (pid, 3), reshape(t .+ c[1] * c[2], (16, 1)))
+        d = nested(p, q, n)
+        Base.donotdelete(d)
+        ct.store(b, (pid, 4), reshape(t .+ (d[1][1] + d[1][2] * d[2]), (16, 1)))
+        return
+    end
+
+    a = CUDA.rand(Float32, 64)
+    a_cpu = Array(a)
+    p, q = (1f0, 2f0), ((0.5f0, 1f0), 1f0)
+    for n in Int32.((0, 1, 5, 20))
+        b = CUDA.zeros(Float32, 64, 4)
+        @cuda backend=cuTile blocks=4 tuple_loop_kernel(a, b, n, p, q)
+        f, g, c, d = fib(p, n), grow(q, Float32(n)), capped(p, n), nested(p, q, n)
+        @test Array(b)[:, 1] ≈ a_cpu .* f[1] .+ f[2]
+        @test Array(b)[:, 2] ≈ a_cpu .+ g[1][1] .+ g[1][2] .+ g[2]
+        @test Array(b)[:, 3] ≈ a_cpu .+ c[1] * c[2]
+        @test Array(b)[:, 4] ≈ a_cpu .+ (d[1][1] + d[1][2] * d[2])
+    end
+end
+
 @testset "scalar indexing as loop bound" begin
     function scalar_index_loop_kernel(data::ct.TileArray{Float32,1},
                                       lengths::ct.TileArray{Int32,1},

@@ -9,7 +9,7 @@ import IRStructurizer: operands, replace_uses!, insert_before!
 
 using Base: compilerbarrier, donotdelete
 using Core: MethodInstance, CodeInfo, SSAValue, Argument,
-            ReturnNode, PiNode, QuoteNode, GlobalRef
+            ReturnNode, PiNode, PhiNode, QuoteNode, GlobalRef
 using Core.Compiler
 const CC = Core.Compiler
 
@@ -54,6 +54,7 @@ include("compiler/analysis/effects.jl")
 include("compiler/analysis/divisibility.jl")
 include("compiler/analysis/bounds.jl")
 include("compiler/analysis/assume.jl")
+include("compiler/transform/tuple_phis.jl")
 include("compiler/transform/rewriter.jl")
 include("compiler/transform/rewrite.jl")
 include("compiler/transform/boundscheck.jl")

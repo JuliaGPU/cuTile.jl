@@ -161,6 +161,38 @@ end
     @test Array(c) == accumulate(maxof, a_cpu; dims=2, init=-Inf32)
 end
 
+@testset "combiner that returns a tuple from a branch" begin
+    # argmax over (value, index) pairs; ties go to the smaller index.
+    function argmax_pair(x, y)
+        if x[1] > y[1] || (x[1] == y[1] && x[2] < y[2])
+            return x
+        end
+        return y
+    end
+    function tuple_branch_kernel(a::ct.TileArray{Float32,2}, vals::ct.TileArray{Float32,1},
+                                 idxs::ct.TileArray{Int32,1})
+        pid = ct.bid(1)
+        tile = ct.load(a, (pid, 1), (1, 128))
+        indices = reshape(ct.arange(128), (1, 128))
+        v, i = mapreduce(identity, argmax_pair, tile, indices; dims=2,
+                         init=(-Inf32, typemax(Int32)))
+        ct.store(vals, pid, v)
+        ct.store(idxs, pid, i)
+        return
+    end
+
+    m, n = 64, 128
+    a = CuArray(Float32.(rand(1:8, m, n)))
+    vals = CUDA.zeros(Float32, m)
+    idxs = CUDA.zeros(Int32, m)
+
+    @cuda backend=cuTile blocks=m tuple_branch_kernel(a, vals, idxs)
+
+    a_cpu = Array(a)
+    @test Array(vals) == vec(maximum(a_cpu; dims=2))
+    @test Array(idxs) == [argmax(a_cpu[i, :]) for i in 1:m]
+end
+
 @testset "reduction dimensions" begin
     function sum_dims_empty_kernel(a::ct.TileArray{Float32,2}, b::ct.TileArray{Float32,2})
         tile = ct.load(a, (1, 1), (8, 16))
