@@ -677,7 +677,7 @@ end
     err = try
         code_tiled(Tuple{TA}) do a
             t = ct.load(a, 1, (16,))
-            u = t .÷ t
+            u = Float32.(count_ones.(reinterpret.(UInt32, t)))
             r = reduce(t; dims=1, init=0f0) do x, y
                 ct.@fpmode flush_to_zero=(x > y) begin
                     x + y

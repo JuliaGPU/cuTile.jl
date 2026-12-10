@@ -382,6 +382,85 @@ end
     @test Array(outh) ≈ [log1p.(xh[:, 1]) expm1.(xh[:, 2])] rtol=eps(Float16)
 end
 
+@testset "rounding to an integral value" begin
+    function round_tile_kernel(out::ct.TileArray, x::ct.TileArray, f)
+        pid = ct.bid(1)
+        ct.store(out, pid, f.(ct.load(x, pid, (8,))))
+        return
+    end
+    function round_scalar_kernel(out::ct.TileArray, x::ct.TileArray, f)
+        i = ct.bid(1)
+        out[i] = f(x[i])
+        return
+    end
+    function round_int_tile_kernel(out::ct.TileArray, x::ct.TileArray, f)
+        pid = ct.bid(1)
+        ct.store(out, pid, f.(Int32, ct.load(x, pid, (8,))))
+        return
+    end
+    function round_int_scalar_kernel(out::ct.TileArray, x::ct.TileArray, f)
+        i = ct.bid(1)
+        out[i] = f(Int32, x[i])
+        return
+    end
+
+    # Ties next to even and odd integers and the values either side of them,
+    # signed zeros, subnormals, and values at and beyond 2^23, from which every
+    # Float32 is an integer.
+    finite = Float32[0.5, -0.5, 1.5, -1.5, 2.5, -2.5, 3.5, -3.5,
+                     prevfloat(0.5f0), -prevfloat(0.5f0), nextfloat(0.5f0), -nextfloat(0.5f0),
+                     0, -0f0, 0.3, -0.3, 1.7, -1.7, 1f-40, -1f-40,
+                     4194304.5, -4194304.5, 4194305.5, -4194305.5, 8388607.5, -8388607.5,
+                     8388608, -8388608, 8388609, -8388609, 1f9, -1f9]
+    x = [finite; Float32[NaN, -NaN, Inf, -Inf, floatmax(Float32), -floatmax(Float32), 1f30, -1f30]]
+
+    @testset "$f" for f in (floor, ceil, trunc, round)
+        out = CUDA.zeros(Float32, length(x))
+        @cuda backend=cuTile blocks=length(x) ÷ 8 round_tile_kernel(out, CuArray(x), f)
+        @test isequal(Array(out), f.(x))
+        out = CUDA.zeros(Float32, length(x))
+        @cuda backend=cuTile blocks=length(x) round_scalar_kernel(out, CuArray(x), f)
+        @test isequal(Array(out), f.(x))
+
+        out = CUDA.zeros(Int32, length(finite))
+        @cuda backend=cuTile blocks=length(finite) ÷ 8 round_int_tile_kernel(out, CuArray(finite), f)
+        @test Array(out) == f.(Int32, finite)
+        out = CUDA.zeros(Int32, length(finite))
+        @cuda backend=cuTile blocks=length(finite) round_int_scalar_kernel(out, CuArray(finite), f)
+        @test Array(out) == f.(Int32, finite)
+    end
+
+    # Ties at the largest magnitude that has them, where `round` has to tell an
+    # even neighbour from an odd one without rounding the comparison.
+    @testset "$T $f" for T in (Float16, ct.BFloat16, Float64), f in (floor, ceil, trunc, round)
+        m = maxintfloat(T) / 4
+        xt = T[0.5, -0.5, 1.5, -1.5, 2.5, -2.5, 0, -0.0, 0.3, -1.7, prevfloat(T(0.5)),
+               m + T(0.5), -(m + T(1.5)), NaN, Inf, -Inf]
+        out = CuArray(zeros(T, length(xt)))
+        @cuda backend=cuTile blocks=length(xt) ÷ 8 round_tile_kernel(out, CuArray(xt), f)
+        @test isequal(Array(out), f.(xt))
+    end
+
+    # The mode of an enclosing `@fpmode` does not reach `round`'s arithmetic,
+    # where Tile IR rejects `Approx` and, for other types than `Float32`,
+    # flushing to zero.
+    function round_fpmode_kernel(out::ct.TileArray, x::ct.TileArray)
+        pid = ct.bid(1)
+        t = ct.load(x, pid, (8,))
+        r = ct.@fpmode rounding_mode=ct.Rounding.Approx flush_to_zero=true begin
+            round.(t)
+        end
+        ct.store(out, pid, r)
+        return
+    end
+    @testset "$T under @fpmode" for T in (Float32, Float64)
+        xt = T.(x)
+        out = CuArray(zeros(T, length(xt)))
+        @cuda backend=cuTile blocks=length(xt) ÷ 8 round_fpmode_kernel(out, CuArray(xt))
+        @test isequal(Array(out), round.(xt))
+    end
+end
+
 @testset "Rounding.Full Float32 division" begin
     function full_div_kernel(out::ct.TileArray{Float32,1}, a::ct.TileArray{Float32,1}, b::ct.TileArray{Float32,1})
         x = ct.load(a, 1, (32,))

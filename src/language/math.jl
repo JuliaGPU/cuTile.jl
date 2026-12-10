@@ -16,9 +16,32 @@ rather than a division followed by a square root. Broadcast it (`rsqrt.(tile)`)
 to apply it element-wise over a tile.
 """
 rsqrt(x::T) where {T <: AbstractFloat} = Intrinsics.rsqrt(x)
-for fn in (:ceil, :floor, :exp, :exp2, :log, :log2, :sqrt,
+for fn in (:exp, :exp2, :log, :log2, :sqrt,
            :sin, :cos, :tan, :sinh, :cosh, :tanh)
     @eval @overlay Base.$fn(x::T) where {T <: ScalarFloat} = Intrinsics.$fn(x)
+end
+
+# Rounding to an integral value. `floor`, `ceil`, `trunc` and `round` reach
+# these methods, and so do `floor`, `ceil` and `round` with an integer result
+# type. Tile IR only has `floor` and `ceil`, so the other two choose between
+# them.
+@overlay Base.round(x::T, ::Base.RoundingMode{:Down}) where {T <: ScalarFloat} = Intrinsics.floor(x)
+@overlay Base.round(x::T, ::Base.RoundingMode{:Up}) where {T <: ScalarFloat} = Intrinsics.ceil(x)
+@overlay Base.round(x::T, ::Base.RoundingMode{:ToZero}) where {T <: ScalarFloat} =
+    ifelse(x < zero(T), Intrinsics.ceil(x), Intrinsics.floor(x))
+@overlay function Base.round(x::T, ::Base.RoundingMode{:Nearest}) where {T <: ScalarFloat}
+    lo = Intrinsics.floor(x)
+    hi = Intrinsics.ceil(x)
+    # A tie goes to the even neighbour. `hi` rather than `lo + 1` keeps the
+    # sign of a zero result, as in `round(-0.5) === -0.0`. The arithmetic does
+    # not take the mode of an enclosing `@fpmode`, which may not apply to `T`
+    # or to these operations.
+    Intrinsics.fpmode_begin(Rounding.NearestEven, false)
+    half = lo * T(0.5)
+    below, above = x - lo, hi - x
+    Intrinsics.fpmode_end()
+    even = ifelse(Intrinsics.floor(half) == half, lo, hi)
+    ifelse(below < above, lo, ifelse(above < below, hi, even))
 end
 
 @overlay Base.abs(x::T) where {T <: ScalarFloat} = Intrinsics.absf(x)
