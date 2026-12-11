@@ -39,6 +39,8 @@ releases](https://github.com/JuliaGPU/cuTile.jl/releases).
 
 *Minor changes*:
 
+- cuTile.jl requires CUDA.jl 6.6, whose `@cuda` accepts splatted keyword
+  arguments, such as a configuration's compiler hints.
 - Launching a kernel costs less host time: a launch with two array arguments
   takes ~1.9 µs instead of ~4.6 µs on an RTX 5080, and one with nine arrays
   ~2.4 µs instead of ~9.2 µs. Converting the arguments and looking up the
