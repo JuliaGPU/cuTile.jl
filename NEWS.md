@@ -22,8 +22,25 @@ releases](https://github.com/JuliaGPU/cuTile.jl/releases).
   the unchecked forms where the value is known to fit
   ([#415](https://github.com/JuliaGPU/cuTile.jl/pull/415)).
 
+*New features*:
+
+- `ct.autotune(f, space)` selects the fastest configuration of a launch, such as
+  its tile sizes and compiler hints, from a search space: it compiles the
+  configurations concurrently, then times those that compiled.
+- `ct.@tuned(space...) do cfg … end` launches with the configuration a tuning
+  record names, or else the first one; with `miss=:search` a launch without a
+  record searches the space first and saves the winner, and with `miss=:error`
+  it throws, for tests that check that shipped records still apply. Records are
+  found by the code the launch compiles to, are kept per package, and can be
+  shipped with a package.
+- The matmul, batched matmul, fused GEMM, FMHA, MoE and layer-norm examples
+  choose their tile sizes and hints with `ct.@tuned`;
+  `examples/benchmarks.jl --search` tunes their launches on the GPU at hand.
+
 *Minor changes*:
 
+- cuTile.jl requires CUDA.jl 6.6, whose `@cuda` accepts splatted keyword
+  arguments, such as a configuration's compiler hints.
 - Launching a kernel costs less host time: a launch with two array arguments
   takes ~1.9 µs instead of ~4.6 µs on an RTX 5080, and one with nine arrays
   ~2.4 µs instead of ~9.2 µs. Converting the arguments and looking up the

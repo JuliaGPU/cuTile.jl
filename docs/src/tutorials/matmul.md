@@ -275,8 +275,9 @@ computes:
   occupancy, which matter a lot for GEMM. See
   [Performance](../man/performance.md).
 
-`examples/matmul.jl` in the repository is this kernel plus both of those, and
-`examples/batchmatmul.jl` extends it to batched operands using trailing batch
+`examples/matmul.jl` in the repository is this kernel plus both of those, with
+its tile sizes and hints chosen by [`ct.@tuned`](../man/performance.md#Tuned-launches),
+and `examples/batchmatmul.jl` extends it to batched operands using trailing batch
 dimensions on `muladd`. For block-scaled FP8 and FP4 matmuls, see
 [`ct.muladd_scaled`](../lib/operations.md#Matrix-multiplication) and
 `examples/blockscaled_matmul.jl`.

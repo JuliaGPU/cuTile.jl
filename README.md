@@ -88,6 +88,10 @@ julia --project=examples examples/benchmarks.jl  # Julia
 uv run python examples/benchmarks.py             # Python (for comparison)
 ```
 
+The Julia examples use their hand-picked tile sizes and hints, or the tuning records an
+earlier run made on this machine; pass `--search` to tune the launches that have none
+first.
+
 Results comparing cuTile.jl 1.2 against cuTile Python 1.7.0 on an RTX 5080 (`tileiras` 13.5.37,
 20 runs, 5 warmup, min time reported):
 

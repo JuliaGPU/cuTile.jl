@@ -633,14 +633,15 @@ function assemble(bytecode::Vector{UInt8}, sm_arch::VersionNumber, opt_level::In
     end
 end
 
-# The compiled form of one configuration of a kernel: its CUBIN, shared by every
-# CUDA context and persisted with the inference result, and the session-local
-# kernels linked from it.
+# The compiled form of one configuration of a kernel: its CUBIN and, once asked
+# for, its digest (see `kernel_digest`), shared by every CUDA context and persisted
+# with the inference result, and the session-local kernels linked from it.
 mutable struct TileCompilerResults
     cubin::Union{Nothing, Vector{UInt8}}
+    digest::Union{Nothing, Vector{UInt8}}
     # linear-scanned by context; usually holds a single entry
     kernels::Vector{Tuple{CuContext, CuFunction}}
-    TileCompilerResults() = new(nothing, Tuple{CuContext, CuFunction}[])
+    TileCompilerResults() = new(nothing, nothing, Tuple{CuContext, CuFunction}[])
 end
 
 # The results of every job of a kernel, attached by CompilerCaching to the
@@ -695,8 +696,40 @@ function compile_or_lookup(job::TileJob)
     # Report before claiming the compilation, which other lookups of this job wait
     # for: the hook may look up the job itself.
     GPUCompiler.run_compile_hook(job)
-    return ensure_cubin!(res) do
-        compile_unhooked(job, ci)
+    ensure_cubin!(() -> compile_unhooked(job, ci), res)
+    # Package images carry the digest, so that a tuned launch of one of their
+    # kernels that finds these results does not have to emit it again.
+    ccall(:jl_generating_output, Cint, ()) == 1 && ensure_digest!(res, job, ci)
+    return res
+end
+
+"""
+    kernel_digest(job::TileJob, [ci]) -> Vector{UInt8}
+
+A hash of what `job` compiles to, which tuning records are keyed by: the Tile IR
+bytecode, emitted without debug information, and the optimization level. The debug
+information holds source paths and line numbers, which differ between installations
+and change when unrelated lines are edited.
+"""
+function kernel_digest(job::TileJob, ci::Core.CodeInstance=infer(job))
+    (; bytecode, opt_level) = emit_tile(job, ci; debuginfo=false)
+    return ObjCache.keyhash(KERNEL_DIGEST_SCHEMA, bytecode, opt_level)
+end
+
+# Bump when the digest stops identifying the same code, e.g. when it covers more
+# inputs; tuning records keyed by an earlier digest no longer match afterwards.
+const KERNEL_DIGEST_SCHEMA = 1
+
+# The digest of `job`, whose results are `res`, computed on first request: it means
+# emitting the code a second time, which only tuning needs.
+function ensure_digest!(res::TileCompilerResults, job::TileJob, ci::Core.CodeInstance)
+    digest = Base.@lock job_results_lock res.digest
+    digest === nothing || return digest
+    digest = kernel_digest(job, ci)
+    Base.@lock job_results_lock begin
+        # another task may have computed it meanwhile, to the same value
+        res.digest === nothing && (res.digest = digest)
+        return res.digest::Vector{UInt8}
     end
 end
 
@@ -900,6 +933,21 @@ Base.@nospecializeinfer function cufunction_compile(@nospecialize(f), @nospecial
     return fun
 end
 
+# The digest of the code `k` launches, kept with its compilation results. Not kept
+# on the kernel: a field more made every launch allocate more.
+function kernel_digest(k::TileKernel{F, TT}) where {F, TT}
+    # as `KernelLookup` compiles it: an omitted `sm_arch` means the device's
+    opts = k.opts
+    opts.sm_arch === nothing && (opts = merge(opts, (; sm_arch=device_sm_arch())))
+    argtypes, const_argtypes = unwrap_argtypes(k.f, TT)
+    world = Base.get_world_counter()
+    job = tile_job(kernel_method_instance(k.f, argtypes, world), world; const_argtypes, opts...)
+    # not through `compile_or_lookup`, which would report the kernel to the
+    # `@device_code_*` hook as if it were compiled again
+    ci = infer(job)
+    return ensure_digest!(cached_results(job, ci), job, ci)
+end
+
 # Tile IR has a 24-bit grid limit per dimension.
 const MAX_GRID_DIM = (1 << 24) - 1
 
@@ -935,6 +983,38 @@ function flatten_params!(arg_exprs, type_exprs, @nospecialize(T), val_expr)
     return
 end
 
+# How launches behave. In a dry run (`dry`), as while `autotune` compiles its
+# candidates, a launch selects and loads its kernel and checks its grid, but
+# returns before submitting it. `observed`, set by `tuned` to identify the code it
+# launches, collects the kernel of every launch, dry runs included. One scoped
+# value rather than two, as every binding makes `with` cost more.
+struct LaunchMode
+    dry::Bool
+    observed::Union{Nothing, Vector{TileKernel}}
+end
+const launch_mode = ScopedValue(LaunchMode(false, nothing))
+
+is_dry_run() = launch_mode[].dry
+
+# Reports a launch of `kernel` with grid `blocks` to the observer, and returns
+# whether it is a dry run.
+function observe_launch(kernel::TileKernel, blocks)
+    mode = launch_mode[]
+    mode.observed === nothing || push!(mode.observed, kernel)
+    mode.dry || return false
+    checked_grid(blocks)
+    return true
+end
+
+# A kernel call acquires its arrays' memory for the launch's stream before calling
+# the kernel, which a dry run, submitting nothing, must not do.
+function CUDACore.kernel_launch(kernel::TileKernel, call::CUDACore.KernelCall{TileBackend};
+                                kwargs...)
+    is_dry_run() && return kernel(call.arguments...; kwargs...)
+    return @invoke CUDACore.kernel_launch(kernel::AbstractKernel, call::CUDACore.KernelCall;
+                                          kwargs...)
+end
+
 # `convert=Val(...)` is the AbstractKernel callable convention from CUDACore;
 # `@cuda` passes `convert=Val(false)` because it converted the arguments
 # already. Arguments are always taken as converted, so direct `kernel(args...)`
@@ -948,14 +1028,15 @@ end
     # facts its `ArraySpec` records, such as alignment.
     tt = Tuple{args...}
     select = if tt == k.parameters[2]
-        :(same_labels(k.labels, labels) ? k.fun : variant_function(k, $tt, labels, $leaves))
+        :(same_labels(k.labels, labels) ? k : variant(k, $tt, labels, $leaves))
     else
-        :(variant_function(k, $tt, labels, $leaves))
+        :(variant(k, $tt, labels, $leaves))
     end
     quote
         labels = overlap_labels(args...)
-        fun = $select
-        launch_params(fun, kernel_params(k.f, args...); kwargs...)
+        kernel = $select
+        observe_launch(kernel, get(kwargs, :blocks, 1)) && return nothing
+        launch_params(kernel.fun, kernel_params(k.f, args...); kwargs...)
         return nothing
     end
 end
@@ -978,9 +1059,8 @@ end
     return :(Base.@_inline_meta; ($(arg_exprs...),))
 end
 
-# Launch `fun` with the parameters `params`, see `kernel_params`.
-@noinline function launch_params(fun::CuFunction, params::P; blocks=1, threads=1,
-                                 kwargs...) where {P <: Tuple}
+# The grid `blocks` of a launch as a tuple, checked against Tile IR's limit.
+function checked_grid(blocks)
     grid_dims = blocks isa Integer ? (blocks,) : blocks
     for (i, dim) in enumerate(grid_dims)
         if dim > MAX_GRID_DIM
@@ -988,6 +1068,13 @@ end
                   "Use multiple kernel launches for larger workloads.")
         end
     end
+    return grid_dims
+end
+
+# Launch `fun` with the parameters `params`, see `kernel_params`.
+@noinline function launch_params(fun::CuFunction, params::P; blocks=1, threads=1,
+                                 kwargs...) where {P <: Tuple}
+    grid_dims = checked_grid(blocks)
     # The implicit KernelState comes last, as in codegen.
     state = KernelState()
     # Note: threads=1 lets the driver use the cubin's EIATTR_REQNTID metadata
@@ -1165,12 +1252,12 @@ end
     return true
 end
 
-# The function of `k` compiled for launch arguments of types `tt` whose arrays,
-# at `leaves`, carry overlap `labels`. Compilation is cached, so this costs a
-# cache lookup.
-@noinline variant_function(k::TileKernel, @nospecialize(tt), labels::Tuple{Vararg{Int}},
-                           leaves) =
-    cufunction(k.f, tt; k.opts..., alias_groups=labels_to_groups(labels, leaves)).fun
+# The kernel `k` compiled for launch arguments of types `tt` whose arrays, at
+# `leaves`, carry overlap `labels`. Compilation is cached, so this costs a cache
+# lookup.
+@noinline variant(k::TileKernel, @nospecialize(tt), labels::Tuple{Vararg{Int}},
+                  leaves)::TileKernel =
+    cufunction(k.f, tt; k.opts..., alias_groups=labels_to_groups(labels, leaves))
 
 # A kernel call compiles from the converted arguments' types, so compile for
 # their overlap pattern here rather than for disjoint arrays and then a variant.
@@ -1236,7 +1323,7 @@ end
                                       compiler_kwargs, f::F,
                                       args::Vararg{Any, N}) where {launch, F, N}
     kernel = compile_converted(compiler_kwargs, f, args...)
-    if launch
+    if launch && !observe_launch(kernel, get(launch_kwargs, :blocks, 1))
         # Acquires the arrays' memory on the launch's stream. Launches the
         # parameters, whose types don't depend on the arrays' layouts, so that
         # the launch is compiled once for all of them.
