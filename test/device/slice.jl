@@ -49,6 +49,19 @@ end
     @test Array(b) == Array(a)[2:3:23]
 end
 
+@testset "slice — 1D step known at run time" begin
+    function kern(a::ct.TileArray{Float32,1}, b::ct.TileArray{Float32,1}, step::Int32)
+        sub = @view a[2:step:23]
+        ct.store(b, 1, ct.load(sub, 1, (8,)))
+        return
+    end
+
+    a = CUDA.rand(Float32, 24)
+    b = CUDA.zeros(Float32, 8)
+    @cuda backend=cuTile kern(a, b, Int32(3))
+    @test Array(b) == Array(a)[2:3:23]
+end
+
 @testset "slice — 2D stepped copy and nested view" begin
     function kern(a::ct.TileArray{Float32,2}, b::ct.TileArray{Float32,2}, step::Int32)
         outer = @view a[2:step:20, 4:2:18]

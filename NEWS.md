@@ -8,6 +8,20 @@ releases](https://github.com/JuliaGPU/cuTile.jl/releases).
 
 ## v1.3 (unreleased)
 
+*Breaking changes*:
+
+- Conversions to an integer type in kernels behave as in Julia: `T(x)`,
+  `convert(T, x)` and storing a tile into an array of another element type keep
+  the value or report an `InexactError`, which fails the launch with a
+  device-side assertion, or compilation for a constant that never fits. Before,
+  a narrowing integer conversion such as `Int8(x)` wrapped, and `Int32(x)`,
+  `trunc(Int32, x)` and `round(Int32, x, RoundToZero)` truncated any float.
+  Write `x % T` to wrap an integer and `unsafe_trunc(T, x)` to truncate a float
+  unchecked. The check is free for a constant that fits and costs little in a
+  memory-bound kernel, but it slowed a compute-bound loop 6–8×; there, prefer
+  the unchecked forms where the value is known to fit
+  ([#415](https://github.com/JuliaGPU/cuTile.jl/pull/415)).
+
 *Minor changes*:
 
 - Launching a kernel costs less host time: a launch with two array arguments
@@ -39,6 +53,15 @@ releases](https://github.com/JuliaGPU/cuTile.jl/releases).
 - A broadcast over a tile can contain a part that involves only scalars, as in
   `tile .+ x .* y`. It used to fail to compile with an unsupported call to
   `_promote_to_tile` ([#423](https://github.com/JuliaGPU/cuTile.jl/pull/423)).
+- A view whose step is known only at run time, such as `@view a[2:step:n]`,
+  compiles: computing its length needed `flipsign`, which had no Tile IR
+  lowering ([#415](https://github.com/JuliaGPU/cuTile.jl/pull/415)).
+- `gather`, `scatter`, tile-indexed atomics and gather/scatter views treat an
+  index that lies outside the array's index type, or an `Int8` or `UInt8`
+  index below 1, as out of bounds. Before, it could wrap to an element in
+  range: an `Int64` index past `typemax(Int32)` into an `Int32`-indexed array,
+  or index `UInt8(0)`, which became element 256
+  ([#415](https://github.com/JuliaGPU/cuTile.jl/pull/415)).
 
 
 ## v1.2 (December 2026)

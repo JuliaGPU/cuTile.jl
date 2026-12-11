@@ -220,6 +220,16 @@ end
     @test Array(out) == expected
 end
 
+@testset "in-kernel `Random.seed!` wraps a seed like the host RNG" begin
+    function k(out::ct.TileArray{Float32, 1}, seed::Int64)
+        Random.seed!(Random.default_rng(), seed)
+        ct.store(out, ct.bid(1), rand(Float32, (512,)))
+        return
+    end
+    out = CUDA.zeros(Float32, 512); @cuda backend=cuTile k(out, -1)
+    @test Array(out) == Array(Random.rand(ct.RNG(-1), Float32, 512))
+end
+
 end
 
 

@@ -97,6 +97,7 @@ v13.3 or newer.
 
 !!! note
 
-    Float-to-integer conversions do not throw in kernels; they truncate toward
-    zero rather than raising `InexactError`. See [Differences from
-    Julia](julia_differences.md#Some-operations-are-non-throwing).
+    Conversions to an integer type check their values as in Julia and report
+    an `InexactError` for one that does not fit; `x % T` and `unsafe_trunc`
+    are the unchecked forms. See [Differences from
+    Julia](julia_differences.md#Unchecked-conversions-are-explicit).

@@ -23,11 +23,30 @@ printing. A `throw` in an arm becomes an assertion that no element takes it.
 Loops whose trip count depends on the element's value are not supported.
 
 
-## Some operations are non-throwing
+## Unchecked conversions are explicit
 
-Float-to-integer conversions such as `Int32(x)`, `trunc(Int32, x)`, and
-`round(Int32, x, RoundToZero)` truncate toward zero rather than throwing
-`InexactError`. They behave like Julia's explicit `unsafe_trunc` primitive.
+Conversions to an integer type check their values as in Julia: `T(x)`,
+`convert(T, x)` and storing a tile into an array of another element type keep
+the value or report an `InexactError`. `Int8(Int16(300))`, `UInt32(Int8(-1))`,
+`Int32(3.5f0)` and `Int32(NaN32)` fail. `trunc(Int32, x)` and
+`round(Int32, x, RoundToZero)` fail only when the truncated value is out of
+range. Like other exceptions (see above), a failed check is a device-side
+assertion: it prints `InexactError` with the failing positions, and the launch
+fails. A conversion of a constant that always runs and does not fit fails
+compilation instead.
+
+The unchecked forms are explicit, as in Julia: `x % T` keeps the low bits of an
+integer, `unsafe_trunc(T, x)` truncates a float toward zero with an unspecified
+result out of range, and `reinterpret(T, x)` keeps the bits of a value of the
+same width. A check costs a few comparisons and an assertion per element. On an
+RTX 5080, that cost nothing for a constant that fits, which Julia converts at
+compile time, or for a kernel converting a 2^26-element `Int64` array to
+`Int32`, which is limited by memory bandwidth. Inside a compute-bound loop it
+can dominate: converting an `Int64` tile to `Int32` once per iteration of a loop
+ran 6–8× slower with the check than with `% Int32`. Where a value is known to
+fit, use the unchecked form. Tile IR does not allow an assertion in the function
+combining the elements of a `reduce` or `accumulate`, so convert before the
+reduction, or use the unchecked form there.
 
 
 ## Scalars in a broadcast take the tile's element type
@@ -39,9 +58,9 @@ the element type of the first tile argument of the same kind (integer,
 floating-point or `Bool`), so `tile .+ 1` stays `Int32` and `tile .* 2.5` stays
 `Float16`. This keeps a literal from widening a narrow tile, and every operation
 on it, to 64 bits. A scalar of an explicit type such as `Int64(1)` is converted
-too. A value the element type cannot hold is not reliably caught: an integer
-constant, as in `uint8_tile .+ 300`, is a compile-time error, but a run-time
-integer can wrap around and a floating-point value can round to infinity.
+too. An integer the element type cannot hold reports an `InexactError`, at
+compile time for a constant (`uint8_tile .+ 300`) and as a device-side
+assertion otherwise, while a floating-point value can round to infinity.
 A part of the broadcast expression that involves only scalars, such as `x .* y`
 in `tile .+ x .* y`, is computed once in the scalars' own types, and its result
 follows the same rules as a scalar argument.

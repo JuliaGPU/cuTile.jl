@@ -299,6 +299,18 @@ end
     @test all(Array(arr) .== 1)   # unchanged (CAS failed)
 end
 
+@testset "atomic_add tile indices that do not fit the array's index type" begin
+    # Wrapping these `Int64` indices into the `Int32`-indexed array would bring
+    # them into range (to 2 and 3); they are out of bounds instead.
+    function atomic_add_wide_kernel(arr::ct.TileArray{Int32,1}, idx::ct.TileArray{Int64,1})
+        ct.atomic_add(arr, ct.load(idx, 1, (4,)), Int32(1))
+        return
+    end
+    arr = CUDA.zeros(Int32, 4)
+    @cuda backend=cuTile atomic_add_wide_kernel(arr, CuArray(Int64[1, 2^32 + 2, -2^32 + 3, 4]))
+    @test Array(arr) == [1, 0, 0, 1]
+end
+
 @testset "atomic_add tile-indexed out-of-bounds" begin
     function atomic_add_oob_kernel(arr::ct.TileArray{Int,1})
         # Index tile is larger than array — OOB elements should be masked

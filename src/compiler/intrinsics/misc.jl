@@ -13,7 +13,7 @@ codegen. `message` must be a compile-time constant. The op is elided when
 @intrinsic assert(cond::Bool, message::String)
 tfunc(𝕃, ::typeof(Intrinsics.assert), @nospecialize(cond), @nospecialize(message)) = Nothing
 efunc(::typeof(Intrinsics.assert), effects::CC.Effects) =
-    CC.Effects(effects; effect_free=CC.ALWAYS_FALSE)
+    CC.Effects(effects; effect_free=CC.ALWAYS_FALSE, nothrow=false)
 function emit_intrinsic!(ctx::CGCtx, ::typeof(Intrinsics.assert), args)
     # Elide the AssertOp when the condition folds to `true`
     get_constant(ctx, args[1]) === Some(true) && return nothing

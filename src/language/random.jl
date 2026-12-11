@@ -602,8 +602,9 @@ Base.Experimental.@consistent_overlay cuTileMethodTable Random.randexp(dims::Int
 Base.Experimental.@consistent_overlay cuTileMethodTable Random.randexp(::Type{T}, dim::Integer, dims::Integer...) where {T<:RandnTypes} =
     Random.randexp(T, Dims((dim, dims...)))
 
+# A seed is bits, so wrap it as the host-side `RNG(seed)` does.
 function Random.seed!(rng::DeviceRNG, seed::Integer)
-    Intrinsics.rng_set_seed(rng.stream, UInt32(seed))
+    Intrinsics.rng_set_seed(rng.stream, seed % UInt32)
     return rng
 end
 

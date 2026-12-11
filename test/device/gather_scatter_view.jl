@@ -87,6 +87,25 @@ end
     @test Array(b) == expected
 end
 
+@testset "GatherScatterView — sparse indices that do not fit the index type" begin
+    # The array is indexed with `Int32`; wrapping these `Int64` rows would bring
+    # them into range (to 2 and 3).
+    function gather_wide(a::ct.TileArray{Float32,2}, b::ct.TileArray{Float32,2},
+                         rows::ct.TileArray{Int64,1})
+        selected = @view a[ct.load(rows, 1, (4,)), Int32(1):Int32(4)]
+        tile = ct.load(selected, (4, 4); padding_mode=ct.PaddingMode.Zero)
+        ct.store(b, (1, 1), tile)
+        return
+    end
+
+    a = CUDA.CuArray(reshape(Float32.(1:16), 4, 4))
+    b = CUDA.fill(-1.0f0, 4, 4)
+    @cuda backend=cuTile gather_wide(a, b, CuArray(Int64[1, 2^32 + 2, -2^32 + 3, 4]))
+    expected = zeros(Float32, 4, 4)
+    expected[[1, 4], :] .= Array(a)[[1, 4], :]
+    @test Array(b) == expected
+end
+
 @testset "GatherScatterView — partial out-of-bounds store" begin
     function scatter_oob(src::ct.TileArray{Float32,2}, dst::ct.TileArray{Float32,2})
         rows = ct.arange(4; start=7)

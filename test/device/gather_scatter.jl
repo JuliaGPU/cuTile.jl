@@ -109,6 +109,65 @@ end
     @test all(result .== 42.0f0)
 end
 
+@testset "indices that do not fit the array's index type are out of bounds" begin
+    # The arrays are indexed with `Int32`; wrapping these `Int64` indices would
+    # bring them into range (to 2 and 3).
+    function gather_wide(out::ct.TileArray{Float32,1}, arr::ct.TileArray{Float32,1},
+                         idx::ct.TileArray{Int64,1})
+        ct.store(out, 1, ct.gather(arr, ct.load(idx, 1, (4,))))
+        return nothing
+    end
+    function scatter_wide(arr::ct.TileArray{Float32,1}, idx::ct.TileArray{Int64,1})
+        ct.scatter(arr, ct.load(idx, 1, (4,)), ct.broadcast_to(ct.Tile(42.0f0), (4,)))
+        return nothing
+    end
+
+    idx = CuArray(Int64[1, 2^32 + 2, -2^32 + 3, 4])
+    out = CUDA.zeros(Float32, 4)
+    @cuda backend=cuTile gather_wide(out, CuArray(Float32[1, 2, 3, 4]), idx)
+    @test Array(out) == [1, 0, 0, 4]
+
+    arr = CUDA.zeros(Float32, 4)
+    @cuda backend=cuTile scatter_wide(arr, idx)
+    @test Array(arr) == [42, 0, 0, 42]
+end
+
+@testset "Bool indices" begin
+    function gather_bool(out::ct.TileArray{Float32,1}, arr::ct.TileArray{Float32,1},
+                         idx::ct.TileArray{Bool,1})
+        ct.store(out, 1, ct.gather(arr, ct.load(idx, 1, (4,))))
+        return nothing
+    end
+    out = CUDA.fill(-1.0f0, 4)
+    @cuda backend=cuTile gather_bool(out, CuArray(Float32[7, 8, 9, 10]), CuArray([true, false, true, false]))
+    @test Array(out) == [7, 0, 7, 0]
+end
+
+@testset "narrow indices below 1 are out of bounds" begin
+    # Converting to 0-based in `UInt8` or `Int8` would wrap 0 to 255 and
+    # `typemin(Int8)` to 127, in range of these arrays.
+    function gather_narrow(out::ct.TileArray{Float32,1}, arr::ct.TileArray{Float32,1},
+                           idx::ct.TileArray{J,1}) where {J}
+        ct.store(out, 1, ct.gather(arr, ct.load(idx, 1, (4,))))
+        return nothing
+    end
+    function scatter_narrow(arr::ct.TileArray{Float32,1}, idx::ct.TileArray{J,1}) where {J}
+        ct.scatter(arr, ct.load(idx, 1, (4,)), ct.broadcast_to(ct.Tile(42.0f0), (4,)))
+        return nothing
+    end
+
+    src = CuArray(Float32.(1:256))
+    for idx in (UInt8[1, 0, 3, 255], Int8[1, typemin(Int8), 3, 127])
+        out = CUDA.zeros(Float32, 4)
+        @cuda backend=cuTile gather_narrow(out, src, CuArray(idx))
+        @test Array(out) == [1, 0, 3, idx[4]]
+
+        arr = CUDA.zeros(Float32, 256)
+        @cuda backend=cuTile scatter_narrow(arr, CuArray(idx))
+        @test findall(!iszero, Array(arr)) == [1, 3, Int(idx[4])]
+    end
+end
+
 #=========================================================================
  Gather with user mask kwarg
 =========================================================================#
