@@ -133,6 +133,34 @@ end
     end
 end
 
+@testset "combiner that returns early" begin
+    function maxof(acc, elem)
+        if acc >= elem
+            return acc
+        end
+        return elem
+    end
+    function early_return_kernel(a::ct.TileArray{Float32,2}, b::ct.TileArray{Float32,1},
+                                 c::ct.TileArray{Float32,2})
+        pid = ct.bid(1)
+        tile = ct.load(a, (pid, 1), (1, 128))
+        ct.store(b, pid, reduce(maxof, tile; dims=2, init=-Inf32))
+        ct.store(c, (pid, 1), accumulate(maxof, tile; dims=2, init=-Inf32))
+        return
+    end
+
+    m, n = 64, 128
+    a = CUDA.randn(Float32, m, n)
+    b = CUDA.zeros(Float32, m)
+    c = CUDA.zeros(Float32, m, n)
+
+    @cuda backend=cuTile blocks=m early_return_kernel(a, b, c)
+
+    a_cpu = Array(a)
+    @test Array(b) == vec(reduce(maxof, a_cpu; dims=2, init=-Inf32))
+    @test Array(c) == accumulate(maxof, a_cpu; dims=2, init=-Inf32)
+end
+
 @testset "reduction dimensions" begin
     function sum_dims_empty_kernel(a::ct.TileArray{Float32,2}, b::ct.TileArray{Float32,2})
         tile = ct.load(a, (1, 1), (8, 16))

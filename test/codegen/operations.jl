@@ -95,6 +95,25 @@ spec4d = ct.ArraySpec{4}(16, true)
             end
         end
 
+        # A combiner that returns from inside a branch: the branch yields the
+        # returned value.
+        @test @filecheck begin
+            @check_label "entry"
+            code_tiled(Tuple{ct.TileArray{Float32,1,Int32,spec1d}}) do a
+                tile = ct.load(a, ct.bid(1), (16,))
+                @check "scan"
+                @check "[[IF:%[0-9]+]] = if"
+                @check "addf"
+                @check "yield [[IF]]"
+                r = accumulate(tile; dims=1, init=0.0f0) do acc, elem
+                    elem > 100.0f0 && return acc
+                    return acc + elem
+                end
+                Base.donotdelete(r)
+                return
+            end
+        end
+
         # Non-commutative combiner pins down the (acc, elem) convention.
         @test @filecheck begin
             @check_label "entry"
@@ -1117,6 +1136,30 @@ spec4d = ct.ArraySpec{4}(16, true)
                 Base.donotdelete(sum(tile; dims=()))
                 Base.donotdelete(sum(tile; dims=3))
                 Base.donotdelete(sum(tile; dims=(3, 4)))
+                return
+            end
+        end
+
+        # A combiner that returns from inside a branch: the branch yields the
+        # returned value.
+        @test @filecheck begin
+            @check_label "entry"
+            code_tiled(Tuple{ct.TileArray{Float32,2,Int32,spec2d}}) do a
+                tile = ct.load(a, ct.bid(1), (4, 16))
+                @check "reduce"
+                @check "[[OUTER:%[0-9]+]] = if"
+                @check "[[INNER:%[0-9]+]] = if"
+                @check "addf"
+                @check "yield [[INNER]]"
+                @check "yield [[OUTER]]"
+                r = reduce(tile; dims=2, init=0.0f0) do acc, elem
+                    if elem > 0.0f0
+                        elem > 100.0f0 && return acc
+                        return acc + elem
+                    end
+                    return acc
+                end
+                Base.donotdelete(r)
                 return
             end
         end

@@ -110,10 +110,6 @@ Base.@nospecializeinfer function emit_kernel!(writer::BytecodeWriter, func_buf::
     # Set up argument values
     arg_values = make_block_args!(cb, length(param_types))
 
-    # Hoist early returns BEFORE token ordering — hoist_returns! rewrites
-    # ReturnNode terminators to YieldOp, which the token pass then extends.
-    hoist_returns!(ctx.sci.entry)
-
     # Run the pass pipeline (normalize, optimize, token ordering, DCE).
     # Returns the dataflow results consumed at consumer codegen sites.
     ctx.divby_info, ctx.bounds_info = run_passes!(sci; alias_groups, const_argtypes,

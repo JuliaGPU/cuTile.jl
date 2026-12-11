@@ -164,3 +164,52 @@ function append_yield_values!(region::Block, values)
                       "expected YieldOp"))
     append!(operands(term), values)
 end
+
+#=============================================================================
+ Early return hoisting
+=============================================================================#
+
+"""
+    hoist_returns!(block::Block)
+
+Rewrite the `ReturnNode` terminators of `IfOp` arms into `YieldOp`s and return
+from the enclosing block instead, because tileiras rejects a return inside an
+`if`. A returned value is yielded by the `IfOp` and returned from its result.
+Nested branches are rewritten innermost first, so successive
+`if ... return end` blocks are hoisted all the way out.
+
+Only an `IfOp` whose arms both return is rewritten. A return from inside a
+loop, and a value returned next to an arm that ends in `unreachable`, are left
+as they are.
+"""
+function hoist_returns!(block::Block)
+    ifs = Tuple{Instruction, Block}[]
+    walk(block; order=:postorder) do inst, parent
+        inst[:stmt] isa IfOp && push!(ifs, (inst, parent))
+        return
+    end
+    for (inst, parent) in ifs
+        op = inst[:stmt]
+        then_ret = terminator(op.then_region)
+        else_ret = terminator(op.else_region)
+        then_ret isa ReturnNode && else_ret isa ReturnNode || continue
+        # A `ReturnNode` without a value is `unreachable`.
+        arms = [(region, ret.val) for (region, ret) in ((op.then_region, then_ret),
+                                                        (op.else_region, else_ret))
+                if isdefined(ret, :val)]
+        T = Union{(value_type(region, val) for (region, val) in arms)...}
+        if T === Nothing || T === Union{}
+            terminator!(op.then_region, YieldOp())
+            terminator!(op.else_region, YieldOp())
+            # Keep a branch that never returns unreachable, so that an
+            # enclosing branch does not take it for a return of `nothing`.
+            terminator!(parent, T === Nothing ? ReturnNode(nothing) : ReturnNode())
+        elseif length(arms) == 2
+            for (region, val) in arms
+                terminator!(region, YieldOp(Any[val]))
+            end
+            result, = extract_carry_results!(parent, inst, Any[T])
+            terminator!(parent, ReturnNode(result))
+        end
+    end
+end

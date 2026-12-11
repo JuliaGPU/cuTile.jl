@@ -404,38 +404,6 @@ emit_terminator!(ctx::CGCtx, ::Nothing) = nothing
 emit_terminator!(ctx::CGCtx, ::ConditionOp) = nothing
 
 #=============================================================================
- Early Return Hoisting
-
- tileiras rejects ReturnNode (cuda_tile.return) inside IfOp (cuda_tile.if)
- regions. This pre-pass rewrites the structured IR so that ReturnNode only
- appears at the top level, replacing nested returns with YieldOp.
-=============================================================================#
-
-"""
-    hoist_returns!(block::Block)
-
-Rewrite `ReturnNode` terminators inside `IfOp` regions into `YieldOp`,
-hoisting the return to the parent block. Operates recursively so that
-nested early returns (multiple successive `if ... return end` patterns)
-are handled automatically.
-
-Only handles the case where BOTH branches of an IfOp terminate with
-ReturnNode (REGION_TERMINATION with 3 children). The 2-child case
-(early return inside a loop) is not handled.
-"""
-function hoist_returns!(block::Block)
-    walk(block; order=:postorder) do inst, blk
-        s = inst[:stmt]
-        s isa IfOp || return
-        terminator(s.then_region) isa ReturnNode || return
-        terminator(s.else_region) isa ReturnNode || return
-        terminator!(s.then_region, YieldOp())
-        terminator!(s.else_region, YieldOp())
-        terminator!(blk, ReturnNode(nothing))
-    end
-end
-
-#=============================================================================
  Loop getfield extraction — uniform, no token special cases
 =============================================================================#
 
