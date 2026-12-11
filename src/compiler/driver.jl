@@ -209,11 +209,13 @@ emit_julia(cache::CacheView, mi::MethodInstance) = emit_julia(mi, infer(cache, m
 """
     emit_structured(ir::IRCode, rettype) -> (StructuredIRCode, rettype, kernel_meta)
 
-Structurize IRCode into StructuredIRCode.
+Structurize IRCode into StructuredIRCode, after splitting tuple-valued phis,
+which Tile IR control flow cannot carry.
 """
 function emit_structured(ir::CC.IRCode, rettype)
     process_meta!(ir)
     kernel_meta = extract_meta(ir)
+    ir = split_tuple_phis!(ir)
     sci = StructuredIRCode(ir)
     return (sci, rettype, kernel_meta)
 end

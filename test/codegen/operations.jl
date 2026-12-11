@@ -1164,6 +1164,24 @@ spec4d = ct.ArraySpec{4}(16, true)
             end
         end
 
+        # A combiner over several operands that returns a tuple from either
+        # arm: the branch yields each element.
+        @test @filecheck begin
+            @check_label "entry"
+            code_tiled(Tuple{ct.TileArray{Float32,2,Int32,spec2d},
+                             ct.TileArray{Int32,2,Int32,spec2d}}) do a, b
+                vals = ct.load(a, ct.bid(1), (4, 16))
+                idxs = ct.load(b, ct.bid(1), (4, 16))
+                @check "reduce"
+                @check "[[IF:%[0-9]+]]:2 = if {{.*}} -> (tile<f32>, tile<i32>)"
+                @check "yield [[IF]]#0, [[IF]]#1"
+                r = mapreduce(identity, (x, y) -> x[1] >= y[1] ? x : y, vals, idxs;
+                              dims=2, init=(-Inf32, Int32(0)))
+                Base.donotdelete(r)
+                return
+            end
+        end
+
         @test_throws "region dimension(s) must be ≥ 1, got 0" code_tiled(
             Tuple{ct.TileArray{Float32,2,Int32,spec2d}}) do a
             pid = ct.bid(1)
@@ -1977,6 +1995,71 @@ end
         end
     end
 
+    @testset "if yielding a tuple" begin
+        # Julia leaves a tuple that is used whole as one branch result; the
+        # branch yields each element instead, also of a nested tuple.
+        @test @filecheck begin
+            @check_label "entry"
+            code_tiled(Tuple{ct.TileArray{Float32,1,Int32,spec1d}, Int32}) do a, n
+                tile = ct.load(a, ct.bid(1), (16,))
+                @check "if {{.*}} -> (tile<16xf32>, tile<16xf32>, tile<i32>)"
+                p = n > Int32(0) ? ((tile, tile .+ 1f0), n) : ((tile .* 2f0, tile), Int32(1))
+                Base.donotdelete(p)
+                return
+            end
+        end
+    end
+
+    @testset "loop carrying a tuple" begin
+        # Julia keeps a loop-carried tuple whole when it starts from a tuple
+        # argument; the loop carries each element instead, also of a nested
+        # tuple.
+        @test @filecheck begin
+            @check_label "entry"
+            code_tiled(Tuple{ct.TileArray{Float32,1,Int32,spec1d}, Int32,
+                             Tuple{Float32,Float32}}) do a, n, p
+                # The loop's guard is removed: its elements are read once.
+                @check_not "if {{.*}}tile<f32>"
+                @check "for {{.*}} -> (tile<f32>, tile<f32>)"
+                @check_not "yield"
+                for i in Int32(1):n
+                    p = (p[1] * 2f0, p[2] + 1f0)
+                end
+                tile = ct.load(a, ct.bid(1), (16,))
+                ct.store(a, ct.bid(1), tile .* p[1] .+ p[2])
+                return
+            end
+        end
+        # A carry whose next value is another carry. IRStructurizer does not
+        # make a `for` of such a loop, with or without tuples (the same happens
+        # to `x, y = y, x + y`), so this only checks the per-element carries.
+        @test @filecheck begin
+            @check_label "entry"
+            code_tiled(Tuple{ct.TileArray{Float32,1,Int32,spec1d}, Int32,
+                             Tuple{Float32,Float32}}) do a, n, p
+                @check "iter_values({{.*}}) : tile<i32>, tile<f32>, tile<f32>"
+                for i in Int32(1):n
+                    p = (p[2], p[1] + p[2])
+                end
+                tile = ct.load(a, ct.bid(1), (16,))
+                ct.store(a, ct.bid(1), tile .* p[1] .+ p[2])
+                return
+            end
+        end
+        @test @filecheck begin
+            @check_label "entry"
+            code_tiled(Tuple{ct.TileArray{Float32,1,Int32,spec1d}, Float32,
+                             Tuple{Tuple{Float32,Float32},Float32}}) do a, x, p
+                @check "loop iter_values({{.*}}) : tile<f32>, tile<f32>, tile<f32> ->"
+                while p[1][1] < x
+                    p = ((p[1][1] + p[2], p[1][2]), p[2] + 1f0)
+                end
+                Base.donotdelete(p)
+                return
+            end
+        end
+    end
+
     @testset "for" begin
         @test @filecheck begin
             @check_label "entry"
@@ -2539,6 +2622,42 @@ end
                 end
                 f(x) = x > 0f0 ? checked(x) : 0f0
                 ct.store(a, 1, f.(tile))
+                return
+            end
+        end
+
+        # A branch that yields a tuple used whole selects each element, or
+        # keeps the branch on a uniform condition.
+        @test @filecheck begin
+            @check_label "entry"
+            @check_not "= if"
+            @check "select"
+            @check "select"
+            @check "addf"
+            @check_not "= if"
+            code_tiled(Tuple{ct.TileArray{Float32,1,Int32,spec1d},
+                             Tuple{Float32,Int32}, Tuple{Float32,Int32}}) do a, l, r
+                tile = ct.load(a, 1, (16,))
+                function s(x)
+                    p = x > 0f0 ? l : r
+                    Base.donotdelete(p)
+                    p[1] + 1f0
+                end
+                ct.store(a, 1, s.(tile))
+                return
+            end
+        end
+        @test @filecheck begin
+            @check_label "entry"
+            @check "if {{.*}} -> (tile<16xf32>, tile<f32>"
+            code_tiled(Tuple{ct.TileArray{Float32,1,Int32,spec1d}, Float32}) do a, c
+                tile = ct.load(a, 1, (16,))
+                function u(x)
+                    p = c > 0f0 ? (x, 1f0) : (-x, -1f0)
+                    Base.donotdelete(p)
+                    p[1] * p[2]
+                end
+                ct.store(a, 1, u.(tile))
                 return
             end
         end

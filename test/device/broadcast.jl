@@ -1074,6 +1074,46 @@ end
     @test O[:, 5:8] == piecewise.(X)
 end
 
+@testset "scalar functions with branches that yield a tuple" begin
+    # A tuple used whole after the branch: selected per element on a
+    # per-element condition, yielded by the branch on a uniform one.
+    function signed_abs(v)
+        p = v > 0f0 ? (v, 1f0) : (-v, -1f0)
+        Base.donotdelete(p)
+        p[1] * p[2] + p[2]
+    end
+    function scaled(v, c)
+        p = c > 0f0 ? (v, 2f0) : (-v, 3f0)
+        Base.donotdelete(p)
+        p[1] * p[2]
+    end
+    function pick(v, l, r)
+        p = v > 0f0 ? l : r
+        Base.donotdelete(p)
+        p[1] * v + Float32(p[2])
+    end
+    function tuple_branch_kernel(out::ct.TileArray{Float32,2}, x::ct.TileArray{Float32,2}, c::Float32,
+                                 l::Tuple{Float32,Int32}, r::Tuple{Float32,Int32})
+        t = ct.load(x, (1, 1), (64, 1))
+        ct.store(out, (1, 1), signed_abs.(t))
+        ct.store(out, (1, 2), map(v -> scaled(v, c), t))
+        ct.store(out, (1, 3), map(v -> pick(v, l, r), t))
+        return
+    end
+
+    x = CUDA.randn(Float32, 64, 1)
+    X = Array(x)
+    l, r = (2f0, Int32(5)), (-3f0, Int32(7))
+    for c in (1f0, -1f0)
+        out = CUDA.zeros(Float32, 64, 3)
+        @cuda backend=cuTile tuple_branch_kernel(out, x, c, l, r)
+        O = Array(out)
+        @test O[:, 1] == signed_abs.(vec(X))
+        @test O[:, 2] == scaled.(vec(X), c)
+        @test O[:, 3] ≈ pick.(vec(X), Ref(l), Ref(r))
+    end
+end
+
 @testset "scalar functions with loops" begin
     # A loop whose trip count is the same for all elements runs once for the
     # whole tile, its carries holding a value per element.
