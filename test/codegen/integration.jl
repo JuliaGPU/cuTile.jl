@@ -1,6 +1,3 @@
-
-import IRStructurizer
-
 #=============================================================================
  Type Support
 =============================================================================#
@@ -67,27 +64,31 @@ end
  Rewrite Pipeline
 =============================================================================#
 
-@testset "comparison rewrite preserves the type of kernel arguments" begin
-    sci, _ = only(IRStructurizer.code_structured(Tuple{Int,Int,Int}) do a::Int, b::Int, y::Int
+@testset "unbounded signed sums may wrap before comparison" begin
+    # plain Julia IR, structurized as cuTile's front end does
+    ir, _ = only(cuTile.R.code_structured(Tuple{Int,Int,Int}; profile = :single_exit) do a::Int, b::Int, y::Int
         a + (b + 1) <= y
     end)
+    cuTile.R.exclusive_loops!(ir)
 
-    ct.run_passes!(sci)
+    ct.run_passes!(ir)
 
-    addis = [inst for inst in IRStructurizer.instructions(sci.entry)
-             if let call = IRStructurizer.resolve_call(sci.entry, inst)
-                 call !== nothing && first(call) === ct.Intrinsics.addi
-             end]
-    @test length(addis) == 1
-    @test IRStructurizer.value_type(only(addis)) === ct.Tile{Int,Tuple{}}
+    calls_of(f) = filter(op -> ct.callee(ir, op) === f, all_ops(ir))
+    addis = calls_of(ct.Intrinsics.addi)
+    @test length(addis) == 2
+    @test all(op -> cuTile.R.type(ir, ct.result(ir, op)) === ct.Tile{Int,Tuple{}}, addis)
 
-    cmpis = [inst for inst in IRStructurizer.instructions(sci.entry)
-             if let call = IRStructurizer.resolve_call(sci.entry, inst)
-                 call !== nothing && first(call) === ct.Intrinsics.cmpi
-             end]
+    cmpis = calls_of(ct.Intrinsics.cmpi)
     @test length(cmpis) == 1
-    _, operands = IRStructurizer.resolve_call(sci.entry, only(cmpis))
-    @test operands[3] === ct.ComparisonPredicate.LessThan
+    @test ct.R.operands(ir, only(cmpis), :args)[3] === cuTile.R.Literal(ct.ComparisonPredicate.LessThanOrEqual)
+
+    # With a bound on the sum the rule can fire. The new addition takes
+    # only kernel arguments and must still produce a scalar tile.
+    info = ct.DataflowResult(ct.BoundsAnalysis(), ir)
+    info[ct.result(ir, last(addis))] = ct.IntRange(1, 16)
+    @test ct.rewrite_patterns!(ir, ct.COMPARISON_RULES; context=info) == 1
+    add = only(calls_of(ct.Intrinsics.addi))
+    @test ct.R.type(ir, ct.result(ir, add)) === ct.Tile{Int,Tuple{}}
 end
 
 #=============================================================================
@@ -258,10 +259,9 @@ signed_or_int32(x::Int32) = x == 77 ? throw(ArgumentError("Int32 method")) : x
             @check "for %loopIdx in"
             @check "loop iter_values"
             # The store MUST use a column index derived from loopIdx, not the spinloop result
-            # After 1→0 index conversion, the store uses (loopIdx - 1)
+            # `Int32(1):num_iters` counts loopIdx from 0, the 0-based index the store takes
             # With row-major Tile IR, indices are reversed: Julia (row, col) → TileIR [col, row]
-            @check "[[IDX:%.+]] = subi %loopIdx"
-            @check "store_view_tko{{.*}}[[[IDX]], %{{[^,]+}}]"
+            @check "store_view_tko{{.*}}[%loopIdx, %{{[^,]+}}]"
             code_tiled(Tuple{ct.TileArray{Float32,2,Int32,spec}, ct.TileArray{Int32,1,Int32,spec1d},
                            Int32, ct.Constant{Int,4}, ct.Constant{Int,4}}) do DB, Locks, num_iters, GROUP_SIZE_M, TILE_N
                 bid_m = ct.bid(1)
@@ -527,14 +527,15 @@ signed_or_int32(x::Int32) = x == 77 ? throw(ArgumentError("Int32 method")) : x
         # Hoisting runs an operation even when the loop doesn't. Divisions by
         # a value that may be zero or -1, and loads without bounds checks, stay
         # in the loop; a division by another constant, and a checked view load,
-        # don't.
+        # don't. (`while k <= n` stays a general loop; what it computes is tested
+        # on the device.)
         spec1d = ct.ArraySpec{1}(16, true)
         @test @filecheck begin
             @check_label "entry"
             @check "divi"
             @check "load_view_tko"
             @check_not "load_view_tko"
-            @check "for %loopIdx in"
+            @check "loop iter_values"
             @check "divi"
             @check "remi"
             @check "divi"
@@ -653,8 +654,7 @@ signed_or_int32(x::Int32) = x == 77 ? throw(ArgumentError("Int32 method")) : x
                                  ct.TileArray{Float32,1,Int32,spec},
                                  Int32}) do a, b, lim
                     pid = ct.bid(1)
-                    off = (pid - Int32(1)) * Int32(16)
-                    c = off .+ ct.arange(16)
+                    c = ct.arange(16)
                     mask = c .≤ lim
                     tile = ct.gather(a, c; mask)
                     ct.store(b, pid, tile)
@@ -671,8 +671,8 @@ signed_or_int32(x::Int32) = x == 77 ? throw(ArgumentError("Int32 method")) : x
             # operand `addi(s, iota)`.
             @test @filecheck implicit_check_not="less_than_or_equal" begin
                 @check_label "entry"
-                @check "[[S:%[^ ]+]] = addi [[U:%[^,]+]], [[U]] :"
-                @check "[[D:%[^ ]+]] = addi [[S]], [[S]] :"
+                @check "[[S:%[^ ]+]] = addi [[U:%[^,]+]], [[U]] overflow<no_wrap> :"
+                @check "[[D:%[^ ]+]] = addi [[S]], [[S]] overflow<no_wrap> :"
                 @check_dag "cmpi less_than"
                 @check_dag "subi [[D]],"
                 @check "load_ptr_tko"
@@ -836,6 +836,18 @@ signed_or_int32(x::Int32) = x == 77 ? throw(ArgumentError("Int32 method")) : x
                 code_tiled(Tuple{Int32}) do x
                     x != Int32(0) || throw(DivideError())
                     return
+                end
+            end
+        end
+
+        @testset "every path throws" begin
+            @test @filecheck begin
+                @check "assert {{.*}}ArgumentError: positive"
+                @check "assert {{.*}}ArgumentError: not positive"
+                @check "return"
+                code_tiled(Tuple{Int32}) do x
+                    x > Int32(0) ? throw(ArgumentError("positive")) :
+                                   throw(ArgumentError("not positive"))
                 end
             end
         end

@@ -68,14 +68,14 @@ end
 #  - Public-query consumers (`div_by` in this file, `divby_query` in the
 #    assume pass) collapse 0 to 1 — there's no concrete divisor to assert.
 function operand_value(::DivByAnalysis, r::DataflowResult, @nospecialize(op))
-    op isa Integer && return integer_divisor(op)
-    op isa QuoteNode && op.value isa Integer && return integer_divisor(op.value)
     op isa LatticeAnchor && return r[op]
+    c = constant_operand(r.ir, op)
+    c isa Integer && return integer_divisor(c)
     return 1
 end
 
 function transfer(a::DivByAnalysis, r::DataflowResult, @nospecialize(func),
-                  ops, block::Block, ::Any)
+                  ops, ir::R.IR, op::Op)
     # Arithmetic on integer tiles
     if func === Intrinsics.addi || func === Intrinsics.subi
         length(ops) >= 2 || return 1
@@ -110,15 +110,13 @@ function transfer(a::DivByAnalysis, r::DataflowResult, @nospecialize(func),
     # `_passes/dataflow_analysis.py`.
     if func === Intrinsics.offset
         length(ops) >= 2 || return 1
-        base_T = value_type(block, ops[1])
-        base_T = base_T === nothing ? Any : CC.widenconst(base_T)
+        base_T = CC.widenconst(R.operand_type(ir, ops[1]))
         elem_T = ptr_pointee(base_T)
         elem_T === nothing && return 1
         # Result shape mirrors the offsets shape (base is 0-D by ptr_pointee
         # above). Bail out for tile-shaped offsets — the result is a tile of
         # pointers and divby of those is tileiras's job, not ours.
-        off_T = value_type(block, ops[2])
-        off_T = off_T === nothing ? Any : CC.widenconst(off_T)
+        off_T = CC.widenconst(R.operand_type(ir, ops[2]))
         is_scalar_tile_shape(off_T) || return 1
         elem_bytes = sizeof(elem_T)
         ptr_div = operand_value(a, r, ops[1])
@@ -134,9 +132,8 @@ function transfer(a::DivByAnalysis, r::DataflowResult, @nospecialize(func),
     # Constant op: derive |scalar| if integer (0 stays 0, the ∞-divisor).
     if func === Intrinsics.constant
         length(ops) >= 2 || return 1
-        sv = ops[2]
+        sv = constant_operand(ir, ops[2])
         sv isa Integer && return integer_divisor(sv)
-        sv isa QuoteNode && sv.value isa Integer && return integer_divisor(sv.value)
         return 1
     end
 
@@ -144,11 +141,11 @@ function transfer(a::DivByAnalysis, r::DataflowResult, @nospecialize(func),
     # `DivBy`, otherwise passes through. The predicate is resolved
     # through `constant_operand`: pass-constructed assumes embed the
     # `AssumePredicate` value directly in the operand list, user-written
-    # ones arrive as a `QuoteNode` or const-inferred SSAValue.
+    # ones arrive as a `QuoteNode` or a value inference made constant.
     if func === Intrinsics.assume
         length(ops) >= 2 || return 1
         x_div = operand_value(a, r, ops[1])
-        pred = constant_operand(block, ops[2])
+        pred = constant_operand(ir, ops[2])
         if pred isa DivBy
             d = pred.divisor
             return d > 0 ? lcm(max(x_div, 1), d) : x_div
@@ -169,8 +166,8 @@ function transfer(a::DivByAnalysis, r::DataflowResult, @nospecialize(func),
     if func === Intrinsics.bitcast
         length(ops) >= 2 || return 1
         x_div = operand_value(a, r, ops[1])
-        src_T = bitinteger_eltype(value_type(block, ops[1]))
-        dst_T = bitinteger_eltype(constant_operand(block, ops[2]))
+        src_T = bitinteger_eltype(R.operand_type(ir, ops[1]))
+        dst_T = bitinteger_eltype(constant_operand(ir, ops[2]))
         (src_T === nothing || dst_T === nothing ||
          bitinteger_width(src_T) != bitinteger_width(dst_T)) && return 1
         (src_T <: Signed) == (dst_T <: Signed) && return x_div
@@ -181,9 +178,9 @@ function transfer(a::DivByAnalysis, r::DataflowResult, @nospecialize(func),
     if func === Intrinsics.exti
         length(ops) >= 3 || return 1
         x_div = operand_value(a, r, ops[1])
-        s = constant_operand(block, ops[3])
-        src_T = bitinteger_eltype(value_type(block, ops[1]))
-        dst_T = bitinteger_eltype(constant_operand(block, ops[2]))
+        s = constant_operand(ir, ops[3])
+        src_T = bitinteger_eltype(R.operand_type(ir, ops[1]))
+        dst_T = bitinteger_eltype(constant_operand(ir, ops[2]))
         (src_T === nothing || dst_T === nothing) && return 1
         src_s = src_T <: Signed ? Signedness.Signed : Signedness.Unsigned
         dst_s = dst_T <: Signed ? Signedness.Signed : Signedness.Unsigned
@@ -194,7 +191,7 @@ function transfer(a::DivByAnalysis, r::DataflowResult, @nospecialize(func),
     if func === Intrinsics.trunci
         length(ops) >= 2 || return 1
         x_div = operand_value(a, r, ops[1])
-        T = ops[2] isa Type ? ops[2] : (ops[2] isa QuoteNode && ops[2].value isa Type ? ops[2].value : nothing)
+        T = constant_operand(ir, ops[2])
         T isa Type && T <: Integer || return x_div
         bw = sizeof(T) * 8
         return gcd(x_div, 1 << bw)
@@ -202,7 +199,7 @@ function transfer(a::DivByAnalysis, r::DataflowResult, @nospecialize(func),
 
     # Field access on a TileArray-typed Argument: derive from the ArraySpec.
     if func === Base.getfield
-        ref = decode_tilearray_field(block, ops)
+        ref = decode_tilearray_field(ir, ops)
         ref === nothing && return 1
         return tilearray_field_divby(ref)
     end
@@ -267,11 +264,11 @@ end
 const DivByInfo = DataflowResult{DivByAnalysis, Int}
 
 """
-    analyze_divisibility(sci::StructuredIRCode) -> DivByInfo
+    analyze_divisibility(ir) -> DivByInfo
 
-Run forward divisibility analysis on `sci`.
+Run forward divisibility analysis on `ir`.
 """
-analyze_divisibility(sci::StructuredIRCode) = analyze(DivByAnalysis(), sci)::DivByInfo
+analyze_divisibility(ir::R.IR) = analyze_or_give_up(DivByAnalysis(), ir)::DivByInfo
 
 """
     div_by(info, op) -> Int
@@ -280,13 +277,10 @@ Resolve an operand to its known divisor (≥ 1). Returns `1` for unknown
 or non-integer operands.
 """
 function div_by(info::DivByInfo, @nospecialize(op))
-    if op isa Integer
-        v = integer_divisor(op)
+    c = op isa LatticeAnchor ? nothing : constant_operand(info.ir, op)
+    if c isa Integer
+        v = integer_divisor(c)
         return v == 0 ? 1 : v
-    end
-    op isa QuoteNode && op.value isa Integer && return begin
-        v = integer_divisor(op.value)
-        v == 0 ? 1 : v
     end
     if op isa LatticeAnchor
         v = info[op]

@@ -1,10 +1,10 @@
 # Canonicalization Passes
 #
-# Imperative passes that canonicalize the SCI before optimization.
+# Imperative passes that canonicalize the IR before optimization.
 
-function canonicalize!(sci::StructuredIRCode)
-    scalar_elim_pass!(sci)
-    lower_intr_pass!(sci)
+function canonicalize!(ir::R.IR)
+    scalar_elim_pass!(ir)
+    lower_intr_pass!(ir)
 end
 
 
@@ -14,156 +14,160 @@ end
 
 # Lowers Julia Core intrinsics and builtins to cuTile Intrinsics.
 
-const INTRINSIC_RULES = RewriteRule[
+# Require matching element types for both operands.
+same_eltype(a::Symbol, b::Symbol) = (match, driver) ->
+    eltype(R.operand_type(driver.ir, match.bindings[a])) ===
+    eltype(R.operand_type(driver.ir, match.bindings[b]))
+
+const INTRINSIC_RULES = R.RewriteRule[
     # Integer arithmetic
-    @rewrite Core.Intrinsics.add_int(~x, ~y) => Intrinsics.addi(~x, ~y)
-    @rewrite Core.Intrinsics.sub_int(~x, ~y) => Intrinsics.subi(~x, ~y)
-    @rewrite Core.Intrinsics.mul_int(~x, ~y) => Intrinsics.muli(~x, ~y)
-    @rewrite Core.Intrinsics.neg_int(~x)     => Intrinsics.negi(~x)
+    R.@rewrite Core.Intrinsics.add_int(~x, ~y) => k"tile.addi"(~x, ~y)
+    R.@rewrite Core.Intrinsics.sub_int(~x, ~y) => k"tile.subi"(~x, ~y)
+    R.@rewrite Core.Intrinsics.mul_int(~x, ~y) => k"tile.muli"(~x, ~y)
+    R.@rewrite Core.Intrinsics.neg_int(~x)     => k"tile.negi"(~x)
+    # the remainder of the `steprange_last` overlay
+    R.@rewrite Core.Intrinsics.urem_int(~x, ~y) => k"tile.remi"(~x, ~y, $(Signedness.Unsigned))
+    # the wider counters of `R.exclusive_loops!`
+    R.@rewrite Core.Intrinsics.sext_int(~T, ~x) => k"tile.exti"(~x, ~T, $(Signedness.Signed))
+    R.@rewrite Core.Intrinsics.zext_int(~T, ~x) => k"tile.exti"(~x, ~T, $(Signedness.Unsigned))
+    R.@rewrite Core.Intrinsics.trunc_int(~T, ~x) => k"tile.trunci"(~x, ~T)
 
     # Integer comparison
-    @rewrite Core.Intrinsics.slt_int(~x, ~y) =>
-            Intrinsics.cmpi(~x, ~y, $(ComparisonPredicate.LessThan), $(Signedness.Signed))
-    @rewrite Core.Intrinsics.sle_int(~x, ~y) =>
-            Intrinsics.cmpi(~x, ~y, $(ComparisonPredicate.LessThanOrEqual), $(Signedness.Signed))
-    @rewrite Core.Intrinsics.ult_int(~x, ~y) =>
-            Intrinsics.cmpi(~x, ~y, $(ComparisonPredicate.LessThan), $(Signedness.Unsigned))
-    @rewrite Core.Intrinsics.ule_int(~x, ~y) =>
-            Intrinsics.cmpi(~x, ~y, $(ComparisonPredicate.LessThanOrEqual), $(Signedness.Unsigned))
+    R.@rewrite Core.Intrinsics.slt_int(~x, ~y) =>
+            k"tile.cmpi"(~x, ~y, $(ComparisonPredicate.LessThan), $(Signedness.Signed))
+    R.@rewrite Core.Intrinsics.sle_int(~x, ~y) =>
+            k"tile.cmpi"(~x, ~y, $(ComparisonPredicate.LessThanOrEqual), $(Signedness.Signed))
+    R.@rewrite Core.Intrinsics.ult_int(~x, ~y) =>
+            k"tile.cmpi"(~x, ~y, $(ComparisonPredicate.LessThan), $(Signedness.Unsigned))
+    R.@rewrite Core.Intrinsics.ule_int(~x, ~y) =>
+            k"tile.cmpi"(~x, ~y, $(ComparisonPredicate.LessThanOrEqual), $(Signedness.Unsigned))
 
     # Bitwise
-    @rewrite Core.Intrinsics.and_int(~x, ~y) => Intrinsics.andi(~x, ~y)
-    @rewrite Core.Intrinsics.or_int(~x, ~y)  => Intrinsics.ori(~x, ~y)
-    @rewrite Core.Intrinsics.xor_int(~x, ~y) => Intrinsics.xori(~x, ~y)
+    R.@rewrite Core.Intrinsics.and_int(~x, ~y) => k"tile.andi"(~x, ~y)
+    R.@rewrite Core.Intrinsics.or_int(~x, ~y)  => k"tile.ori"(~x, ~y)
+    R.@rewrite Core.Intrinsics.xor_int(~x, ~y) => k"tile.xori"(~x, ~y)
+
+    # Keep Julia's `not_int(x === y)` until loop promotion has recognized
+    # the range emptiness test. Then emit one integer comparison.
+    R.@rewrite(Core.Intrinsics.not_int(one_use(k"tile.egal"(~x::Union{ScalarInt, Tile{<:ScalarInt}},
+                                                            ~y::Union{ScalarInt, Tile{<:ScalarInt}}))) =>
+               k"tile.cmpi"(~x, ~y, $(ComparisonPredicate.NotEqual), $(Signedness.Signed)),
+               same_eltype(:x, :y))
 
     # not_int: xori with all-ones constant (type-dependent). Unlike the binary
     # bitwise ops above, the constant makes these rules type-directed, so each
     # one has to admit the scalar form too (`!` on a Bool, `~` on an integer).
-    @rewrite Core.Intrinsics.not_int(~x::Union{Bool, Tile{Bool}})     => Intrinsics.xori(~x, $(true))
-    @rewrite Core.Intrinsics.not_int(~x::Union{Int32, Tile{Int32}})   => Intrinsics.xori(~x, $(Int32(-1)))
-    @rewrite Core.Intrinsics.not_int(~x::Union{Int64, Tile{Int64}})   => Intrinsics.xori(~x, $(Int64(-1)))
-    @rewrite Core.Intrinsics.not_int(~x::Union{UInt32, Tile{UInt32}}) => Intrinsics.xori(~x, $(~UInt32(0)))
-    @rewrite Core.Intrinsics.not_int(~x::Union{UInt64, Tile{UInt64}}) => Intrinsics.xori(~x, $(~UInt64(0)))
+    R.@rewrite Core.Intrinsics.not_int(~x::Union{Bool, Tile{Bool}})     => k"tile.xori"(~x, $(true))
+    R.@rewrite Core.Intrinsics.not_int(~x::Union{Int32, Tile{Int32}})   => k"tile.xori"(~x, $(Int32(-1)))
+    R.@rewrite Core.Intrinsics.not_int(~x::Union{Int64, Tile{Int64}})   => k"tile.xori"(~x, $(Int64(-1)))
+    R.@rewrite Core.Intrinsics.not_int(~x::Union{UInt32, Tile{UInt32}}) => k"tile.xori"(~x, $(~UInt32(0)))
+    R.@rewrite Core.Intrinsics.not_int(~x::Union{UInt64, Tile{UInt64}}) => k"tile.xori"(~x, $(~UInt64(0)))
 
     # Float arithmetic
-    @rewrite Core.Intrinsics.add_float(~x, ~y) => Intrinsics.addf(~x, ~y)
-    @rewrite Core.Intrinsics.sub_float(~x, ~y) => Intrinsics.subf(~x, ~y)
-    @rewrite Core.Intrinsics.mul_float(~x, ~y) => Intrinsics.mulf(~x, ~y)
-    @rewrite Core.Intrinsics.div_float(~x, ~y) => Intrinsics.divf(~x, ~y)
-    @rewrite Core.Intrinsics.neg_float(~x)     => Intrinsics.negf(~x)
+    R.@rewrite Core.Intrinsics.add_float(~x, ~y) => k"tile.addf"(~x, ~y)
+    R.@rewrite Core.Intrinsics.sub_float(~x, ~y) => k"tile.subf"(~x, ~y)
+    R.@rewrite Core.Intrinsics.mul_float(~x, ~y) => k"tile.mulf"(~x, ~y)
+    R.@rewrite Core.Intrinsics.div_float(~x, ~y) => k"tile.divf"(~x, ~y)
+    R.@rewrite Core.Intrinsics.neg_float(~x)     => k"tile.negf"(~x)
     # `muladd` may be computed fused (rounded once) or as a multiply and an add;
     # Tile IR has a native `fma`, so always fuse.
-    @rewrite Core.Intrinsics.muladd_float(~x, ~y, ~z) => Intrinsics.fma(~x, ~y, ~z)
+    R.@rewrite Core.Intrinsics.muladd_float(~x, ~y, ~z) => k"tile.fma"(~x, ~y, ~z)
     # Base's `asin` and `acos` call `sqrt_llvm` directly.
-    @rewrite Core.Intrinsics.sqrt_llvm(~x) => Intrinsics.sqrt(~x)
+    R.@rewrite Core.Intrinsics.sqrt_llvm(~x) => k"tile.sqrt"(~x)
 
     # Float comparison
-    @rewrite Core.Intrinsics.lt_float(~x, ~y) =>
-            Intrinsics.cmpf(~x, ~y, $(ComparisonPredicate.LessThan))
-    @rewrite Core.Intrinsics.le_float(~x, ~y) =>
-            Intrinsics.cmpf(~x, ~y, $(ComparisonPredicate.LessThanOrEqual))
-    @rewrite Core.Intrinsics.eq_float(~x, ~y) =>
-            Intrinsics.cmpf(~x, ~y, $(ComparisonPredicate.Equal))
-    @rewrite Core.Intrinsics.ne_float(~x, ~y) =>
-            Intrinsics.cmpf(~x, ~y, $(ComparisonPredicate.NotEqual), $(ComparisonOrdering.Unordered))
+    R.@rewrite Core.Intrinsics.lt_float(~x, ~y) =>
+            k"tile.cmpf"(~x, ~y, $(ComparisonPredicate.LessThan))
+    R.@rewrite Core.Intrinsics.le_float(~x, ~y) =>
+            k"tile.cmpf"(~x, ~y, $(ComparisonPredicate.LessThanOrEqual))
+    R.@rewrite Core.Intrinsics.eq_float(~x, ~y) =>
+            k"tile.cmpf"(~x, ~y, $(ComparisonPredicate.Equal))
+    R.@rewrite Core.Intrinsics.ne_float(~x, ~y) =>
+            k"tile.cmpf"(~x, ~y, $(ComparisonPredicate.NotEqual), $(ComparisonOrdering.Unordered))
 
     # Bitcast (reinterpret): Core.Intrinsics.bitcast(T, x) → Intrinsics.bitcast(x, T)
-    @rewrite Core.Intrinsics.bitcast(~T, ~x) => Intrinsics.bitcast(~x, ~T)
+    R.@rewrite Core.Intrinsics.bitcast(~T, ~x) => k"tile.bitcast"(~x, ~T)
 
     # Builtins
-    @rewrite (===)(~x, ~y) => Intrinsics.egal(~x, ~y)
-    @rewrite Core.ifelse(~c, ~x, ~y) => Intrinsics.select(~c, ~x, ~y)
+    R.@rewrite (===)(~x, ~y) => k"tile.egal"(~x, ~y)
+    R.@rewrite Core.ifelse(~c, ~x, ~y) => k"tile.select"(~c, ~x, ~y)
 ]
 
-lower_intr_pass!(sci::StructuredIRCode) = rewrite_patterns!(sci, INTRINSIC_RULES)
+lower_intr_pass!(ir::R.IR) = R.rewrite!(ir, INTRINSIC_RULES; result_type = tile_result_type)
+
+# A nested elementwise rewrite takes the type of its first SSA operand.
+# Convert scalar kernel arguments to zero-dimensional tiles. If there are
+# only literals, prefer the first number's type (as in `negf(1.0f0)` during
+# FMA fusion). Otherwise fall back to the original result type.
+function tile_result_type(d, @nospecialize(f), args, root::IRValue)
+    for o in args
+        o isa IRValue && return boundary_jltype(R.type(d.ir, o))
+    end
+    for o in args
+        o isa Literal && o.value isa Number && return boundary_jltype(typeof(o.value))
+    end
+    return R.type(d.ir, root)
+end
 
 
 #=============================================================================
  Scalar Elimination
 =============================================================================#
 
-# Replaces scalar SSA values from the SCI, making the IR uniformly tile-typed.
-# This also removes `to_scalar` and `from_scalar` intrinsics from the IR.
+# Install TileLayer before converting calls and replacing scalar types.
+# A function lifted over a tile (`f.(tile)` or `map(f, tile)`) still contains
+# scalar code operating on `to_scalar` results. Forward the original tiles
+# and propagate their shapes through the nested regions. If-conversion
+# later flattens branches with shaped conditions.
 #
-# For to_scalar(x): replaces all uses with x, updates types to x's tile type.
-# For from_scalar(x, S): replaces all uses with x, updates types. Then deletes
-# the instruction. An x that no tile entered is a scalar still, and fills a
-# tile of shape S instead.
-#
-# This eliminates the scalar/tile duality that complicates codegen and pattern
-# matching. Scalars now only can exist as literal values embedded in the IR.
-#
-# A scalar function lifted over a tile (`f.(tile)`, `map(f, tile)`) becomes
-# scalar code operating on `to_scalar` results. Its control flow ends up in
-# nested regions, so shapes are propagated over the whole tree in program
-# order. A branch on a shaped condition is later flattened by `if_convert!`;
-# a loop carry that takes a shaped value becomes a tile itself.
+# After conversion, scalars remain only as literals and kernel arguments.
+# Codegen turns the latter into tiles at the kernel boundary.
 
-function scalar_elim_pass!(sci::StructuredIRCode)
-    # Phase 1: Eliminate to_scalar (forward tile-typed operand). Uses may be
-    # in nested regions, so this must happen before any shape propagation.
-    eliminate_calls!(sci, Intrinsics.to_scalar)
+function scalar_elim_pass!(ir::R.IR)
+    R.batch!(ir) do
+        R.setlayer!(ir, TileLayer())
+        convert_calls!(ir)
 
-    # Phase 2: Propagate tile types from operands to results.
-    propagate_tile_types!(sci.entry)
-    fill_unshaped_values!(sci)
+        # Nested regions can use these results before shape propagation visits them.
+        eliminate_calls!(ir, Intrinsics.to_scalar)
 
-    # Phase 3: Eliminate from_scalar (operand now has correct tile type, or
-    # is made a tile of it)
-    fill_unshaped_results!(sci)
-    eliminate_calls!(sci, Intrinsics.from_scalar)
+        propagate_tile_types!(ir, ROOT)
+        fill_unshaped_values!(ir)
 
-    for block in eachblock(sci)
-        promote_scalar_types!(block)
+        # A scalar independent of the inputs may still need broadcasting.
+        fill_unshaped_results!(ir)
+        eliminate_calls!(ir, Intrinsics.from_scalar)
+
+        promote_scalar_types!(ir)
     end
 end
 
 # Replace every call to `func` with its first operand.
-function eliminate_calls!(sci::StructuredIRCode, func)
-    for block in eachblock(sci)
-        to_delete = Instruction[]
-        for inst in instructions(block)
-            call = resolve_call(block, inst[:stmt])
-            call === nothing && continue
-            call[1] === func || continue
-            replace_uses!(block, ssavalue(inst), call[2][1])
-            push!(to_delete, inst)
-        end
-        for inst in to_delete
-            delete!(block, inst)
-        end
+function eliminate_calls!(ir::R.IR, func)
+    R.walk(ir) do op
+        callee(ir, op) === func || return
+        R.replace!(ir, op => (R.operands(ir, op, :args)[1],))
     end
 end
 
-# A lifted function's result has the shape of the tiles it was computed from.
-# One computed from none of them (`map(x -> 0f0, tile)`, or an `f` whose
-# branch on a constant condition left a constant) is a scalar still, so
-# `from_scalar(x, S)` becomes a tile of shape `S` filled with it.
-function fill_unshaped_results!(sci::StructuredIRCode)
-    for block in eachblock(sci), inst in instructions(block)
-        call = resolve_call(block, inst[:stmt])
-        call === nothing && continue
-        func, ops = call
-        func === Intrinsics.from_scalar || continue
-        result_type = value_type(inst)
-        result_type === nothing && continue
-        result_type = CC.widenconst(result_type)
-        result_type isa DataType && result_type <: Tile || continue
-        isempty(size(result_type)) && continue
-        operand_type = tile_operand_type(block, ops[1])
-        operand_type isa DataType && operand_type <: Tile && !isempty(size(operand_type)) && continue
-        inst[:stmt] = Expr(:call, Intrinsics.constant, size(result_type), ops[1], eltype(result_type))
-        inst[:flag] = inferred_flags(Intrinsics.constant)
+# A lifted function that ignores its input, such as `map(x -> 0f0, tile)`,
+# returns a scalar. Fill the target shape explicitly in this case.
+function fill_unshaped_results!(ir::R.IR)
+    R.walk(ir) do op
+        callee(ir, op) === Intrinsics.from_scalar || return
+        T = CC.widenconst(R.type(ir, result(ir, op)))
+        is_shaped_tile_type(T) || return
+        x = R.operands(ir, op, :args)[1]
+        is_shaped_tile_type(tile_operand_type(ir, x)) && return
+        replace_call!(ir, op, Intrinsics.constant, Literal(size(T)), x, Literal(eltype(T));
+                      types = (T,))
     end
 end
 
-# Broadcast shape of the shaped tiles among `types`, or `nothing` when none is
-# shaped. Incompatible shapes keep the first one; codegen reports those.
-#
-# A value computed from 0-d tiles only stays a scalar until
-# `promote_scalar_types!`: in a loop, an operand that is a scalar when the body
-# is first typed may become shaped once a carry does, and the value must then
-# take its shape.
+# Find the broadcast shape, leaving incompatible shapes for codegen to
+# diagnose. Delay promotion of scalars until all loop carries have their
+# final shapes. An operand that looks scalar on the first pass may grow
+# a shape when a backedge supplies a tile.
 function broadcast_tile_shape(types)
     shape = nothing
     for T in types
@@ -175,241 +179,182 @@ function broadcast_tile_shape(types)
     return shape
 end
 
-# Type of an operand, or `nothing` for tokens and unknown types.
-function tile_operand_type(block::Block, @nospecialize(op))
-    T = value_type(block, op)
-    (T === nothing || is_token_type(T)) ? nothing : CC.widenconst(T)
+# Type of an operand (`Any` when unknown), or `nothing` for tokens.
+function tile_operand_type(ir::R.IR, @nospecialize(x))
+    T = R.operand_type(ir, x)
+    is_token_type(T) ? nothing : CC.widenconst(T)
 end
 
-# Instructions that consumed to_scalar results still have scalar type
-# annotations but now receive tile-typed operands; give them the broadcast
-# shape of those operands. Regions are visited in program order, so values
-# defined outside a region are typed before the region uses them.
-function propagate_tile_types!(block::Block)
-    for inst in instructions(block)
-        stmt = inst[:stmt]
-        if stmt isa Union{ForOp, LoopOp, WhileOp}
-            propagate_loop_types!(inst, stmt)
+# Operations that consumed to_scalar results still have scalar types but now receive
+# tile-typed operands; give them the broadcast shape of those operands. Regions are
+# visited in program order, so values defined outside a region are typed before the
+# region uses them.
+function propagate_tile_types!(ir::R.IR, r::Region)
+    for op in R.ops(ir, r)
+        if is_loop(R.kind(ir, op))
+            propagate_loop_types!(ir, op)
             continue
-        elseif stmt isa ControlFlowOp
-            foreach(propagate_tile_types!, IRStructurizer.blocks(stmt))
-            stmt isa IfOp && propagate_if_type!(block, inst, stmt)
+        elseif R.ownsregions(R.kind(ir, op))
+            foreach(sub -> propagate_tile_types!(ir, sub), R.regions(ir, op))
+            R.kind(ir, op) == k"core.if" && propagate_if_types!(ir, op)
             continue
         end
 
-        call = resolve_call(block, stmt)
-        call === nothing && continue
-        func, ops = call
+        func = callee(ir, op)
+        func === nothing && continue
+        ops = R.operands(ir, op, :args)
 
         # isa is a scalar type check, not a tile operation — its result shape
         # should not inherit from operands. (On Julia nightly, InferenceCache
         # interactions can leave isa unresolved in the IR; see _combine_masks.)
         func === isa && continue
 
-        current_type = value_type(inst)
-        current_type === nothing && continue
+        v = result(ir, op)
+        current_type = R.type(ir, v)
         is_token_type(current_type) && continue
         T = CC.widenconst(current_type)
         T <: Tile && continue     # already tile-typed
         T <: Number || continue   # only promote scalar number types
 
-        # A field of a control-flow result, which carries its own shape.
-        if func === getfield && length(ops) >= 2 && ops[2] isa Int
-            PT = tile_operand_type(block, ops[1])
-            if PT isa DataType && PT <: Tuple && 1 <= ops[2] <= length(PT.parameters)
-                FT = CC.widenconst(PT.parameters[ops[2]])
-                FT <: Tile{T} && (inst[:type] = FT)
+        # A field of a tuple that carries its own shape.
+        if func === getfield && length(ops) >= 2 && (i = constant_operand(ir, ops[2])) isa Int
+            PT = tile_operand_type(ir, ops[1])
+            if PT isa DataType && PT <: Tuple && 1 <= i <= length(PT.parameters)
+                FT = CC.widenconst(PT.parameters[i])
+                FT <: Tile{T} && R.settype!(ir, v, FT)
                 continue
             end
         end
 
-        shape = broadcast_tile_shape(tile_operand_type(block, op) for op in ops)
+        shape = broadcast_tile_shape(tile_operand_type(ir, o) for o in ops)
         shape === nothing && continue
-        inst[:type] = Tile{T, Tuple{shape...}}
+        R.settype!(ir, v, Tile{T, Tuple{shape...}})
     end
 end
 
-# Give each scalar result of an `IfOp` the broadcast shape of the values its
-# arms yield. A shaped condition will be flattened into selects, whose result
+# Give each scalar result of an `if` the broadcast shape of the values its arms
+# yield. A shaped condition will be flattened into selects, whose result
 # also has the condition's shape.
-function propagate_if_type!(block::Block, inst::Instruction, op::IfOp)
-    RT = CC.widenconst(inst[:type])
-    RT <: Tuple || return
-    cond_type = tile_operand_type(block, op.condition)
-    params = map(enumerate(RT.parameters)) do (i, P)
-        P = CC.widenconst(P)
-        P <: Number && !(P <: Tile) || return P
+function propagate_if_types!(ir::R.IR, op::Op)
+    cond_type = tile_operand_type(ir, R.operand(ir, op, :cond))
+    for (i, v) in enumerate(R.results(ir, op))
+        P = CC.widenconst(R.type(ir, v))
+        P <: Number && !(P <: Tile) || continue
         types = Any[cond_type]
-        for region in (op.then_region, op.else_region)
-            term = terminator(region)
-            term isa YieldOp && i <= length(term.values) &&
-                push!(types, tile_operand_type(region, term.values[i]))
+        for arm in R.regions(ir, op)
+            term = R.terminator(ir, arm)
+            R.kind(ir, term) == k"core.yield" && i <= length(R.operands(ir, term)) &&
+                push!(types, tile_operand_type(ir, R.operands(ir, term)[i]))
         end
         shape = broadcast_tile_shape(types)
-        shape === nothing ? P : Tile{P, Tuple{shape...}}
+        shape === nothing || R.settype!(ir, v, Tile{P, Tuple{shape...}})
     end
-    inst[:type] = Tuple{params...}
 end
 
-# A carry of a loop in a lifted function may start as a scalar and take a
-# shaped value in the body (`s = 0; for ...; s += x; end`), or start as one
-# (`s = x`). Its block argument then gets that shape, and the body is typed
-# again with it until no carry changes. All shaped values in a lifted function
-# have one shape, so each carry changes at most once. The loop's results have
-# the types of its carries; `fill_unshaped_values!` later makes the scalars
-# that enter a shaped carry tiles.
-#
-# Tile IR loops take scalar bounds and conditions; codegen rejects a loop
-# whose trip count depends on the element's value.
-function propagate_loop_types!(inst::Instruction, op)
+is_loop(k::R.Kind) = k == k"scf.for" || k == k"core.loop" || k == k"scf.while"
+
+# A loop carry can start as a scalar and receive a tile on a backedge.
+# Retype the body until all carries stabilize. In a lifted function each
+# carry can acquire the common shape only once. Propagate shapes to loop
+# results as well. Codegen enforces scalar bounds and conditions.
+function propagate_loop_types!(ir::R.IR, op::Op)
     while true
-        foreach(propagate_tile_types!, IRStructurizer.blocks(op))
-        widen_carries!(inst, op) || break
+        foreach(sub -> propagate_tile_types!(ir, sub), R.regions(ir, op))
+        changed = false
+        for r in R.regions(ir, op)
+            changed |= widen_to_inputs!(ir, R.entry(r))
+        end
+        changed || break
     end
-
-    # The results are the leading carries.
-    RT = CC.widenconst(inst[:type])
-    RT isa DataType && RT <: Tuple && !any(Base.isvarargtype, RT.parameters) || return
-    lc = carries(op)
-    inst[:type] = Tuple{(i <= length(lc) && is_shaped_tile_type(body_arg(lc[i]).type) ?
-                         body_arg(lc[i]).type : P for (i, P) in enumerate(RT.parameters))...}
+    widen_to_inputs!(ir, R.completion(op))
 end
 
-loop_exits(op::Union{ForOp, LoopOp}) = IRStructurizer.reachable_exits(op.body)
-loop_exits(op::WhileOp) = [IRStructurizer.reachable_exits(op.before);
-                           IRStructurizer.reachable_exits(op.after)]
-
-# Give each scalar carry of `op` the broadcast shape of the values it takes.
-# Returns whether any carry changed.
-function widen_carries!(inst::Instruction, op)
-    exits = loop_exits(op)
+# Infer argument and result shapes from incoming transfers. An owner-defined
+# counter has no input and stays scalar. Return whether any type changed.
+function widen_to_inputs!(ir::R.IR, target::R.Target)
+    vals = R.signature(ir, target)
+    types = [Any[] for _ in vals]
+    for tr in R.incoming(ir, target), (i, (_, u)) in enumerate(R.bindings(ir, tr))
+        u === nothing || push!(types[i], tile_operand_type(ir, R.operand(ir, u)))
+    end
     changed = false
-    for c in carries(op)
-        arg = body_arg(c)
-        is_token_type(arg.type) && continue
-        T = CC.widenconst(arg.type)
+    for (v, ts) in zip(vals, types)
+        T = R.type(ir, v)
+        is_token_type(T) && continue
+        T = CC.widenconst(T)
         T <: Number && !(T <: Tile) || continue
-        types = Any[tile_operand_type(inst.block, init_value(c))]
-        for (region, term) in exits
-            c.index <= length(operands(term)) &&
-                push!(types, tile_operand_type(region, term_value(c, term)))
-        end
-        shape = broadcast_tile_shape(types)
+        shape = broadcast_tile_shape(ts)
         shape === nothing && continue
-        NT = Tile{T, Tuple{shape...}}
-        retype_block_arg!(op, IRStructurizer.body_block(op), c.index, NT)
-        op isa WhileOp && retype_block_arg!(op, op.after, c.index, NT)
+        R.settype!(ir, v, Tile{T, Tuple{shape...}})
         changed = true
     end
     return changed
 end
 
-function retype_block_arg!(op, region::Block, i::Int, @nospecialize(T))
-    arg = region.args[i]
-    new_arg = BlockArgument(arg.id, T)
-    for b in IRStructurizer.blocks(op)
-        replace_uses!(b, arg, new_arg)
-    end
-    region.args[i] = new_arg
-end
-
-# A shaped loop carry or branch result may still receive a value computed from
-# no tile: a constant or one derived from the block index, as a carry's
-# initial value, from the loop body (`s = pid`), or from a branch arm
-# (`c ? x + 1 : 0`, or the guard Julia puts around a loop that may not run).
-# Such a value fills a tile of the result's shape. A branch on a shaped
-# condition is flattened into selects instead, which broadcast.
-#
-# This runs once all types are known: a value that is a scalar when its loop or
-# branch is first typed may become a tile once an enclosing loop's carry does.
-function fill_unshaped_values!(sci::StructuredIRCode)
-    for block in eachblock(sci), inst in collect(instructions(block))
-        op = inst[:stmt]
-        if op isa IfOp
-            fill_unshaped_yields!(block, inst, op)
-        elseif op isa Union{ForOp, LoopOp, WhileOp}
-            fill_unshaped_carries!(block, inst, op)
+# A shaped carry or result can still receive a scalar on one path. For
+# example, `c ? x + 1 : 0` supplies a constant on the false path. Wait until
+# enclosing loop carries have their final shapes before filling these slots.
+# Branches with shaped conditions become selects that broadcast automatically.
+function fill_unshaped_values!(ir::R.IR)
+    owners = Op[]
+    R.walk(op -> R.ownsregions(R.kind(ir, op)) && push!(owners, op), ir)
+    for op in owners
+        k = R.kind(ir, op)
+        if k == k"core.if"
+            is_shaped_condition(ir, R.operand(ir, op, :cond)) && continue
+            fill_unshaped_inputs!(ir, R.completion(op))
+        elseif is_loop(k)
+            foreach(r -> fill_unshaped_inputs!(ir, R.entry(r)), R.regions(ir, op))
+            fill_unshaped_inputs!(ir, R.completion(op))
         end
     end
 end
 
-function fill_unshaped_yields!(block::Block, inst::Instruction, op::IfOp)
-    is_shaped_condition(block, op.condition) && return
-    RT = CC.widenconst(inst[:type])
-    RT isa DataType && RT <: Tuple || return
-    for region in (op.then_region, op.else_region)
-        term = terminator(region)
-        term isa YieldOp || continue
-        for (i, P) in enumerate(RT.parameters)
-            i <= length(term.values) || break
-            term.values[i] = fill_unshaped!(region, term.values[i], P) do stmt, type, flag
-                push!(region, stmt, type; flag)
-            end
-        end
+# Fill scalar inputs at the transfer site. Tile inputs already have the
+# required shape because map and broadcast supply a common input shape.
+function fill_unshaped_inputs!(ir::R.IR, target::R.Target)
+    fills = Tuple{Op, R.Use, Any}[]
+    for tr in R.incoming(ir, target), (v, u) in R.bindings(ir, tr)
+        u === nothing && continue
+        T = CC.widenconst(R.type(ir, v))
+        is_shaped_tile_type(T) || continue
+        x = R.operand(ir, u)
+        x isa Absent && continue
+        is_shaped_tile_type(tile_operand_type(ir, x)) && continue
+        push!(fills, (R.source_op(tr), u, T))
     end
-end
-
-function fill_unshaped_carries!(block::Block, inst::Instruction, op)
-    exits = loop_exits(op)
-    for c in carries(op)
-        T = body_arg(c).type
-        init_value!(c, fill_unshaped!(block, init_value(c), T) do stmt, type, flag
-            insert_before!(block, inst, stmt, type; flag)
-        end)
-        for (region, term) in exits
-            c.index <= length(operands(term)) || continue
-            term_value!(c, term, fill_unshaped!(region, term_value(c, term), T) do stmt, type, flag
-                push!(region, stmt, type; flag)
-            end)
-        end
+    for (src, u, T) in fills
+        x = R.operand(ir, u)
+        is_shaped_tile_type(tile_operand_type(ir, x)) && continue
+        fill = insert_call!(ir, R.before(src), Intrinsics.constant, Literal(size(T)), x,
+                            Literal(eltype(T)); type = T)
+        R.setoperand!(ir, u, result(ir, fill))
     end
-end
-
-# `val`, or, when no tile entered it, a tile of type `T` filled with it by an
-# instruction that `insert(stmt, type, flag)` places in `block`. A shaped `val`
-# has the shape of `T` already: `map` takes tiles of one shape, and
-# broadcasting brings its arguments to one first.
-function fill_unshaped!(insert, block::Block, @nospecialize(val), @nospecialize(T))
-    is_shaped_tile_type(T) || return val
-    val isa Undef && return Undef(T)
-    is_shaped_tile_type(tile_operand_type(block, val)) && return val
-    fill = insert(Expr(:call, Intrinsics.constant, size(T), val, eltype(T)), T,
-                  inferred_flags(Intrinsics.constant))
-    return ssavalue(fill)
 end
 
 is_shaped_tile_type(@nospecialize(T)) = T isa DataType && T <: Tile && !isempty(size(T))
 
-function promote_scalar_types!(block::Block)
-    # Phase 4: Promote any remaining scalar Number types to 0D tiles.
-    # This catches intrinsics that natively return scalars (get_tile_block_id,
-    # item, etc.) and any scalar arithmetic on them (addi of two block IDs).
-    # Tuple types (from IfOp/LoopOp results) have their elements promoted.
-    for inst in instructions(block)
-        current_type = value_type(inst)
-        current_type === nothing && continue
-        is_token_type(current_type) && continue
-        new_type = promote_scalar_type(CC.widenconst(current_type))
-        new_type === nothing && continue
-        inst[:type] = new_type
-    end
-
-    # Phase 5: Promote block argument types (loop IVs, carries).
-    # BlockArgument is immutable, so we create a new one and replace all uses.
-    for (i, arg) in enumerate(block.args)
-        is_token_type(arg.type) && continue
-        T = CC.widenconst(arg.type)
-        T <: Tile && continue
-        T <: Number || continue
-        new_arg = BlockArgument(arg.id, Tile{T, Tuple{}})
-        replace_uses!(block, arg, new_arg)
-        block.args[i] = new_arg
+# Promote any remaining scalar Number types to 0D tiles: intrinsics that natively
+# return scalars (get_tile_block_id, item, etc.), scalar arithmetic on them (addi of two
+# block IDs), the results of control flow and its regions' arguments (loop counters,
+# carries). Tuple types have their elements promoted.
+function promote_scalar_types!(ir::R.IR)
+    promote!(v) = (T = R.type(ir, v);
+                   is_token_type(T) || (new = promote_scalar_type(CC.widenconst(T));
+                                        new === nothing || R.settype!(ir, v, new)))
+    R.walk(ir) do op
+        foreach(promote!, R.results(ir, op))
+        for r in R.regions(ir, op)
+            foreach(promote!, R.arguments(ir, r))
+        end
     end
 end
 
-"""Promote scalar Number types to 0D Tile types. Returns the promoted type,
-or `nothing` if no promotion needed. Also promotes Tuple element types."""
+"""Promote numbers and numeric tuple elements to zero-dimensional tiles.
+Return `nothing` when no type changes. Preserve `Union{}` so that a call
+that never returns remains visible to dead-code elimination."""
 function promote_scalar_type(@nospecialize(T))
+    T === Union{} && return nothing
     T <: Number && return Tile{T, Tuple{}}
     # a Union or UnionAll of tuples passes `<: Tuple` but has no `parameters`
     if T isa DataType && T <: Tuple

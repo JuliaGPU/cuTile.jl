@@ -6,7 +6,7 @@
 #
 # Implemented as a `ConstantAnalysis <: ForwardAnalysis{ConstantElement}` on
 # the generic dataflow framework. The driver handles block walking, fixpoint
-# iteration, and control-flow merges (IfOp / ForOp / WhileOp / LoopOp) via
+# iteration, and control-flow merges (`if`, `for`, `while` and `loop`) via
 # the shared protocol.
 #
 # Consumed by `rewrite_patterns!` via `const_value`. Consumers go through
@@ -56,14 +56,14 @@ function tmerge(::ConstantAnalysis, a, b)
 end
 
 function operand_value(::ConstantAnalysis, r::DataflowResult, @nospecialize(op))
-    op isa Number && return op
-    op isa QuoteNode && op.value isa Number && return op.value
     op isa LatticeAnchor && return r[op]
+    c = constant_operand(r.ir, op)
+    c isa Number && return c
     CONSTANT_TOP
 end
 
 function transfer(a::ConstantAnalysis, r::DataflowResult, @nospecialize(func),
-                  ops, block::Block, ::Any)
+                  ops, ir::R.IR, ::Op)
     if func === Intrinsics.constant && length(ops) >= 2
         v = operand_value(a, r, ops[2])
         return v isa Number ? v : CONSTANT_TOP
@@ -77,9 +77,9 @@ function transfer(a::ConstantAnalysis, r::DataflowResult, @nospecialize(func),
     if func === Intrinsics.exti
         length(ops) >= 3 || return CONSTANT_TOP
         v = operand_value(a, r, ops[1])
-        src_T = bitinteger_eltype(value_type(block, ops[1]))
-        dst_T = bitinteger_eltype(constant_operand(block, ops[2]))
-        signedness = constant_operand(block, ops[3])
+        src_T = bitinteger_eltype(R.operand_type(ir, ops[1]))
+        dst_T = bitinteger_eltype(constant_operand(ir, ops[2]))
+        signedness = constant_operand(ir, ops[3])
         (v isa Integer && src_T !== nothing && dst_T !== nothing &&
          bitinteger_width(src_T) <= bitinteger_width(dst_T)) || return CONSTANT_TOP
         if signedness === Signedness.Signed
@@ -96,8 +96,8 @@ function transfer(a::ConstantAnalysis, r::DataflowResult, @nospecialize(func),
     if func === Intrinsics.trunci
         length(ops) >= 2 || return CONSTANT_TOP
         v = operand_value(a, r, ops[1])
-        src_T = bitinteger_eltype(value_type(block, ops[1]))
-        dst_T = bitinteger_eltype(constant_operand(block, ops[2]))
+        src_T = bitinteger_eltype(R.operand_type(ir, ops[1]))
+        dst_T = bitinteger_eltype(constant_operand(ir, ops[2]))
         (v isa Integer && src_T !== nothing && dst_T !== nothing &&
          bitinteger_width(src_T) >= bitinteger_width(dst_T)) || return CONSTANT_TOP
         value = interpret_integer(v, bitinteger_width(dst_T), dst_T <: Signed)
@@ -111,7 +111,7 @@ function transfer(a::ConstantAnalysis, r::DataflowResult, @nospecialize(func),
     # computations leave a runtime `muli(idx, stride1)` that the algebra
     # rules can't fold.
     if func === Base.getfield
-        ref = decode_tilearray_field(block, ops)
+        ref = decode_tilearray_field(ir, ops)
         v = ref === nothing ? nothing : tilearray_field_constant(ref)
         v !== nothing && return v
     end
@@ -150,25 +150,26 @@ the underlying lattice representation is an implementation detail.
 const ConstantInfo = DataflowResult{ConstantAnalysis, ConstantElement}
 
 """
-    analyze_constants(sci::StructuredIRCode) -> ConstantInfo
+    analyze_constants(ir) -> ConstantInfo
 
-Run forward constant analysis on `sci`.
+Run forward constant analysis on `ir`.
 """
-analyze_constants(sci::StructuredIRCode) = analyze(ConstantAnalysis(), sci)::ConstantInfo
+analyze_constants(ir::R.IR) = analyze_or_give_up(ConstantAnalysis(), ir)::ConstantInfo
 
 """
     const_value(info, op) -> Number | nothing
 
 Resolve an operand to its scalar constant value, or `nothing` if unknown /
-non-constant. Accepts raw numeric operands, QuoteNodes, and SSAValues
-(resolved through the `ConstantInfo` result). When called with `nothing`
-(no analysis result supplied), returns the scalar only for raw literal
-operands — SSAValues are treated as non-constant.
+non-constant. Accepts raw numeric operands, QuoteNodes, and the results of
+operations (resolved through the `ConstantInfo` result). When called with
+`nothing` (no analysis result supplied), returns the scalar only for raw
+literal operands — values are treated as non-constant.
 """
 function const_value(info::ConstantInfo, @nospecialize(op))
     op isa Number && return op
     op isa QuoteNode && op.value isa Number && return op.value
-    if op isa SSAValue
+    op isa Literal && return const_value(info, op.value)
+    if op isa IRValue && defining_op(info.ir, op) !== nothing
         v = info[op]
         return v isa Number ? v : nothing
     end
@@ -176,6 +177,7 @@ function const_value(info::ConstantInfo, @nospecialize(op))
 end
 
 function const_value(::Nothing, @nospecialize(op))
+    op isa Literal && return const_value(nothing, op.value)
     op isa Number && return op
     op isa QuoteNode && op.value isa Number && return op.value
     nothing

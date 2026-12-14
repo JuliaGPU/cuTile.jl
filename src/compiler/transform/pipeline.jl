@@ -1,185 +1,124 @@
-# Pass Pipeline
-#
-# Defines all IR passes and their execution order. Rewrite-based passes
-# (`@rewrite` rule sets) are defined inline here; larger transforms live
-# alongside this file under `transform/`, and dataflow analyses live under
-# `analysis/`. `run_passes!` orchestrates the whole sequence.
+# Rewrite rules and pass order for kernels and subprograms.
 
 #=============================================================================
  Print Fusion (rewrite)
 =============================================================================#
 
-# Fuse format_string (from string interpolation overlay) into print_tko.
-# Julia lowers `print("hello $x")` → `print(string("hello ", x))`, which our
-# overlays compile to `print_tko(format_string("hello ", x), "\n")`.
-# This rule inlines format_string's args into the print_tko call.
+# Julia's string interpolation introduces a `format_string` call.
+# Pass the pieces directly to `print_tko`.
 
-const PRINT_FUSION_RULES = RewriteRule[
-    @rewrite Intrinsics.print_tko(Intrinsics.format_string(~parts...), ~rest...) =>
-             Intrinsics.print_tko(~parts..., ~rest...)
+const PRINT_FUSION_RULES = R.RewriteRule[
+    R.@rewrite k"tile.print_tko"(k"tile.format_string"(~parts...), ~rest...) =>
+             k"tile.print_tko"(~parts..., ~rest...)
 ]
 
 #=============================================================================
  FMA Fusion (rewrite)
 =============================================================================#
 
-# mul+add/sub → fma to reduce register pressure.
-# Mirrors cuTile Python's fuse_mul_addsub in rewrite_patterns.py, which only
-# fuses a multiply and an add/sub with the same rounding mode and flush-to-zero
-# setting: the repeated `~m` binds the `FPMode` operand of both.
+# Match cuTile Python's `fuse_mul_addsub`. Binding `~m` twice requires both
+# operations to use the same rounding mode and flush-to-zero setting.
 
-const FMA_RULES = RewriteRule[
-    @rewrite Intrinsics.addf(one_use(Intrinsics.mulf(~x, ~y, ~m)), ~z, ~m) =>
-            Intrinsics.fma(~x, ~y, ~z, ~m)
-    @rewrite Intrinsics.addf(~z, one_use(Intrinsics.mulf(~x, ~y, ~m)), ~m) =>
-            Intrinsics.fma(~x, ~y, ~z, ~m)
-    @rewrite Intrinsics.subf(one_use(Intrinsics.mulf(~x, ~y, ~m)), ~z, ~m) =>
-            Intrinsics.fma(~x, ~y, Intrinsics.negf(~z), ~m)
-    @rewrite Intrinsics.subf(~z, one_use(Intrinsics.mulf(~x, ~y, ~m)), ~m) =>
-            Intrinsics.fma(Intrinsics.negf(~x), ~y, ~z, ~m)
+const FMA_RULES = R.RewriteRule[
+    R.@rewrite k"tile.addf"(one_use(k"tile.mulf"(~x, ~y, ~m)), ~z, ~m) =>
+            k"tile.fma"(~x, ~y, ~z, ~m)
+    R.@rewrite k"tile.addf"(~z, one_use(k"tile.mulf"(~x, ~y, ~m)), ~m) =>
+            k"tile.fma"(~x, ~y, ~z, ~m)
+    R.@rewrite k"tile.subf"(one_use(k"tile.mulf"(~x, ~y, ~m)), ~z, ~m) =>
+            k"tile.fma"(~x, ~y, k"tile.negf"(~z), ~m)
+    R.@rewrite k"tile.subf"(~z, one_use(k"tile.mulf"(~x, ~y, ~m)), ~m) =>
+            k"tile.fma"(k"tile.negf"(~x), ~y, ~z, ~m)
 ]
 
-fma_fusion_pass!(sci::StructuredIRCode) = rewrite_patterns!(sci, FMA_RULES)
+
 
 #=============================================================================
  Algebraic Simplification (rewrite)
 =============================================================================#
 
-# Cancel inverse addi/subi pairs: x+c-c → x, x-c+c → x.
-# Repeated ~c binds enforce that both operands are the same value.
-
-# Guard factory: check that the given bindings all resolve to the same constant
-# value. Like MLIR's ConstantLikeMatcher: matches on attribute value, not SSA
-# identity. Returns a guard function for use with @rewrite.
+# Accept distinct SSA values if they represent the same known constant.
 function same_const(keys::Symbol...)
     (match, driver) -> begin
         vals = map(keys) do k
-            const_value(driver.constants, match.bindings[k])
+            const_value(driver.context, match.bindings[k])
         end
         all(!isnothing, vals) && allequal(vals)
     end
 end
 
-"""Commute addi/subi past a transparent op (reshape or broadcast) by recreating
-the constant at the pre-transparent shape. The transparent op is determined from
-the matched intermediate instruction, so one function handles both reshape and
-broadcast patterns."""
-function commute_arith_transparent(sci, block, inst, match, driver)
+"""Move integer arithmetic before a reshape or broadcast. Recreate the
+constant at the input shape so earlier additions and subtractions can cancel."""
+function commute_arith_transparent(d, op, match)
+    ir = d.ir
     x = match.bindings[:x]
     c = match.bindings[:c]
 
-    scalar = const_value(driver.constants, c)
+    scalar = const_value(d.context, c)
     scalar === nothing && return false
 
-    # Don't commute when x is also a constant (would loop).
-    const_value(driver.constants, x) !== nothing && return false
+    # Moving one constant past another would let the rule fire indefinitely.
+    const_value(d.context, x) !== nothing && return false
 
-    x_type = value_type(block, x)
-    x_type === nothing && return false
-    xT = CC.widenconst(x_type)
+    xT = CC.widenconst(R.operand_type(ir, x))
     xT <: Tile || return false
 
-    val = ssavalue(inst)
-    root_func = driver.defs[val].func  # Intrinsics.subi or Intrinsics.addi
+    root = R.kind(ir, op)  # tile.subi or tile.addi
 
-    # Determine transparent op (reshape or broadcast) from first operand
-    inner_val = def_operands(driver.defs[val])[1]
-    transparent_func = driver.defs[inner_val].func
+    transparent = R.kind(ir, match.ops[2])
 
-    # Don't commute through identity ops (same shape in/out) — that's a
-    # pointless restructuring that breaks pattern matching for other rules.
-    # Identity transparent ops are handled by IDENTITY_RULES instead.
-    inst_type = value_type(block, val)
-    inst_type === nothing && return false
-    size(CC.widenconst(inst_type)) == size(xT) && return false
+    # Leave same-shape operations to the identity rules.
+    size(R.type(ir, result(ir, op))) == size(xT) && return false
 
-    # Insert broadcast of the scalar to x's shape and register as constant
     x_shape = size(xT)
-    bc_type = Tile{eltype(xT), Tuple{x_shape...}}
-    bc = insert_before!(driver.rewriter, block, val,
-                        Expr(:call, Intrinsics.broadcast, scalar, x_shape), bc_type;
-                        flag=inferred_flags(Intrinsics.broadcast))
-    # Side-inject the freshly synthesized constant into the dataflow result so
-    # downstream pattern matches see it. Bypasses tmerge (this is a brand-new
-    # SSA value, not a merge).
-    driver.constants[ssavalue(bc)] = convert(eltype(xT), scalar)
+    bc = insert!(d, R.before(op), k"tile.broadcast", scalar, x_shape;
+                 type = Tile{eltype(xT), Tuple{x_shape...}})
+    # Record the new constant so later rules can use it without rerunning analysis.
+    d.context[bc] = convert(eltype(xT), scalar)
 
-    # Insert op(x, broadcast) with x's type
-    op = insert_before!(driver.rewriter, block, val,
-                        Expr(:call, root_func, x, ssavalue(bc)), xT;
-                        flag=inferred_flags(root_func))
-
-    # Replace root with transparent_op(op_result, s). Func changes
-    # (subi/addi → reshape/broadcast), so recompute the flag from the new
-    # func's declared effects — the inferred bits describe the OLD op.
-    replace_stmt!(driver.rewriter, block, val,
-                  Expr(:call, transparent_func, ssavalue(op), match.bindings[:s]);
-                  flag=inferred_flags(transparent_func))
-    push!(driver.worklist, val)
-    add_users_to_worklist!(driver, val)
+    new = insert!(d, R.before(op), root, x, bc; type = xT)
+    R.replace!(d, op, transparent, new, match.bindings[:s])
     return true
 end
 
-const ALGEBRA_RULES = RewriteRule[
-    # SSA-identity cancellation: subi(addi(x, c), c) where c is the same SSA value
-    @rewrite Intrinsics.subi(Intrinsics.addi(~x, ~c), ~c) => ~x
-    @rewrite Intrinsics.addi(Intrinsics.subi(~x, ~c), ~c) => ~x
+const ALGEBRA_RULES = R.RewriteRule[
+    # Repeated `~c` matches the same SSA value.
+    R.@rewrite k"tile.subi"(k"tile.addi"(~x, ~c), ~c) => ~x
+    R.@rewrite k"tile.addi"(k"tile.subi"(~x, ~c), ~c) => ~x
 
-    # Constant-value cancellation: subi(addi(x, c0), c1) where c0 == c1 as values
-    # (different SSA defs, same constant). Catches 1-based indexing patterns where
-    # arange(N)+1 produces one broadcast(1) and gather's -1 produces another.
-    # Generalizes MLIR's arith.addi/subi canonicalization for matching constants.
-    @rewrite(Intrinsics.subi(Intrinsics.addi(~x, ~c0), ~c1) => ~x, same_const(:c0, :c1))
-    @rewrite(Intrinsics.addi(Intrinsics.subi(~x, ~c0), ~c1) => ~x, same_const(:c0, :c1))
+    # `arange` adds one and gather subtracts it. Each may use a separate
+    # broadcast of the same constant.
+    R.@rewrite(k"tile.subi"(k"tile.addi"(~x, ~c0), ~c1) => ~x, same_const(:c0, :c1))
+    R.@rewrite(k"tile.addi"(k"tile.subi"(~x, ~c0), ~c1) => ~x, same_const(:c0, :c1))
 
-    # Nested cancellation: (a + (b + c)) - c → a + b
-    # Catches arange pattern where iota+1 is added to an offset, then gather/scatter
-    # subtracts 1: subi(addi(offset, addi(iota, 1)), 1) → addi(offset, iota).
-    @rewrite(Intrinsics.subi(Intrinsics.addi(~a, Intrinsics.addi(~b, ~c0)), ~c1) =>
-             Intrinsics.addi(~a, ~b), same_const(:c0, :c1))
-    @rewrite(Intrinsics.addi(Intrinsics.subi(~a, Intrinsics.subi(~b, ~c0)), ~c1) =>
-             Intrinsics.subi(~a, ~b), same_const(:c0, :c1))
+    # Cancel (a + (b + c)) - c when a gather index includes an offset.
+    R.@rewrite(k"tile.subi"(k"tile.addi"(~a, k"tile.addi"(~b, ~c0)), ~c1) =>
+             k"tile.addi"(~a, ~b), same_const(:c0, :c1))
 
-    # Commute addi/subi through transparent ops (reshape, broadcast).
-    # Moves arithmetic past the transparent op so cancellation rules above can fire.
-    @rewriter Intrinsics.subi(Intrinsics.reshape(~x, ~s), ~c) => commute_arith_transparent
-    @rewriter Intrinsics.addi(Intrinsics.reshape(~x, ~s), ~c) => commute_arith_transparent
-    @rewriter Intrinsics.subi(Intrinsics.broadcast(~x, ~s), ~c) => commute_arith_transparent
-    @rewriter Intrinsics.addi(Intrinsics.broadcast(~x, ~s), ~c) => commute_arith_transparent
+    # Expose cancellations hidden by shape changes.
+    R.@rewriter k"tile.subi"(k"tile.reshape"(~x, ~s), ~c) => commute_arith_transparent
+    R.@rewriter k"tile.addi"(k"tile.reshape"(~x, ~s), ~c) => commute_arith_transparent
+    R.@rewriter k"tile.subi"(k"tile.broadcast"(~x, ~s), ~c) => commute_arith_transparent
+    R.@rewriter k"tile.addi"(k"tile.broadcast"(~x, ~s), ~c) => commute_arith_transparent
 
-    # muli identity: x * 1 → x. Drives the contiguous-axis stride fold in
-    # gather/scatter offset chains: for a `TileArray` with `ArraySpec`
-    # `contiguous=true`, `getfield(getfield(arg, :strides), 1)` is statically
-    # `1` (recognised by `analyze_constants`), and constant analysis
-    # propagates through `broadcast`/`reshape`/`from_scalar`. The fold drops
-    # the `muli(idx, broadcast(1))` so the surviving offset has the
-    # `idx + idx_other_axis * stride_other` shape that tileiras's
-    # auto-vectorizer matches against — without it, the contiguous-axis
-    # stride is a runtime value and consecutive lanes' addresses differ by
-    # an unknown scalar, forcing scalar (`STG.E.U16`) stores instead of
-    # wide vector (`STG.E.128`) stores. Mirrors Python cuTile's
-    # `_gather_scatter_pointer_and_mask` static-stride skip
-    # (`if static_stride == 1: offset_delta = ind`).
-    @rewrite Intrinsics.muli(~x, $(1)) => ~x
-    @rewrite Intrinsics.muli($(1), ~x) => ~x
+    # A contiguous axis has unit stride. Removing the multiply exposes
+    # `idx + other_idx * other_stride` to the tileiras vectorizer, which
+    # can then combine stores from adjacent lanes.
+    R.@rewrite k"tile.muli"(~x, $(1)) => ~x
+    R.@rewrite k"tile.muli"($(1), ~x) => ~x
 ]
 
-algebra_pass!(sci::StructuredIRCode) = rewrite_patterns!(sci, ALGEBRA_RULES)
+
 
 #=============================================================================
  Identity Fold (rewrite)
 =============================================================================#
 
-# Eliminate identity broadcasts and reshapes (same shape in/out). These are
-# no-ops left behind by the broadcast system after scalar elimination.
+# Scalar elimination can leave broadcasts and reshapes that preserve the input shape.
 
 function is_identity_op(match, driver)
     x = match.bindings[:x]
-    val = first(match.matched_ssas)
-    entry = driver.defs[val]
-    in_t = value_type(entry.block, x)
-    out_t = value_type(entry.block, val)
-    in_t === nothing && return false
+    in_t = R.operand_type(driver.ir, x)
+    out_t = R.type(driver.ir, result(driver.ir, first(match.ops)))
     out_t === nothing && return false
     in_T = CC.widenconst(in_t)
     out_T = CC.widenconst(out_t)
@@ -187,71 +126,66 @@ function is_identity_op(match, driver)
     return size(in_T) == size(out_T)
 end
 
-const IDENTITY_RULES = RewriteRule[
-    @rewrite(Intrinsics.broadcast(~x, ~shape) => ~x, is_identity_op)
-    @rewrite(Intrinsics.reshape(~x, ~shape) => ~x, is_identity_op)
+const IDENTITY_RULES = R.RewriteRule[
+    R.@rewrite(k"tile.broadcast"(~x, ~shape) => ~x, is_identity_op)
+    R.@rewrite(k"tile.reshape"(~x, ~shape) => ~x, is_identity_op)
 ]
 
 #=============================================================================
  Comparison Strength Reduction (rewrite)
 =============================================================================#
 
-# (x + 1) <= y  →  x < y  for signed integers.
-# Canonicalizes Julia's 1-based `arange(N) .+ 1 .<= limit` mask pattern
-# into 0-based `arange(N) .< limit`, eliminating the tile-wide addi(iota, 1).
+# (x + 1) <= y is equivalent to x < y unless the addition wraps to
+# typemin. The same test on the outer sum covers a + (b + 1).
+function can_decrement_sum(match, driver)
+    add = match.ops[2]
+    T = result_eltype(driver.ir, add)
+    T !== nothing && T <: Signed || return false
+    lo = bounds(driver.context, result(driver.ir, add)).lo
+    return lo !== nothing && lo > typemin(T)
+end
 
-const COMPARISON_RULES = RewriteRule[
-    # Direct: cmpi(addi(x, 1), y, <=, signed) → cmpi(x, y, <, signed)
-    @rewrite Intrinsics.cmpi(Intrinsics.addi(~x, $(1)), ~y,
-                              $(ComparisonPredicate.LessThanOrEqual), $(Signedness.Signed)) =>
-             Intrinsics.cmpi(~x, ~y, $(ComparisonPredicate.LessThan), $(Signedness.Signed))
-
-    # Nested: cmpi(addi(a, addi(b, 1)), y, <=, signed) → cmpi(addi(a, b), y, <, signed)
-    @rewrite(Intrinsics.cmpi(Intrinsics.addi(~a, Intrinsics.addi(~b, $(1))), ~y,
-                              $(ComparisonPredicate.LessThanOrEqual), $(Signedness.Signed)) =>
-             Intrinsics.cmpi(Intrinsics.addi(~a, ~b), ~y,
-                              $(ComparisonPredicate.LessThan), $(Signedness.Signed)))
+const COMPARISON_RULES = R.RewriteRule[
+    R.@rewrite(k"tile.cmpi"(k"tile.addi"(~x, $(1)), ~y,
+                            $(ComparisonPredicate.LessThanOrEqual), $(Signedness.Signed)) =>
+               k"tile.cmpi"(~x, ~y, $(ComparisonPredicate.LessThan), $(Signedness.Signed)),
+               can_decrement_sum)
+    R.@rewrite(k"tile.cmpi"(k"tile.addi"(~a, k"tile.addi"(~b, $(1))), ~y,
+                            $(ComparisonPredicate.LessThanOrEqual), $(Signedness.Signed)) =>
+               k"tile.cmpi"(k"tile.addi"(~a, ~b), ~y,
+                            $(ComparisonPredicate.LessThan), $(Signedness.Signed)),
+               can_decrement_sum)
 ]
 
 #=============================================================================
  Power Strength Reduction (rewrite)
 =============================================================================#
 
-# pow(x, 2) → mulf(x, x): replaces an expensive transcendental with a multiply.
-# The MLIR Tile IR backend has no canonicalization for pow, so this is purely
-# a Julia-level optimization. Applies to the variance computation in layernorm
-# (centered_tx .^ 2.0f0). Uses a guard with == so it matches any float type
-# (Float16, BFloat16, Float32, Float64, TFloat32). Integer-literal exponents
-# (x .^ 2) are already handled by Julia's literal_pow → x*x → mulf(x, x).
-# `pow` doesn't honour `@fpmode`, so the multiply gets the default mode rather
-# than that of the enclosing scope.
+# Lower `x .^ 2.0f0` to a multiply, as in the variance calculation in
+# layernorm. Julia already handles integer exponents via `literal_pow`.
+# Compare by value to accept any floating-point type. Since `pow` ignores
+# `@fpmode`, the multiply must use the default mode.
 
 function is_pow_two(match, driver)
-    c = const_value(driver.constants, match.bindings[:exp])
-    # `invokelatest`: `==` on extension scalar types is defined after the
-    # world the pipeline runs in (see `lookup_dtype!`).
+    c = const_value(driver.context, match.bindings[:exp])
+    # Scalar extensions can define `==` after the compiler's frozen world.
     c !== nothing && Base.invokelatest(==, c, 2)::Bool
 end
 
-const POWER_RULES = RewriteRule[
-    @rewrite(Intrinsics.pow(~x, ~exp) => Intrinsics.mulf(~x, ~x, $(FPMode())), is_pow_two)
+const POWER_RULES = R.RewriteRule[
+    R.@rewrite(k"tile.pow"(~x, ~exp) => k"tile.mulf"(~x, ~x, $(FPMode())), is_pow_two)
 ]
 
 #=============================================================================
  Combined Rule Set
 =============================================================================#
 
-# Phase split: normalization runs to fixpoint *before* fusion sees the IR.
-#
-# This way FMA rules never see a `subf(broadcast(mulf), broadcast(mulf))`
-# with only one of the identity broadcasts eliminated, where the asymmetric
-# rule 4 (`fma(neg(x), y, z)`) would fire instead of rule 3
-# (`fma(x, y, neg(z))`, what Python's `fuse_mul_addsub` produces), regardless
-# of the order in which the driver visits instructions.
-const NORMALIZATION_RULES = RewriteRule[
+# Finish normalization before FMA fusion. For a difference of two products,
+# eliminating only one identity broadcast could fuse the other product first.
+# Expose both so fusion consistently prefers `fma(x, y, neg(z))`.
+const NORMALIZATION_RULES = R.RewriteRule[
     IDENTITY_RULES...,
     ALGEBRA_RULES...,
-    COMPARISON_RULES...,
     POWER_RULES...,
 ]
 
@@ -259,85 +193,74 @@ const NORMALIZATION_RULES = RewriteRule[
  Pass Pipeline
 =============================================================================#
 
-"""
-    run_passes!(sci::StructuredIRCode; alias_groups=(), const_argtypes=nothing,
-                fpmode=FPMode(), world=nothing) -> (DivByInfo, BoundsInfo)
+# `constants` answers literal patterns and supplies the default guard context.
+function rewrite_patterns!(ir::R.IR, rules::Vector{R.RewriteRule}; constants=nothing,
+                           context=constants)
+    constant = constants === nothing ? nothing :
+               (d, v) -> (c = const_value(constants, v); c === nothing ? nothing : Some(c))
+    R.rewrite!(ir, rules; constant, context, result_type = tile_result_type)
+end
 
-Run the full pass pipeline on a StructuredIRCode. Called for both
-kernel and subprogram compilation. `alias_groups` lists the kernel arrays the
-launch found overlapping; see `AliasGroups`. `const_argtypes` holds the
-kernel's constant arguments, and `fpmode` the mode a subprogram inherits from
-the operation it is compiled for. `world` is the world `sci` was inferred in.
-Returns the divisibility / bounds
-dataflow results; the caller stores them on the `CGCtx` so consumer-op
-codegen (`make_tensor_view`, `load_ptr_tko`, `store_ptr_tko`) can
-derive per-operand `AssumePredicate` chains on demand via
-`op_predicates` (analysis/assume.jl).
 """
-Base.@nospecializeinfer function run_passes!(sci::StructuredIRCode;
+    run_passes!(ir; alias_groups=(), const_argtypes=nothing, fpmode=FPMode(),
+                world=nothing) -> (DivByInfo, BoundsInfo)
+
+Run the passes on structured IR from `emit_structured`. For kernels,
+`alias_groups` records arrays that overlap at launch and `const_argtypes`
+holds constant arguments. Subprograms inherit `fpmode` from the enclosing
+operation. `world` identifies the world used for inference.
+
+Return divisibility and bounds facts. Codegen uses them to derive
+`AssumePredicate` chains for individual operands via `op_predicates`.
+"""
+Base.@nospecializeinfer function run_passes!(ir::R.IR;
                                              @nospecialize(alias_groups::AliasGroups=()),
                                              @nospecialize(const_argtypes::Union{Vector{Any}, Nothing}=nothing),
                                              fpmode::FPMode=FPMode(),
                                              world::Union{UInt, Nothing}=nothing)
-    # First, so that every later pass sees branches that yield: the token pass
-    # extends the yields, and if-conversion only flattens arms that yield.
-    hoist_returns!(sci.entry)
-    lower_throws!(sci; world, const_argtypes)
-    resolve_boundscheck!(sci)
-    canonicalize!(sci)
+    # Token threading extends branch yields, and if-conversion requires them.
+    hoist_returns!(ir)
+    lower_throws!(ir; world, const_argtypes)
+    resolve_boundscheck!(ir)
+    canonicalize!(ir)
     # No current rewrite rule makes a branch condition newly constant, so the
     # fold only needs to run here, before normalization and token threading.
-    fold_constant_branches!(sci)
-    # Before if-conversion, the rewrites, CSE and LICM, which merge, move or
-    # fuse floating-point operations, and after the fold, so that settings in
-    # discarded branches don't matter.
-    resolve_fpmodes!(sci, fpmode; const_argtypes)
-    forward_if_projections!(sci)
-    eliminate_loop_guards!(sci)
-    # After the fold, so that arms holding a constant branch (`@boundscheck`)
-    # can be flattened.
-    if_convert!(sci)
+    fold_constant_branches!(ir)
+    # Ignore settings on discarded paths. Resolve the remaining modes before
+    # moving, merging or fusing floating-point operations.
+    resolve_fpmodes!(ir, fpmode; const_argtypes)
+    forward_if_projections!(ir)
+    eliminate_loop_guards!(ir)
+    if_convert!(ir)
 
-    rewrite_patterns!(sci, PRINT_FUSION_RULES)
+    rewrite_patterns!(ir, PRINT_FUSION_RULES)
 
-    constants = analyze_constants(sci)
-    rewrite_patterns!(sci, NORMALIZATION_RULES; constants)
-    rewrite_patterns!(sci, FMA_RULES; constants)
+    constants = analyze_constants(ir)
+    rewrite_patterns!(ir, NORMALIZATION_RULES; constants)
+    rewrite_patterns!(ir, FMA_RULES; constants)
 
-    # Common-subexpression elimination. Runs after the rewrite pass so
-    # algebraic equivalences (`x+c-c → x`, etc.) and FMA fusions have
-    # already canonicalised; CSE then collapses what's left. Runs
-    # before alias analysis so the alias map is built over the
-    # deduplicated form. The dedup naturally extends to TileViews and
-    # the `getfield(arg, :ptr|:sizes|:strides)` chains that feed them,
-    # which is what downstream consumers (codegen assume wraps, LICM)
-    # benefit from most.
-    cse_pass!(sci)
+    # Merge equivalent views and field accesses before computing aliases.
+    R.cse!(ir)
 
-    alias_info = analyze_aliases(sci; alias_groups)
+    alias_info = analyze_aliases(ir; alias_groups)
 
-    token_order_pass!(sci, alias_info)
+    token_order_pass!(ir, alias_info)
 
-    assign_rng_streams!(sci)
-    lower_rng_state!(sci)
+    assign_rng_streams!(ir)
+    lower_rng_state!(ir)
+    # A load can leave a loop only if it is safe to speculate and its
+    # ordering token comes from outside the loop.
+    R.licm!(ir)
 
-    licm_pass!(sci)
+    # Comparison rewrites need bounds to rule out wrapping increments.
+    divby_info = analyze_divisibility(ir)
+    bounds_info = analyze_bounds(ir)
+    rewrite_patterns!(ir, COMPARISON_RULES; constants, context=bounds_info)
 
-    # Run dataflow analyses. Pure: does *not* mutate the SCI — the
-    # codegen consumer ops query these on demand to derive each
-    # operand's `AssumePredicate` chain.
-    divby_info  = analyze_divisibility(sci)
-    bounds_info = analyze_bounds(sci)
+    # Reuse the bounds to mark integer operations whose results fit.
+    no_wrap_pass!(ir, bounds_info)
 
-    # Attach `no_signed_wrap` / `no_unsigned_wrap` flags to integer
-    # arithmetic where the bounds analysis proves the result fits in
-    # the destination width. Reuses the same `bounds_info` result;
-    # mutates `addi`/`subi`/`muli` Exprs in place by appending an
-    # `IntegerOverflow.T` operand that the codegen forwards as the
-    # encoder's overflow kwarg.
-    no_wrap_pass!(sci, bounds_info)
-
-    dce_pass!(sci)
+    R.dce!(ir)
 
     return divby_info, bounds_info
 end

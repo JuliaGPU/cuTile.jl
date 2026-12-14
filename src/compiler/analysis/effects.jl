@@ -1,23 +1,13 @@
-# Memory-effect classification
-#
-# Generic, pass-independent classifier for the side effects of a resolved
-# intrinsic. Used by `token_order_pass!` (to decide which ops need token
-# threading), `licm_pass!` (to keep stores pinned), and `cse_pass!` (to skip
-# memory ops as CSE candidates).
-#
-# Mirrors LLVM's `Instruction::mayReadOrWriteMemory` / MLIR's
-# `MemoryEffectOpInterface`: a single source of truth for "what does this op
-# do to memory", consumed by every pass that cares.
+# Token ordering and the RegionIR effect summaries share the same memory
+# classification for resolved intrinsics.
 
 @enum MemoryEffect MEM_NONE MEM_LOAD MEM_STORE
 
 """
     classify_memory_op(resolved_func) -> MemoryEffect
 
-Return the memory effect of a resolved intrinsic call. `MEM_NONE` for pure
-ops, `MEM_LOAD` for reads, `MEM_STORE` for writes (including atomics, which
-are conservatively classified as stores, and ordering-only operations with
-externally observable effects).
+Classify a resolved intrinsic by how it accesses memory. Treat atomics and
+ordering operations with observable effects conservatively as stores.
 """
 function classify_memory_op(resolved_func)
     if resolved_func === Intrinsics.load_partition_view ||
@@ -63,14 +53,9 @@ end
 """
     intrinsic_effects(func) -> Union{CC.Effects, Nothing}
 
-Declared effects of a cuTile intrinsic, or `nothing` for non-intrinsic callees.
-Single source of truth for transform passes that need per-intrinsic effect
-information (rewriter flag recomputation, DCE root classification).
-
-Starts from `EFFECTS_TOTAL` — intrinsic methods are `not_callable()` bodies with
-no observable effect — and applies any `efunc` override. Returns `nothing` for
-non-intrinsic callees: purity of arbitrary Julia functions isn't ours to claim,
-and callers should treat `nothing` as "unknown, be conservative".
+Return the declared effects of a cuTile intrinsic. Intrinsic methods have
+`not_callable()` bodies, so start with `EFFECTS_TOTAL` and apply any `efunc`
+override. Return `nothing` for other functions, whose effects are unknown.
 """
 function intrinsic_effects(@nospecialize(func))
     func isa Function || return nothing
@@ -81,18 +66,75 @@ function intrinsic_effects(@nospecialize(func))
     return effects
 end
 
-"""
-    inferred_flags(func) -> UInt32
 
-IR flags corresponding to `func`'s declared effects, mirroring inference's
-`flags_for_effects`. Used by the rewriter to set fresh flags on inserted or
-opcode-changed instructions, so downstream gates (CSE, LICM) see the same
-information they would have gotten from a fresh inference.
 
-Returns `IR_FLAG_NULL` for non-intrinsic callees — see `intrinsic_effects`.
-"""
-function inferred_flags(@nospecialize(func))
-    effects = intrinsic_effects(func)
-    effects === nothing && return CC.IR_FLAG_NULL
-    return CC.flags_for_effects(effects)
+#=============================================================================
+ Effect summaries of the `tile` kinds
+=============================================================================#
+
+# RegionIR's DCE, CSE, LICM and cuTile's if-conversion use these summaries.
+# After `lower_throws!`, unused effect-free intrinsics can be removed. A
+# dynamic summary must also account for operand evaluation. For instance,
+# an unresolved global can throw when read.
+#
+# A load can repeat on the same memory. Only bounds-checked view loads can
+# be speculated. Loads and stores use `:read` and `:write` until token
+# threading orders all potentially overlapping accesses. Once they take a
+# token, `:ordered` lets passes rely on the token chain.
+#
+# Assertions and RNG state operations stay in place even though their
+# summaries report no memory access.
+
+const TILE_PURE = (; removable = true, speculatable = true, repeatable = true, memory = :none)
+const TILE_PINNED = (; removable = false, speculatable = false, repeatable = false,
+                     memory = :none)
+
+function tile_summary(@nospecialize(f))
+    (f === getfield || f === tuple) && return TILE_PURE
+    classify_memory_op(f) === MEM_NONE || return memory_summary
+    f in INTEGER_DIVISIONS && return division_summary
+    return intrinsic_effects(f).effect_free === CC.ALWAYS_TRUE ? TILE_PURE : TILE_PINNED
+end
+
+function memory_summary(ir::R.IR, op::Op)
+    f = callee(ir, op)
+    free = intrinsic_effects(f).effect_free === CC.ALWAYS_TRUE
+    load = classify_memory_op(f) === MEM_LOAD
+    ordered = any(o -> o isa IRValue && is_token_type(R.type(ir, o)), R.operands(ir, op))
+    # (view, latency, allow_tma, indices, check_bounds, ...)
+    checked = f !== Intrinsics.load_ptr_tko && get(R.operands(ir, op, :args), 5, nothing) === Literal(true)
+    return (; removable = free && !evaluates_operands(ir, op),
+            speculatable = free && load && checked, repeatable = free && load,
+            memory = ordered ? :ordered : load ? :read : :write)
+end
+
+evaluates_operands(ir::R.IR, op::Op) = any(o -> R.evaluated(ir, o), R.operands(ir, op))
+
+# Check the divisor at the division's bit width. Zero is always invalid.
+# For signed division, -1 could overflow with a typemin dividend.
+function division_summary(ir::R.IR, op::Op)
+    _, y, signedness = R.operands(ir, op, :args)
+    T = eltype(CC.widenconst(R.type(ir, result(ir, op))))
+    d = local_constant(ir, y)
+    valid = d isa Integer && T <: Integer &&
+            (d = d % T; !iszero(d) &&
+                        (constant_operand(ir, signedness) === Signedness.Unsigned || d != -1))
+    return (; TILE_PURE..., removable = !evaluates_operands(ir, op), speculatable = valid)
+end
+
+# Look through constant, broadcast and reshape operations for a scalar literal.
+function local_constant(ir::R.IR, @nospecialize(x))
+    while x isa IRValue
+        op = defining_op(ir, x)
+        op === nothing && return nothing
+        f = callee(ir, op)
+        if f === Intrinsics.constant
+            x = R.operands(ir, op, :args)[2]
+        elseif f === Intrinsics.broadcast || f === Intrinsics.reshape
+            x = R.operands(ir, op, :args)[1]
+        else
+            return nothing
+        end
+    end
+    return x isa Literal && x.value isa Number ? x.value : nothing
 end

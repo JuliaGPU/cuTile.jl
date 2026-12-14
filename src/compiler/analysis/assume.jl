@@ -129,63 +129,44 @@ end
 =============================================================================#
 
 """
-    tuple_element_source(block, tuple_op, i) -> SSAValue / literal / nothing
+    tuple_element_source(ir, tuple_op, i) -> IRValue / literal / nothing
 
-Resolve a tuple-typed operand to its i-th element's SCI handle.
+Resolve a tuple-typed operand to its i-th element.
 Recognises:
 - Literal `Tuple` values (`(64, 64)`): returns the i-th literal.
-- `Core.tuple(s1, ..., sN)` SSA: returns the i-th operand.
+- A `Core.tuple(s1, ..., sN)` call's result: returns the i-th operand.
 - Anything else (e.g. `getfield(arg, :sizes)`): returns `nothing`,
   leaving the caller to use spec-only facts.
-
-The walk-up parent chain mirrors `value_type` / `lookup_def_call`.
 """
-function tuple_element_source(block::Block, @nospecialize(tuple_op), i::Int)
-    if tuple_op isa Tuple
-        return length(tuple_op) >= i ? tuple_op[i] : nothing
+function tuple_element_source(ir::R.IR, @nospecialize(tuple_op), i::Int)
+    if tuple_op isa Literal && tuple_op.value isa Tuple
+        t = tuple_op.value
+        return length(t) >= i ? Literal(t[i]) : nothing
     end
-    tuple_op isa SSAValue || return nothing
-    p = block
-    while p isa Block
-        entry = get(p.body, tuple_op.id, nothing)
-        if entry !== nothing
-            call = resolve_call(p, entry.stmt)
-            call === nothing && return nothing
-            func, ops = call
-            func === Core.tuple || return nothing
-            return length(ops) >= i ? ops[i] : nothing
-        end
-        p = p.parent
-    end
-    return nothing
+    op = defining_op(ir, tuple_op)
+    callee(ir, op) === Core.tuple || return nothing
+    ops = R.operands(ir, op, :args)
+    return length(ops) >= i ? ops[i] : nothing
 end
 
 @inline is_literal_op(::Nothing) = false
-@inline is_literal_op(@nospecialize(op)) = op isa Number || op isa QuoteNode
+@inline is_literal_op(@nospecialize(op)) = op isa Literal
 
 #=============================================================================
  Operand-type extraction
 =============================================================================#
 
 """
-    resolve_tilearray_type(block, op) -> Union{Type, Nothing}
+    resolve_tilearray_type(ir, op) -> Union{Type, Nothing}
 
 Extract a `Type{TileArray{...}}` value from an SCI operand. Recognises
 a constant `Type` literal, a `QuoteNode(::Type)`, and an SSA whose
 inferred type is `Const(T)` / `Type{T}`. Returns the unwrapped `T` or
 `nothing`.
 """
-function resolve_tilearray_type(block::Block, @nospecialize(op))
-    if op isa Type
-        op <: TileArray && return op
-        return nothing
-    end
-    if op isa QuoteNode && op.value isa Type
-        op.value <: TileArray && return op.value
-        return nothing
-    end
-    T_lat = value_type(block, op)
-    T_lat === nothing && return nothing
+function resolve_tilearray_type(ir::R.IR, @nospecialize(op))
+    # (a literal type `T` is of type `Type{T}`)
+    T_lat = R.operand_type(ir, op)
     if T_lat isa CC.Const
         v = T_lat.val
         v isa Type && v <: TileArray && return v
@@ -269,6 +250,7 @@ end
 # the `combine_divisor`/`pow2_divisor` pipeline expects a positive
 # concrete divisor.
 function literal_divisor(@nospecialize(op))
+    op isa Literal && return literal_divisor(op.value)
     if op isa Integer
         v = integer_divisor(op)
         return v == 0 ? 1 : v
@@ -282,6 +264,7 @@ end
 
 # Literal operands collapse to a singleton range `[v, v]` when representable.
 function literal_range(@nospecialize(op))
+    op isa Literal && return literal_range(op.value)
     op isa Integer && return integer_range(op)
     op isa QuoteNode && op.value isa Integer && return integer_range(op.value)
     return TOP_RANGE

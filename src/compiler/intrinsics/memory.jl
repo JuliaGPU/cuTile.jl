@@ -67,7 +67,7 @@ function emit_intrinsic!(ctx::CGCtx, ::typeof(Intrinsics.load_ptr_tko), args)
     end
 
     # Store result token for TokenResultNode
-    ctx.result_tokens[ctx.current_ssa_idx] = new_token
+    ctx.result_tokens[ctx.current_op] = new_token
 
     julia_shape = ColMajorShape(shape)
     result_jltype = Tile{elem_type, TupleType(julia_shape)}
@@ -129,7 +129,7 @@ function emit_intrinsic!(ctx::CGCtx, ::typeof(Intrinsics.store_ptr_tko), args)
     end
 
     # Store result token for TokenResultNode
-    ctx.result_tokens[ctx.current_ssa_idx] = new_token
+    ctx.result_tokens[ctx.current_op] = new_token
 
     nothing
 end

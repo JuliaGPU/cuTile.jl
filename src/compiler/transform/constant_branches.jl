@@ -1,103 +1,45 @@
 # Fold structured branches whose conditions are known at compile time.
 
-plain_yield(block::Block) =
-    terminator(block) === nothing || terminator(block) isa YieldOp
+plain_yield(ir::R.IR, r::Region) = R.kind(ir, R.terminator(ir, r)) == k"core.yield"
 
-function constant_if_candidates(sci::StructuredIRCode, constants::ConstantInfo)
-    candidates = Tuple{Block, SSAValue, Bool}[]
-    for block in eachblock(sci)
-        for inst in instructions(block)
-            op = inst[:stmt]
-            op isa IfOp || continue
-            # BreakOp and ContinueOp transfer control to an enclosing loop;
-            # splicing those arms requires a separate loop-control rewrite.
-            plain_yield(op.then_region) && plain_yield(op.else_region) || continue
-            condition = const_value(constants, op.condition)
-            condition isa Bool || continue
-            push!(candidates, (block, ssavalue(inst), condition))
-        end
+function constant_if_candidates(ir::R.IR, constants::ConstantInfo)
+    candidates = Tuple{Op, Bool}[]
+    R.walk(ir) do op
+        R.kind(ir, op) == k"core.if" || return
+        # A break or continue transfers control to an enclosing loop; splicing
+        # those arms requires a separate loop-control rewrite.
+        all(r -> plain_yield(ir, r), R.regions(ir, op)) || return
+        condition = const_value(constants, R.operand(ir, op, :cond))
+        condition isa Bool || return
+        push!(candidates, (op, condition))
     end
     return candidates
 end
 
-function yield_values(block::Block)
-    term = terminator(block)
-    return term isa YieldOp ? term.values : Any[]
-end
-
-function tuple_result_extracts(sci::StructuredIRCode, r::Rewriter,
-                               if_ssa::SSAValue, nresults::Int)
-    extracts = Tuple{Block, SSAValue, Int}[]
-    for block in eachblock(sci)
-        for inst in instructions(block)
-            is_getfield_of(inst[:stmt], if_ssa) || continue
-            field = inst[:stmt].args[3]
-            1 <= field <= nresults || return nothing
-            push!(extracts, (block, ssavalue(inst), field))
-        end
-    end
-    # Tuple-valued control flow is represented by getfield extractions. Avoid
-    # folding an unfamiliar aggregate use until it has an explicit rewrite.
-    length(extracts) == use_count(r, if_ssa) || return nothing
-    return extracts
-end
-
-function fold_constant_if!(sci::StructuredIRCode, parent::Block,
-                           if_ssa::SSAValue, condition::Bool)
-    haskey(parent, if_ssa.id) || return false
-    inst = Instruction(if_ssa.id, parent)
-    op = inst[:stmt]
-    op isa IfOp || return false
-    plain_yield(op.then_region) && plain_yield(op.else_region) || return false
-
-    taken = condition ? op.then_region : op.else_region
-    r = Rewriter(sci)
-    result_type = CC.widenconst(inst[:type])
-    extracts = if result_type <: Tuple
-        tuple_result_extracts(sci, r, if_ssa, length(result_type.parameters))
-    else
-        nothing
-    end
-    result_type <: Tuple && extracts === nothing && return false
-
-    yielded = yield_values(taken)
-    if result_type === Nothing
-        isempty(yielded) || return false
-    elseif result_type <: Tuple
-        length(yielded) == length(result_type.parameters) || return false
-    else
-        length(yielded) == 1 || return false
-    end
-
-    # Preserve SSA indices and source locations while moving the taken body.
-    for region_inst in collect(instructions(taken))
-        move_before!(region_inst, inst)
-    end
-
-    if result_type <: Tuple
-        for (block, extract_ssa, field) in extracts
-            replace_uses!(r, extract_ssa, yielded[field])
-            erase!(r, block, extract_ssa)
-        end
-    elseif result_type !== Nothing
-        replace_uses!(r, if_ssa, only(yielded))
-    end
-
-    erase!(r, parent, if_ssa)
+# Replace the `if` by the operations of the arm it takes, and its results by what that
+# arm yields. The operations keep their ids and source locations.
+function fold_constant_if!(ir::R.IR, op::Op, condition::Bool)
+    R.isalive(ir, op) || return false
+    taken = R.region(ir, op, condition ? :then : :else)
+    term = R.terminator(ir, taken)
+    yielded = collect(R.operands(ir, term))
+    length(yielded) == length(R.results(ir, op)) || return false
+    R.move_body!(ir, taken, R.before(op))
+    R.replace!(ir, op => yielded)
     return true
 end
 
-function fold_constant_branches!(sci::StructuredIRCode)
+function fold_constant_branches!(ir::R.IR)
     while true
-        constants = analyze_constants(sci)
+        constants = analyze_constants(ir)
         folded = false
-        for (block, if_ssa, condition) in constant_if_candidates(sci, constants)
-            if fold_constant_if!(sci, block, if_ssa, condition)
+        for (op, condition) in constant_if_candidates(ir, constants)
+            if fold_constant_if!(ir, op, condition)
                 folded = true
                 break
             end
         end
         folded || break
     end
-    return sci
+    return ir
 end

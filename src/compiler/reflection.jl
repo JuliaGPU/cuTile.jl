@@ -152,7 +152,7 @@ end
 
 
 """
-    code_structured(job::TileJob; optimize=true) -> Vector{Pair{StructuredIRCode, DataType}}
+    code_structured(job::TileJob; optimize=true) -> Vector{Pair{RegionIR.IR, DataType}}
     code_structured(f, argtypes; optimize=true, kwargs...)
 
 Return the structured IR for a cuTile function, after the optimization passes
@@ -177,20 +177,17 @@ function code_structured(ir::CC.IRCode, rettype; optimize::Bool=true,
                          alias_groups::AliasGroups=(),
                          const_argtypes::Union{Vector{Any}, Nothing}=nothing,
                          world::Union{UInt, Nothing}=nothing)
-    sci = invoke_frozen(structurize, ir, rettype, optimize, alias_groups, const_argtypes, world)
-    [sci => rettype]
+    rir = invoke_frozen(structurize, ir, rettype, optimize, alias_groups, const_argtypes, world)
+    [rir => rettype]
 end
 
 function structurize(ir::CC.IRCode, @nospecialize(rettype), optimize::Bool,
                      @nospecialize(alias_groups::AliasGroups),
                      const_argtypes::Union{Vector{Any}, Nothing},
                      world::Union{UInt, Nothing})
-    sci, _, _ = emit_structured(ir, rettype)
-    if optimize
-        sci = copy(sci)
-        run_passes!(sci; alias_groups, const_argtypes, world)
-    end
-    return sci
+    rir, _, _ = emit_structured(ir, rettype)
+    optimize && run_passes!(rir; alias_groups, const_argtypes, world)
+    return rir
 end
 
 """
@@ -315,10 +312,13 @@ macro device_code_tiled(ex...)
     emit_hooked_compilation(hook, ex...)
 end
 
+# The whole IR, as the REPL shows it.
+print_structured(io::IO, ir::R.IR) = (show(io, MIME"text/plain"(), ir); println(io))
+
 """
     @device_code_structured [io=stdout] [optimize=true] expression
 
-Print the StructuredIRCode for all kernels compiled while evaluating the expression.
+Print the structured IR for all kernels compiled while evaluating the expression.
 
 # Example
 ```julia
@@ -326,7 +326,7 @@ Print the StructuredIRCode for all kernels compiled while evaluating the express
 ```
 """
 macro device_code_structured(ex...)
-    hook = tile_hook((io, job; kwargs...) -> println(io, first(only(code_structured(job; kwargs...)))))
+    hook = tile_hook((io, job; kwargs...) -> print_structured(io, first(only(code_structured(job; kwargs...)))))
     emit_hooked_compilation(hook, ex...)
 end
 
@@ -422,7 +422,7 @@ function dump_tile_job(job::TileJob; dir::AbstractString, debuginfo::Bool=true)
         write(path(".typed.jl"), sprint(println, only(code_typed(job))))
     end
     stage("structured IR") do
-        write(path(".structured.jl"), sprint(println, first(only(code_structured(job)))))
+        write(path(".structured.jl"), sprint(print_structured, first(only(code_structured(job)))))
     end
     tile = stage("Tile IR bytecode") do
         emitted = invoke_frozen(emit_tile, job; debuginfo)

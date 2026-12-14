@@ -1,55 +1,23 @@
 # expression emission
 
 """
-    emit_expr!(ctx, expr::Expr, result_type) -> Union{CGVal, Nothing}
+    emit_new!(ctx, op, result_type) -> Union{CGVal, Nothing}
 
-Emit bytecode for an expression.
-"""
-function emit_expr!(ctx::CGCtx, expr::Expr, @nospecialize(result_type))
-    if expr.head === :call
-        return emit_call!(ctx, expr, result_type)
-    elseif expr.head === :invoke
-        return emit_invoke!(ctx, expr, result_type)
-    elseif expr.head === :new
-        return emit_new!(ctx, expr, result_type)
-    elseif expr.head === :foreigncall
-        throw(IRError("Foreign calls not supported in Tile IR"))
-    elseif expr.head === :boundscheck
-        # Keep the fallback consistent with the resolver pass.
-        return emit_constant!(ctx, boundscheck_value(expr), Bool)
-    elseif expr.head === :static_parameter
-        # Static type parameter reference (e.g., V in `f(::T{V}) where {V}`).
-        # Look up the concrete value from the method's sptypes.
-        idx = expr.args[1]::Int
-        sp = ctx.sci.sptypes[idx]
-        sptyp = sp isa CC.VarState ? sp.typ : sp
-        val = sptyp isa CC.Const ? sptyp.val : CC.widenconst(sptyp)
-        return emit_value!(ctx, val)
-    elseif expr.head === :code_coverage_effect
-        return record_coverage!(ctx)
-    else
-        @warn "Unhandled expression head" expr.head expr
-        return nothing
-    end
-end
-
-"""
-    emit_new!(ctx, expr::Expr, result_type) -> Union{CGVal, Nothing}
-
-Emit bytecode for a `:new` expression (struct construction).
+Emit bytecode for a `julia.new` (struct construction).
 
 In Tile IR codegen, ghost types and zero-volume tiles have no runtime
 representation. Other struct construction is unsupported.
 """
-function emit_new!(ctx::CGCtx, expr::Expr, @nospecialize(result_type))
+function emit_new!(ctx::CGCtx, op::Op, @nospecialize(result_type))
     T = CC.widenconst(result_type)
     is_ghost_type(T) && return ghost_value(T)
     is_empty_tile_type(T) && return ghost_value(T)
     # On older Julia versions, method errors are emitted as
     # %new(MethodError, func, args_tuple, world) instead of Core.throw_methoderror
     if T === MethodError
-        # expr.args: (MethodError, func, args_tuple, world)
-        _throw_method_error(ctx, expr.args[2:end-1])
+        # The final field of MethodError is the world.
+        args = R.operands(ctx.ir, op, :args)
+        _throw_method_error(ctx, args[1:end-1])
     end
     throw(IRError("Struct construction not supported in Tile IR: $T"))
 end
@@ -59,15 +27,11 @@ end
 =============================================================================#
 
 """
-    emit_call!(ctx, expr::Expr, result_type) -> Union{CGVal, Nothing}
+    emit_call!(ctx, func, call_args, result_type) -> Union{CGVal, Nothing}
 
-Emit bytecode for a function call.
+Emit bytecode for a call of `func`: an operation of a `tile` kind, or a Julia call.
 """
-function emit_call!(ctx::CGCtx, expr::Expr, @nospecialize(result_type))
-    args = expr.args
-    func = @something get_constant(ctx, args[1]) throw(IRError("Cannot resolve called function"))
-    call_args = args[2:end]
-
+function emit_call!(ctx::CGCtx, @nospecialize(func), call_args, @nospecialize(result_type))
     @static if isdefined(Core, :throw_methoderror)
         if func === Core.throw_methoderror
             _throw_method_error(ctx, call_args)
@@ -90,20 +54,22 @@ function emit_call!(ctx::CGCtx, expr::Expr, @nospecialize(result_type))
     end
 
     result = emit_intrinsic!(ctx, func, call_args)
+    # a tuple with no Tile IR value of its own: its components
+    result === nothing && func === Core.tuple && return emit_tuple!(ctx, call_args)
     result === missing && _throw_method_error(ctx, [func; call_args])
     validate_result_type(result, result_type, func)
     return result
 end
 
 """
-    emit_invoke!(ctx, expr::Expr, result_type) -> Union{CGVal, Nothing}
+    emit_invoke!(ctx, op, result_type) -> Union{CGVal, Nothing}
 
-Emit bytecode for a method invocation.
+Emit bytecode for a method invocation (its target is an attribute).
 """
-function emit_invoke!(ctx::CGCtx, expr::Expr, @nospecialize(result_type))
-    # invoke has: (MethodInstance, func, args...)
-    func = @something get_constant(ctx, expr.args[2]) throw(IRError("Cannot resolve invoked function"))
-    call_args = expr.args[3:end]
+function emit_invoke!(ctx::CGCtx, op::Op, @nospecialize(result_type))
+    func = callee(ctx.ir, op)
+    func === nothing && throw(IRError("Cannot resolve invoked function"))
+    call_args = collect(Any, R.operands(ctx.ir, op, :args))
 
     @static if isdefined(Core, :throw_methoderror)
         if func === Core.throw_methoderror
@@ -185,7 +151,7 @@ end
 
 function record_coverage!(ctx::CGCtx)
     Base.JLOptions().code_coverage == 0 && return nothing
-    stack = source_location(ctx.sci, ctx.current_ssa_idx)
+    stack = source_location(ctx, ctx.current_op)
     isempty(stack) && return nothing
     loc = stack[end]                      # innermost (post-inlining) source line
     line = Int(loc.line)
@@ -206,9 +172,9 @@ end
 function record_definition_coverage!(ctx::CGCtx)
     Base.JLOptions().code_coverage == 0 && return nothing
     ctx.recorded_coverage || return nothing
-    inst = first_located_instruction(ctx.sci, ctx.sci.entry)
-    inst === nothing && return nothing
-    stack = source_location(ctx.sci, inst)
+    op = first_located_op(ctx.ir)
+    op === nothing && return nothing
+    stack = source_location(ctx, op)
     isempty(stack) && return nothing
     outer = stack[1]                       # outermost frame = the kernel itself
     m = outer.method
@@ -220,3 +186,8 @@ function record_definition_coverage!(ctx::CGCtx)
           file, ncodeunits(file), line)
     return nothing
 end
+
+# Where `op` comes from, outermost frame first; nowhere for `Op(0)`, before the first
+# operation is emitted.
+source_location(ctx::CGCtx, op::Op) =
+    R.isalive(ctx.ir, op) ? R.source_location(ctx.ir, op) : SourceLocation[]

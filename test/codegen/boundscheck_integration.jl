@@ -1,4 +1,5 @@
-import IRStructurizer
+
+using cuTile.R: @k_str
 
 const bounds_spec = ct.ArraySpec{1}(128, true)
 const BoundsArray = ct.TileArray{Float32, 1, Int32, bounds_spec}
@@ -51,20 +52,15 @@ function bounds_loop_literal(a::BoundsArray, b::BoundsArray, n::Int32)
 end
 
 function structured_if_count(@nospecialize(f), @nospecialize(argtypes))
-    sci = only(ct.code_structured(f, argtypes)).first
-    return count(inst -> inst[:stmt] isa IRStructurizer.IfOp,
-                 Iterators.flatten(IRStructurizer.instructions(block)
-                                   for block in IRStructurizer.eachblock(sci)))
+    ir = only(ct.code_structured(f, argtypes)).first
+    return count(op -> ct.R.kind(ir, op) == k"core.if", all_ops(ir))
 end
 
 # Bytecode of `f`, stripped of everything that differs between equivalent
 # kernels: the kernel name and the source locations.
 function test_bytecode(@nospecialize(f), @nospecialize(argtypes))
     job = ct.tile_job(f, argtypes; name="boundscheck_test")
-    ir, rettype = ct.emit_julia(job)
-    sci, rettype, kernel_meta = ct.emit_structured(ir, rettype)
-    empty!(sci.line_map)
-    return ct.emit_tile(job, sci, rettype, kernel_meta).bytecode
+    return ct.emit_tile(job; debuginfo=false).bytecode
 end
 
 if Base.JLOptions().check_bounds == 2

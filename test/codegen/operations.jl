@@ -607,6 +607,57 @@ spec4d = ct.ArraySpec{4}(16, true)
         end
     end
 
+    @testset "integer !=" begin
+        # Julia's `not_int(x === y)` is one comparison, not an equality and its negation.
+        @test @filecheck begin
+            @check_label "entry"
+            @check_not "xori"
+            @check "cmpi not_equal"
+            @check_not "xori"
+            code_tiled(Tuple{ct.TileArray{Float32,1,Int32,spec1d}, Int32, Int32}) do a, m, n
+                if m != n
+                    ct.store(a, 1, ct.load(a, 1, (16,)) .+ 1f0)
+                end
+                return
+            end
+        end
+        @test @filecheck begin
+            @check_label "entry"
+            @check_not "xori"
+            @check "cmpi not_equal"
+            @check_not "xori"
+            code_tiled(Tuple{ct.TileArray{Int32,1,Int32,spec1d}, ct.TileArray{Int32,1,Int32,spec1d}}) do a, b
+                pid = ct.bid(1)
+                Base.donotdelete(ct.load(a, pid, (16,)) .!= ct.load(b, pid, (16,)))
+                return
+            end
+        end
+        @test @filecheck begin
+            @check_label "entry"
+            @check_not "xori"
+            @check "cmpi not_equal"
+            @check_not "xori"
+            code_tiled(Tuple{ct.TileArray{Float32,1,Int32,spec1d}, Int32, Int32}) do a, m, n
+                if m !== n
+                    ct.store(a, 1, ct.load(a, 1, (16,)) .+ 1f0)
+                end
+                return
+            end
+        end
+        # integers of two types are not compared as one (Julia's `!==` of them is `true`)
+        R = ct.R
+        for (S, T, fused) in ((Int32, Int32, true), (Int32, UInt32, false))
+            ir = hand_ir(Any[S, T]) do ir, b
+                x, y = R.arguments(ir, R.ROOT)
+                e = R.value!(b, R.Kind("tile.egal"), x, y; type = Bool)
+                R.return!(b, R.value!(b, R.Kind("julia.call"), R.Literal(Core.Intrinsics.not_int), e;
+                                      type = Bool))
+            end
+            ct.lower_intr_pass!(ir)
+            @test any(op -> R.kind(ir, op) == R.Kind("tile.cmpi"), all_ops(ir)) == fused
+        end
+    end
+
     @testset "float != is NaN-correct" begin
         # `Base.:(!=)` overlay must emit `cmpf(NotEqual, Unordered)` so that
         # `NaN != NaN` returns true (matching IEEE 754 / cuTile Python).
@@ -1220,6 +1271,22 @@ spec4d = ct.ArraySpec{4}(16, true)
             tile = ct.load(a, pid, (4, 16))
             Base.donotdelete(ct.Intrinsics.reduce((tile,), 2, +, (0.0f0,)))
             return
+        end
+
+        # An assertion known to hold leaves no side effect in the combiner.
+        @test @filecheck begin
+            @check_label "entry"
+            @check "reduce"
+            @check_not "assert"
+            code_tiled(Tuple{ct.TileArray{Float32,2,Int32,spec2d}}) do a
+                tile = ct.load(a, ct.bid(1), (4, 16))
+                r = reduce(tile; dims=2, init=0.0f0) do acc, elem
+                    ct.@assert true "always true"
+                    acc + elem
+                end
+                Base.donotdelete(r)
+                return
+            end
         end
 
         # Tile IR rejects side effects in a reduce body.
@@ -2128,14 +2195,14 @@ end
                 return
             end
         end
-        # A carry whose next value is another carry. IRStructurizer does not
-        # make a `for` of such a loop, with or without tuples (the same happens
-        # to `x, y = y, x + y`), so this only checks the per-element carries.
+        # A carry whose next value is another carry: also a counted loop
+        # without its guard.
         @test @filecheck begin
             @check_label "entry"
             code_tiled(Tuple{ct.TileArray{Float32,1,Int32,spec1d}, Int32,
                              Tuple{Float32,Float32}}) do a, n, p
-                @check "iter_values({{.*}}) : tile<i32>, tile<f32>, tile<f32>"
+                @check_not "if {{.*}}tile<f32>"
+                @check "for {{.*}} -> (tile<f32>, tile<f32>)"
                 for i in Int32(1):n
                     p = (p[2], p[1] + p[2])
                 end
@@ -2165,10 +2232,11 @@ end
                 pid = ct.bid(1)
                 acc = zeros(Float32, (16,))
                 # The range's stop is clamped, but the loop isn't nested in the
-                # check for an empty range: a `for` doesn't run when lb >= ub.
+                # check for an empty range: a `for` doesn't run when lb >= ub. It
+                # counts from 0 below the stop, so that it is exact at `typemax`.
                 @check "= if"
                 @check_not "= if"
-                @check "for %loopIdx in (%cst_1_i32"
+                @check "for %loopIdx in (%cst_0_i32"
                 for k in Int32(1):n
                     tile = ct.load(a, (pid - Int32(1)) * n + k, (16,))
                     acc = acc + tile
@@ -2179,15 +2247,16 @@ end
         end
     end
 
-    @testset "for in a branch that does more than guard it" begin
-        # Work besides the loop in the guarded arm.
+    @testset "loop in a branch that does more than guard it" begin
+        # Work besides the loop in the guarded arm. `while k <= n` stays a general loop
+        # (at `n == typemax` it never ends); what it computes is tested on the device.
         @test @filecheck begin
             @check_label "entry"
             code_tiled(Tuple{ct.TileArray{Float32,1,Int32,spec1d}, ct.TileArray{Float32,1,Int32,spec1d}, Int32}) do a, b, n
                 acc = zeros(Float32, (16,))
                 @check "= if"
                 @check "store_view_tko"
-                @check "for"
+                @check "loop iter_values"
                 @check "} else {"
                 if n >= Int32(1)
                     ct.store(b, 2, acc)
@@ -2208,7 +2277,7 @@ end
                 acc = zeros(Float32, (16,))
                 other = ct.load(a, 1, (16,))
                 @check "= if"
-                @check "for"
+                @check "loop iter_values"
                 @check "} else {"
                 if n >= Int32(1)
                     k = Int32(1)
@@ -2225,19 +2294,12 @@ end
         end
     end
 
-    @testset "for whose index escapes" begin
-        # Without the guard, `last` would be 1 for an empty range, not 0.
+    @testset "StepRange rejects a zero step even for equal endpoints" begin
         @test @filecheck begin
             @check_label "entry"
-            code_tiled(Tuple{ct.TileArray{Float32,1,Int32,spec1d}, Int32}) do b, n
-                last = Int32(0)
-                @check "= if"
-                @check "for"
-                @check "} else {"
-                for k in Int32(1):n
-                    last = k
-                end
-                ct.store(b, 1, fill(Float32(last), (16,)))
+            @check "assert {{.*}}\"ArgumentError: step cannot be zero\""
+            code_tiled(Tuple{ct.TileArray{Int32,1,Int32,spec1d}, Int32, Int32}) do a, i, s
+                ct.store(a, 1, fill(last(i:s:i), (16,)))
                 return
             end
         end
@@ -2259,6 +2321,44 @@ end
                     acc = acc + tile
                 end
                 ct.store(b, pid, acc)
+                return
+            end
+        end
+    end
+
+    @testset "for with an even step up to typemax" begin
+        # With `last + 1` as the exclusive bound, a range whose last element is within an
+        # even step of `typemax` would never end (`Int16(32760):2:32766`); checked here by
+        # its lowering, not run.
+        # A 16-bit counter counts in 32 bits, and the body reads it truncated.
+        @test @filecheck begin
+            @check_label "entry"
+            @check "for %loopIdx in {{.*}} : tile<i32>"
+            @check "trunci %loopIdx : tile<i32> -> tile<i16>"
+            code_tiled(Tuple{ct.TileArray{Float32,1,Int32,spec1d}, Int16, Int16}) do a, m, n
+                acc = zeros(Float32, (16,))
+                for k in m:Int16(2):n
+                    acc = acc + ct.load(a, Int32(k), (16,))
+                end
+                ct.store(a, 1, acc)
+                return
+            end
+        end
+        # A 64-bit counter with a runtime start is RegionIR's endpoint peel: an outer loop
+        # of one trip, or two where the last element is within a step of `typemax`, around
+        # the original one, whose bounds `select` picks per trip.
+        @test @filecheck begin
+            @check_label "entry"
+            @check_not "loop iter_values"
+            @check "for %loopIdx"
+            @check "select"
+            @check "for %loopIdx"
+            code_tiled(Tuple{ct.TileArray{Float32,1,Int32,spec1d}, Int64, Int64}) do a, m, n
+                acc = zeros(Float32, (16,))
+                for k in m:2:n
+                    acc = acc + ct.load(a, k, (16,))
+                end
+                ct.store(a, 1, acc)
                 return
             end
         end
@@ -2807,11 +2907,18 @@ end
             ct.store(a, 1, map(v -> (s = v; while s * s < Int32(20); s += Int32(1); end; s), tile))
             return
         end
-        @test_throws "Cannot loop over per-element bounds" code_tiled(
+        # (a `while` whose step is a runtime value stays a `while`)
+        @test_throws "Cannot loop on a per-element condition" code_tiled(
                 Tuple{ct.TileArray{Int32,1,Int32,spec1d}}) do a
             pid = ct.bid(1)
             tile = ct.load(a, 1, (16,))
             ct.store(a, 1, map(v -> (s = v; while s < Int32(20); s += pid; end; s), tile))
+            return
+        end
+        @test_throws "Cannot loop over per-element bounds" code_tiled(
+                Tuple{ct.TileArray{Int32,1,Int32,spec1d}}) do a
+            tile = ct.load(a, 1, (16,))
+            ct.store(a, 1, map(v -> (s = Int32(0); for i in Int32(1):v; s += i; end; s), tile))
             return
         end
     end

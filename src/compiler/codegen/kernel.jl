@@ -1,19 +1,19 @@
 # kernel and argument handling
 
 """
-    emit_kernel!(writer, func_buf, sci, rettype; name, sm_arch, hints=EntryHints(), const_argtypes=nothing,
+    emit_kernel!(writer, func_buf, ir, rettype; name, sm_arch, hints=EntryHints(), const_argtypes=nothing,
                  debuginfo=true)
 
-Compile a StructuredIRCode to Tile IR bytecode. With `debuginfo=false`, no
-source locations are recorded.
+Compile structured IR (see `emit_structured`) to Tile IR bytecode. With
+`debuginfo=false`, no source locations are recorded.
 
 When `const_argtypes` is provided, arguments with `CC.Const` entries are treated
 as compile-time constants: no kernel parameter is generated and a ConstantOp is
-emitted instead. The `const_argtypes` vector is 1-indexed matching `sci.argtypes`
-(index 1 = function itself, user args from index 2).
+emitted instead. The `const_argtypes` vector is 1-indexed matching the kernel's
+arguments (index 1 = function itself, user args from index 2).
 """
 Base.@nospecializeinfer function emit_kernel!(writer::BytecodeWriter, func_buf::Vector{UInt8},
-                                              sci::StructuredIRCode, rettype::Type;
+                                              ir::R.IR, rettype::Type;
                                               name::String,
                                               sm_arch::VersionNumber,
                                               hints::EntryHints = EntryHints(),
@@ -26,16 +26,18 @@ Base.@nospecializeinfer function emit_kernel!(writer::BytecodeWriter, func_buf::
 
     debug_emitter = debuginfo ? DebugInfoEmitter(writer.debug_attr_table) : nothing
 
-    ctx = CGCtx(; cb, sci, sm_arch, cache, debug_emitter, linkage_name=name)
+    julia = R.julia_info(ir)
+    argtypes = julia.argtypes
+    ctx = CGCtx(; cb, ir, julia, sm_arch, cache, debug_emitter, linkage_name=name)
 
     # Determine which argument positions are const-seeded
     # const_argtypes is 1-indexed: [f, arg2, arg3, ...]
-    # sci.argtypes is also 1-indexed: [f_type, arg2_type, arg3_type, ...]
+    # argtypes is also 1-indexed: [f_type, arg2_type, arg3_type, ...]
     is_const_arg(i) = const_argtypes !== nothing && i <= length(const_argtypes) &&
                       const_argtypes[i] isa CC.Const
 
     # Validate non-ghost, non-const argument types are concrete
-    for (i, argtype) in enumerate(sci.argtypes)
+    for (i, argtype) in enumerate(argtypes)
         argtype_unwrapped = CC.widenconst(argtype)
         is_empty_tile_type(argtype_unwrapped) &&
             throw(IRError("kernel argument $i has no Tile IR representation (inferred `$argtype_unwrapped`)"))
@@ -46,13 +48,13 @@ Base.@nospecializeinfer function emit_kernel!(writer::BytecodeWriter, func_buf::
 
     # Build parameter list, handling ghost types, const args, and struct
     # destructuring. The implicit `KernelState` slot lives at the trailing
-    # codegen arg_idx (`length(sci.argtypes) + 1`) — one past the last Julia
+    # codegen arg_idx (`length(argtypes) + 1`) — one past the last Julia
     # arg — and is destructured *after* the user args so its flat params
     # occupy the trailing slots in the bytecode kernel signature.
     param_types = TypeId[]
     param_mapping = Tuple{Int, Vector{Int}}[]
 
-    for (i, argtype) in enumerate(sci.argtypes)
+    for (i, argtype) in enumerate(argtypes)
         argtype_unwrapped = CC.widenconst(argtype)
         if is_ghost_type(argtype_unwrapped)
             # No kernel parameter, but register a ghost CGVal so codegen
@@ -60,7 +62,7 @@ Base.@nospecializeinfer function emit_kernel!(writer::BytecodeWriter, func_buf::
             tv = ghost_value(argtype_unwrapped,
                              Base.issingletontype(argtype_unwrapped) ?
                                  argtype_unwrapped.instance : nothing)
-            ctx[Argument(i)] = tv
+            ctx[kernel_arg(ctx, i)] = tv
             continue
         elseif is_const_arg(i)
             continue  # const arg: no kernel parameter
@@ -73,7 +75,7 @@ Base.@nospecializeinfer function emit_kernel!(writer::BytecodeWriter, func_buf::
         end
     end
 
-    state_arg_idx = length(sci.argtypes) + 1
+    state_arg_idx = length(argtypes) + 1
     ctx.arg_types[state_arg_idx] = KernelState
     flatten_struct_params!(ctx, param_types, param_mapping,
                            state_arg_idx, KernelState, Int[])
@@ -96,7 +98,7 @@ Base.@nospecializeinfer function emit_kernel!(writer::BytecodeWriter, func_buf::
     entry_hints = encode_entry_hints(writer, sm_arch, hints)
 
     func_debug_attr = debug_emitter === nothing ? DebugAttrId(0) :
-                      make_func_debug_attr(debug_emitter, sci; linkage_name=name)
+                      make_func_debug_attr(debug_emitter, ir; linkage_name=name)
 
     # Create function
     cb = add_function!(writer, func_buf, name, param_types, result_types;
@@ -112,7 +114,7 @@ Base.@nospecializeinfer function emit_kernel!(writer::BytecodeWriter, func_buf::
 
     # Run the pass pipeline (normalize, optimize, token ordering, DCE).
     # Returns the dataflow results consumed at consumer codegen sites.
-    ctx.divby_info, ctx.bounds_info = run_passes!(sci; alias_groups, const_argtypes,
+    ctx.divby_info, ctx.bounds_info = run_passes!(ir; alias_groups, const_argtypes,
                                                          world=ctx.cache.world)
 
     # Wrap each TileArray-derived flat kernel-arg `Value` with the
@@ -122,7 +124,7 @@ Base.@nospecializeinfer function emit_kernel!(writer::BytecodeWriter, func_buf::
     # inherit it, which is what tileiras's vectorizer needs to lower
     # to `STG.E.128` / `LDG.E.128` (the post-offset operand alone gives
     # only the lane-stride alignment, not the base alignment).
-    apply_arg_assume_predicates!(ctx, arg_values, param_mapping, param_types, sci)
+    apply_arg_assume_predicates!(ctx, arg_values, param_mapping, param_types)
 
     # Build arg_flat_values map. User args and the trailing KernelState
     # pieces land here — they go through the same `param_mapping`-keyed path.
@@ -147,14 +149,14 @@ Base.@nospecializeinfer function emit_kernel!(writer::BytecodeWriter, func_buf::
                 throw(IRError("Expected exactly one value for argument $arg_idx, got $(length(values))"))
             end
             val = values[1]
-            argtype = CC.widenconst(sci.argtypes[arg_idx])
+            argtype = CC.widenconst(argtypes[arg_idx])
             type_id = tile_type_for_julia!(ctx, argtype)
             # Promote scalar kernel args to 0D tile jltype at the boundary.
-            # sci.argtypes retains the Julia signature (Int32), but the IR
+            # The argument types keep the Julia signature (Int32), but the IR
             # body is uniformly tile-typed after scalar_elim_pass!.
             jltype = boundary_jltype(argtype)
             tv = CGVal(val, type_id, jltype)
-            ctx[Argument(arg_idx)] = tv
+            ctx[kernel_arg(ctx, arg_idx)] = tv
         end
     end
 
@@ -162,7 +164,7 @@ Base.@nospecializeinfer function emit_kernel!(writer::BytecodeWriter, func_buf::
     if const_argtypes !== nothing
         for (i, cat) in enumerate(const_argtypes)
             cat isa CC.Const || continue
-            i > length(sci.argtypes) && continue
+            i > length(argtypes) && continue
             val = cat.val
             T = typeof(val)
             type_id = tile_type_for_julia!(ctx, T; throw_error=false)
@@ -175,22 +177,20 @@ Base.@nospecializeinfer function emit_kernel!(writer::BytecodeWriter, func_buf::
                 # Non-primitive (tuple etc.): ghost with constant
                 tv = ghost_value(T, val)
             end
-            ctx[Argument(i)] = tv
+            ctx[kernel_arg(ctx, i)] = tv
         end
     end
 
     # For destructured args, create lazy CGVals that track the argument index
     for (arg_idx, argtype) in enumerate(ctx.arg_types)
-        argtype === nothing && continue
-        tv = arg_ref_value(arg_idx, Int[], argtype)
-        ctx[Argument(arg_idx)] = tv
+        (argtype === nothing || arg_idx > length(argtypes)) && continue
+        ctx[kernel_arg(ctx, arg_idx)] = arg_ref_value(arg_idx, Int[], argtype)
     end
 
     # Cache the token bytecode type for codegen
     ctx.token_type = Token(tt)
 
-    # Emit the structured IR (uses original Julia SSA indices everywhere)
-    emit_block!(ctx, ctx.sci.entry)
+    emit_region!(ctx, ROOT)
 
     if !return_type_ok && isempty(ctx.errors)
         record_error!(ctx, "kernel return has no Tile IR representation (inferred `$(CC.widenconst(rettype))`)")
@@ -208,7 +208,7 @@ Base.@nospecializeinfer function emit_kernel!(writer::BytecodeWriter, func_buf::
 end
 
 """
-    apply_arg_assume_predicates!(ctx, arg_values, param_mapping, param_types, sci)
+    apply_arg_assume_predicates!(ctx, arg_values, param_mapping, param_types)
 
 Wrap each `TileArray`-derived flat kernel-arg `Value` in `arg_values`
 with the `AssumeOp` chain its `ArraySpec` implies. Mutates `arg_values`
@@ -221,21 +221,21 @@ After wrapping, the `wrapped` `Value` is recorded as a fixed point in
 `ctx.assume_wrapped`: a consumer-side `wrap_for(ctx, wrapped, ...)`
 hits the cache and returns `wrapped` unchanged, so a kernel-arg ptr
 consumed by both an MTV and a gather is wrapped *exactly once* across
-the kernel. The entry block is recorded as the wrap's scope, which
+the kernel. The root region is recorded as the wrap's scope, which
 encloses every region.
 """
 function apply_arg_assume_predicates!(ctx::CGCtx, arg_values::Vector{Value},
                                        param_mapping::Vector{Tuple{Int, Vector{Int}}},
-                                       param_types::Vector{TypeId},
-                                       sci::StructuredIRCode)
+                                       param_types::Vector{TypeId})
+    argtypes = ctx.julia.argtypes
     for param_idx in eachindex(arg_values)
         arg_idx, path = param_mapping[param_idx]
         # Trailing `KernelState` arg has no Julia argtype entry.
-        arg_idx > length(sci.argtypes) && continue
+        arg_idx > length(argtypes) && continue
         # Descend through tuple and struct fields to the TileArray that owns
         # this slot, so arrays passed inside a tuple are wrapped at entry
         # like top-level ones.
-        argT = CC.widenconst(sci.argtypes[arg_idx])
+        argT = CC.widenconst(argtypes[arg_idx])
         depth = 0
         while !(argT <: TileArray) && depth < length(path)
             depth += 1
@@ -252,7 +252,7 @@ function apply_arg_assume_predicates!(ctx::CGCtx, arg_values::Vector{Value},
         arg_values[param_idx] = wrapped
         # Mark the wrapped `Value` as a fixed point so subsequent
         # consumer wraps don't re-emit the same predicates.
-        ctx.assume_wrapped[wrapped] = (wrapped, sci.entry)
+        ctx.assume_wrapped[wrapped] = (wrapped, ROOT)
     end
 end
 
@@ -281,16 +281,22 @@ end
 function emit_getfield!(ctx::CGCtx, args, @nospecialize(result_type))
     length(args) >= 2 || return nothing
 
-    # special case: multi-valued loops rely on getfield to extract values
-    tv = emit_loop_getfield!(ctx, args)
-    tv !== nothing && return tv
-
     obj_arg = args[1]
     field_arg = args[2]
 
     field = @something get_constant(ctx, field_arg) return nothing
 
     obj_tv = emit_value!(ctx, obj_arg)
+
+    # A field of a multi-value result (an intrinsic returning several tiles)
+    # (a field index is an `Int`: code compiled for an `Integer` of no known type depends on
+    # every range type a package defines)
+    if obj_tv !== nothing && obj_tv.v isa Vector{Value} && field isa Int
+        elem_type = obj_tv.jltype.parameters[field]
+        is_empty_tile_type(elem_type) && return ghost_value(elem_type)
+        value_idx = count(i -> !is_empty_tile_type(obj_tv.jltype.parameters[i]), 1:field)
+        return CGVal(obj_tv.v[value_idx], tile_type_for_julia!(ctx, elem_type), elem_type)
+    end
 
     # Tuple indexing: extract component by integer index
     if obj_tv !== nothing && obj_tv.tuple !== nothing && field isa Integer
@@ -361,15 +367,15 @@ end
 # `reduce` or `scan`, so its verifier rejects an assertion (which is also what a
 # throw lowers to), a print or a memory access in a combiner. Describe such a
 # statement for the diagnostic, or return `nothing`.
-function region_side_effect(sci::StructuredIRCode, block::Block, @nospecialize(stmt))
-    stmt isa ThrowNode && return "a throw ($(stmt.message))"
-    call = resolve_call(block, stmt)
-    call === nothing && return nothing
-    func, args = call
+function region_side_effect(ir::R.IR, op::Op)
+    R.kind(ir, op) == K_THROW && return "a throw ($(R.attributes(ir, op).message))"
+    func = callee(ir, op)
+    func === nothing && return nothing
+    args = R.operands(ir, op, :args)
     if func === Intrinsics.assert
         # Codegen drops an assertion that holds trivially.
-        IRStructurizer.const_value(sci, args[1]) === Some(true) && return nothing
-        message = IRStructurizer.const_value(sci, args[2])
+        something(R.known_constant(ir, args[1]), false) === true && return nothing
+        message = R.known_constant(ir, args[2])
         return message === nothing ? "an assertion" : "an assertion ($(repr(something(message))))"
     elseif func === Intrinsics.print_tko
         return "printing"
@@ -380,31 +386,30 @@ function region_side_effect(sci::StructuredIRCode, block::Block, @nospecialize(s
 end
 
 """
-    check_region_body!(ctx, sci, op) -> Bool
+    check_region_body!(ctx, ir, op) -> Bool
 
-Record a diagnostic for every statement of the subprogram `sci` that Tile IR
+Record a diagnostic for every operation of the subprogram `ir` that Tile IR
 does not allow in the body of the region operation `op` (`"reduction"` or
 `"scan"`), with the stack of the statement compiling the subprogram as its outer
 frames. Returns whether there were any.
 """
-function check_region_body!(ctx::CGCtx, sci::StructuredIRCode, op::String)
-    outer = source_location(ctx.sci, ctx.current_ssa_idx)
+function check_region_body!(ctx::CGCtx, ir::R.IR, op::String)
+    outer = source_location(ctx, ctx.current_op)
     found = false
-    for block in eachblock(sci), inst in instructions(block)
-        stmt = inst[:stmt]
-        if stmt isa Union{ForOp, WhileOp, LoopOp}
+    R.walk(ir) do o
+        if is_loop(R.kind(ir, o))
             # The verifier also rejects a loop with a pure body: its
             # `continue` and `break` terminators don't implement the
             # memory-effect interface, so it can't prove the loop effect-free.
             msg = "a loop is not supported in the combiner of a $op: Tile IR " *
                   "does not allow loops there"
         else
-            what = region_side_effect(sci, block, stmt)
-            what === nothing && continue
+            what = region_side_effect(ir, o)
+            what === nothing && return
             msg = "$what is not supported in the combiner of a $op: Tile IR allows " *
                   "only operations without side effects there"
         end
-        push!(ctx.errors, CodegenError(msg, [outer; source_location(sci, inst.ssa_idx)]))
+        push!(ctx.errors, CodegenError(msg, [outer; R.source_location(ir, o)]))
         found = true
     end
     return found
@@ -414,7 +419,7 @@ end
     emit_subprogram!(ctx, func, arg_types, block_args, block_type_ids; op, fpmode) -> Vector{Value}
 
 Compile a Julia function into the current region body. Resolves `func` via the cuTile
-pipeline (inference → StructuredIRCode → passes), creates a sub-context,
+pipeline (inference → structured IR → passes), creates a sub-context,
 maps `block_args` to the function's positional arguments, emits the body, and returns
 the yielded result values.
 
@@ -447,26 +452,28 @@ function emit_subprogram!(ctx::CGCtx, func, arg_types::Vector,
     if !haskey(ctx.cache, mi)
         error("Expected $func($(join(arg_types, ", "))) to be cached already by inference.")
     end
-    sci, _, _ = emit_structured(emit_julia(ctx.cache, mi)...)
+    sub_ir, _, _ = emit_structured(emit_julia(ctx.cache, mi)...)
+    sub_julia = R.julia_info(sub_ir)
+    argtypes = sub_julia.argtypes
 
     # 2b. Run the pass pipeline on subprogram IR. Its diagnostics (an invalid
     # `@fpmode` setting) join the kernel's, and the statement compiling the
     # subprogram is poisoned without a diagnostic of its own.
     sub_divby, sub_bounds = try
-        run_passes!(sci; fpmode, world)
+        run_passes!(sub_ir; fpmode, world)
     catch e
         e isa CodegenErrors || rethrow()
         append!(ctx.errors, e.errors)
         ctx.touched_poison = true
         throw(IRError("subprogram failed to compile"))
     end
-    if check_region_body!(ctx, sci, op)
+    if check_region_body!(ctx, sub_ir, op)
         ctx.touched_poison = true
         throw(IRError("subprogram failed to compile"))
     end
 
     # 3. Create sub-context
-    sub_ctx = CGCtx(; cb=ctx.cb, sci,
+    sub_ctx = CGCtx(; cb=ctx.cb, ir=sub_ir, julia=sub_julia,
                       ctx.token_type,
                       ctx.type_cache, ctx.sm_arch,
                       ctx.cache)
@@ -478,10 +485,10 @@ function emit_subprogram!(ctx::CGCtx, func, arg_types::Vector,
     # fields remain in scope; copying them into `sub_ctx.arg_flat_values` makes
     # `kernel_state()` resolve identically inside subprograms (e.g. reduce
     # combiners, broadcast bodies) as in the entry kernel. Each ctx uses its
-    # own trailing arg_idx (`length(sci.argtypes) + 1`), so we re-key on the
+    # own trailing arg_idx (`length(argtypes) + 1`), so we re-key on the
     # way in.
-    parent_state_idx = length(ctx.sci.argtypes) + 1
-    sub_state_idx    = length(sci.argtypes) + 1
+    parent_state_idx = length(ctx.julia.argtypes) + 1
+    sub_state_idx    = length(argtypes) + 1
     sub_ctx.arg_types[sub_state_idx] = KernelState
     for (k, v) in ctx.arg_flat_values
         k[1] == parent_state_idx && (sub_ctx.arg_flat_values[(sub_state_idx, k[2])] = v)
@@ -489,11 +496,12 @@ function emit_subprogram!(ctx::CGCtx, func, arg_types::Vector,
 
     # 4. Map arguments dynamically: ghost args get ghost_value, non-ghost args
     #    consume block_args sequentially.
-    n_argtypes = length(sci.argtypes)
+    n_argtypes = length(argtypes)
+    sub_args = kernel_args(sub_ir)
     block_idx = 1  # cursor into block_args
 
     # Helper to promote scalar arg types to 0D tile at the boundary.
-    # sci.argtypes retains the Julia signature; the IR body is tile-typed.
+    # The argument types keep the Julia signature; the IR body is tile-typed.
     _arg_jltype(T) = boundary_jltype(CC.widenconst(T))
 
     if mi.def.isva
@@ -501,37 +509,33 @@ function emit_subprogram!(ctx::CGCtx, func, arg_types::Vector,
         # Map fixed args (ghost or non-ghost), then pack remaining block_args
         # into a tuple CGVal for the varargs argument.
         for i in 1:(n_argtypes - 1)
-            argtype = sci.argtypes[i]
+            argtype = argtypes[i]
             if is_ghost_type(CC.widenconst(argtype))
-                sub_ctx[Argument(i)] = ghost_value(argtype)
+                sub_ctx[sub_args[i]] = ghost_value(argtype)
             else
-                sub_ctx[Argument(i)] = CGVal(block_args[block_idx], block_type_ids[block_idx], _arg_jltype(arg_types[block_idx]))
+                sub_ctx[sub_args[i]] = CGVal(block_args[block_idx], block_type_ids[block_idx], _arg_jltype(arg_types[block_idx]))
                 block_idx += 1
             end
         end
         # Pack remaining block_args into a virtual tuple for the varargs argument
-        va_offset = n_argtypes + length(block_args)  # high indices to avoid collision
-        tuple_components = Any[]
-        for j in block_idx:length(block_args)
-            sub_ctx[Argument(va_offset + j - block_idx + 1)] = CGVal(block_args[j], block_type_ids[j], _arg_jltype(arg_types[j]))
-            push!(tuple_components, Argument(va_offset + j - block_idx + 1))
-        end
+        tuple_components = Any[CGVal(block_args[j], block_type_ids[j], _arg_jltype(arg_types[j]))
+                               for j in block_idx:length(block_args)]
         constants = Vector{Any}(fill(nothing, length(tuple_components)))
-        sub_ctx[Argument(n_argtypes)] = tuple_value(sci.argtypes[end], tuple_components, constants)
+        sub_ctx[sub_args[n_argtypes]] = tuple_value(argtypes[end], tuple_components, constants)
     else
         for i in 1:n_argtypes
-            argtype = sci.argtypes[i]
+            argtype = argtypes[i]
             if is_ghost_type(CC.widenconst(argtype))
-                sub_ctx[Argument(i)] = ghost_value(argtype)
+                sub_ctx[sub_args[i]] = ghost_value(argtype)
             else
-                sub_ctx[Argument(i)] = CGVal(block_args[block_idx], block_type_ids[block_idx], _arg_jltype(arg_types[block_idx]))
+                sub_ctx[sub_args[i]] = CGVal(block_args[block_idx], block_type_ids[block_idx], _arg_jltype(arg_types[block_idx]))
                 block_idx += 1
             end
         end
     end
 
     # 5. Emit body (skip terminator — we yield manually)
-    emit_block!(sub_ctx, sci.entry; skip_terminator=true)
+    emit_region!(sub_ctx, ROOT; skip_terminator=true)
 
     # Subprograms compile in their own context; lift any deferred diagnostics
     # (e.g. an unsupported op inside a reduce/scan combiner) into the parent so
@@ -539,8 +543,9 @@ function emit_subprogram!(ctx::CGCtx, func, arg_types::Vector,
     append!(ctx.errors, sub_ctx.errors)
 
     # 6. Extract return value and yield
-    ret = terminator(sci.entry)::ReturnNode
-    tv = emit_value!(sub_ctx, ret.val)
+    ret = R.terminator(sub_ir, ROOT)
+    R.kind(sub_ir, ret) == k"core.return" || throw(IRError("subprogram does not return"))
+    tv = emit_value!(sub_ctx, R.operand(sub_ir, ret, :value))
     if tv.tuple !== nothing
         # Tuple return: resolve each component to a concrete Value
         results = Value[]

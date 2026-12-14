@@ -619,7 +619,7 @@ end
         code_tiled(kernel, Tuple{TA,TA,ct.Constant{Bool,true}})
     end
     sci, _ = only(cuTile.code_structured(kernel, Tuple{TA,TA,ct.Constant{Bool,true}}))
-    @test occursin("FPMode(nothing, true)", sprint(show, sci))
+    @test occursin("FPMode(nothing, true)", sprint(show, MIME"text/plain"(), sci))
     @test_throws "compile-time constants" code_tiled(kernel, Tuple{TA,TA,Bool})
 
     # a setting selected by a constant

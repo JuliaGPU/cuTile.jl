@@ -12,20 +12,23 @@ end
  StepRange Construction
 =============================================================================#
 
-# GPU-safe replacement for Base.steprange_last to enable `for i in start:step:stop`.
-# The original pulls in ArgumentError, @noinline overflow_case, and checked_srem_int.
-# This overlay uses unsigned arithmetic (bitcast → unsigned rem → bitcast) which
-# produces identical results and maps cleanly to Tile IR (signless integers make
-# signed↔unsigned bitcasts no-ops).
+# Base.steprange_last uses exceptions, checked remainder and an out-of-line
+# overflow path. Compute the distance and remainder with unsigned arithmetic.
+# Tile IR integers are signless, so the bitcasts are free. Keep `urem_int`
+# visible until RegionIR recognizes the range's last element and emptiness
+# test during loop promotion.
 @overlay function Base.steprange_last(start::T, step::T, stop::T) where {T<:Base.BitInteger}
+    valid = step != zero(step)
+    Intrinsics.assert(valid, "ArgumentError: step cannot be zero")
+    valid || return start  # avoid a zero divisor if execution continues
     stop == start && return stop
     if step > zero(step)
         stop < start && return start - oneunit(step)  # empty range
-        remain = signed(unsigned(stop - start) % unsigned(step))
+        remain = Core.Intrinsics.bitcast(T, Core.Intrinsics.urem_int(unsigned(stop - start), unsigned(step)))
         return stop - remain
     else
         stop > start && return start + oneunit(step)  # empty range
-        remain = signed(unsigned(start - stop) % unsigned(-step))
+        remain = Core.Intrinsics.bitcast(T, Core.Intrinsics.urem_int(unsigned(start - stop), unsigned(-step)))
         return stop + remain
     end
 end

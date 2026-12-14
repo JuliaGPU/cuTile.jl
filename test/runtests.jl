@@ -17,8 +17,7 @@ device_tests ||
 # below; the record type must exist on both sides of the Malt boundary.
 include(joinpath(@__DIR__, "setup.jl"))
 
-# Forcibly precompile the current environment in parallel: Pkg sometimes ignores
-# dependencies pointed through via `[sources]` (IRStructurizer, FileCheck, …).
+# Precompile dependencies from `[sources]` before launching workers.
 Pkg.precompile()
 
 @info "Julia information:\n" * sprint(io -> versioninfo(io))
@@ -110,6 +109,20 @@ const init_code = quote
     using Base.ScopedValues: with
 
     using FileCheck
+
+    # Supply the Julia argument types that compiler passes read from the IR.
+    function hand_ir(f, argtypes)
+        R = cuTile.R
+        ir = R.IR(Any[Core.Compiler.widenconst(T) for T in argtypes])
+        R.batch!(ir) do
+            R.setlayer!(ir, R.JuliaInfo(Any[argtypes...], Any[], Expr[], nothing, nothing))
+            f(ir, R.Builder(ir))
+        end
+        return ir
+    end
+
+    # The operations of `ir`, every region, in program order.
+    all_ops(ir) = (out = cuTile.R.Op[]; cuTile.R.walk(op -> push!(out, op), ir); out)
 end
 
 

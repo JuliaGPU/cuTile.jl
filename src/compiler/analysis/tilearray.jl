@@ -42,7 +42,7 @@ struct TileArrayFieldRef
 end
 
 """
-    decode_tilearray_field(block, ops) -> Union{TileArrayFieldRef, Nothing}
+    decode_tilearray_field(ir, ops) -> Union{TileArrayFieldRef, Nothing}
 
 Decode the operands of a `Base.getfield(...)` call as a TileArray field
 reference. Caller is expected to have already established that the current
@@ -56,13 +56,12 @@ call is `Base.getfield`. Recognises two shapes:
 Returns `nothing` for any other shape (non-TileArray base, missing spec,
 non-integer / non-positive element index, opaque inner producer).
 """
-function decode_tilearray_field(block::Block, ops)
+function decode_tilearray_field(ir::R.IR, ops)
     length(ops) >= 2 || return nothing
-    field = ops[2] isa QuoteNode ? ops[2].value : ops[2]
+    field = constant_operand(ir, ops[2])
     obj = ops[1]
 
-    obj_T = value_type(block, obj)
-    obj_T = obj_T === nothing ? Any : CC.widenconst(obj_T)
+    obj_T = CC.widenconst(R.operand_type(ir, obj))
 
     # First-level: getfield(arg::TileArray, :ptr | :sizes | :strides)
     if obj_T <: TileArray
@@ -74,18 +73,16 @@ function decode_tilearray_field(block::Block, ops)
 
     # Second-level: getfield(getfield(arg::TileArray, :sizes|:strides), i).
     # Walk back through `obj`'s defining call to find the inner getfield.
-    obj isa SSAValue || return nothing
-    inner_def = lookup_def_call(block, obj)
-    inner_def === nothing && return nothing
-    inner_func, inner_ops = inner_def
-    inner_func === Base.getfield || return nothing
+    obj isa IRValue || return nothing
+    inner = defining_op(ir, obj)
+    callee(ir, inner) === Base.getfield || return nothing
+    inner_ops = R.operands(ir, inner, :args)
     length(inner_ops) >= 2 || return nothing
 
-    inner_field = inner_ops[2] isa QuoteNode ? inner_ops[2].value : inner_ops[2]
+    inner_field = constant_operand(ir, inner_ops[2])
     (inner_field === :sizes || inner_field === :strides) || return nothing
 
-    inner_T = value_type(block, inner_ops[1])
-    inner_T = inner_T === nothing ? Any : CC.widenconst(inner_T)
+    inner_T = CC.widenconst(R.operand_type(ir, inner_ops[1]))
     inner_T <: TileArray || return nothing
     spec = array_spec(inner_T)
     spec === nothing && return nothing

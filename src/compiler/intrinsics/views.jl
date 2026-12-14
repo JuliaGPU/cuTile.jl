@@ -160,7 +160,7 @@ function emit_view_load!(ctx::CGCtx, args, name::String; resolve_indices=default
     )
 
     # Store result token for TokenResultNode
-    ctx.result_tokens[ctx.current_ssa_idx] = result_token
+    ctx.result_tokens[ctx.current_op] = result_token
 
     julia_shape = ColMajorShape(tile_shape)
     return CGVal(tile_val, tile_type, Tile{elem_type, TupleType(julia_shape)})
@@ -231,7 +231,7 @@ function emit_view_store!(ctx::CGCtx, args, name::String;
     )
 
     # Store result token for TokenResultNode
-    ctx.result_tokens[ctx.current_ssa_idx] = result_token
+    ctx.result_tokens[ctx.current_op] = result_token
     return nothing
 end
 
@@ -635,7 +635,6 @@ function emit_intrinsic!(ctx::CGCtx, ::typeof(Intrinsics.make_tensor_view), args
     # dataflow query has the right anchor; when the source is opaque
     # (wholesale `getfield(arg, :sizes)`) `nothing` falls through to
     # spec-only facts.
-    block = ctx.current_block::Block
 
     # Spec-derived divisor hints (1 = "no info") combine with the
     # dataflow via `lcm` inside `op_predicates`, so a missing spec
@@ -657,7 +656,7 @@ function emit_intrinsic!(ctx::CGCtx, ::typeof(Intrinsics.make_tensor_view), args
                                       ptr_arg, :ptr, align_hint))
 
     size_vals = Value[
-        let elem_op = tuple_element_source(block, sizes_arg, i)
+        let elem_op = tuple_element_source(ctx.ir, sizes_arg, i)
             wrap_for(ctx, tv.v::Value, tv.type_id::TypeId,
                      op_predicates(ctx.divby_info, ctx.bounds_info,
                                    elem_op, :size, shape_hints[i]))
@@ -665,7 +664,7 @@ function emit_intrinsic!(ctx::CGCtx, ::typeof(Intrinsics.make_tensor_view), args
         for (i, tv) in enumerate(size_tvs)
     ]
     stride_vals = Value[
-        let elem_op = tuple_element_source(block, strides_arg, i),
+        let elem_op = tuple_element_source(ctx.ir, strides_arg, i),
             # Static TensorView strides never enter the bytecode operands.
             chain = static_strides[i] ? EMPTY_PREDS :
                     op_predicates(ctx.divby_info, ctx.bounds_info,
@@ -735,29 +734,14 @@ cache key.
     cached = get(ctx.assume_wrapped, value, nothing)
     if cached !== nothing
         wrapped, scope = cached
-        encloses(scope, ctx.current_block::Block) && return wrapped
+        R.encloses(ctx.ir, scope, ctx.current_region::Region) && return wrapped
     end
     wrapped = value
     for p in preds
         wrapped = encode_AssumeOp!(ctx.cb, type_id, wrapped, p)
     end
-    ctx.assume_wrapped[value] = (wrapped, ctx.current_block::Block)
+    ctx.assume_wrapped[value] = (wrapped, ctx.current_region::Region)
     return wrapped
-end
-
-"""
-    encloses(scope::Block, block::Block) -> Bool
-
-Whether a value emitted while `scope` was the current block is visible from
-`block`, i.e. `scope` is `block` or one of its ancestors.
-"""
-function encloses(scope::Block, block::Block)
-    p = block
-    while p isa Block
-        p === scope && return true
-        p = p.parent
-    end
-    return false
 end
 
 """

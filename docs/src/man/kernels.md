@@ -42,6 +42,27 @@ operations:
 | `for i in start:step:stop` | Stepped loops |
 | `while cond ... end` | While loops |
 
+Write a counted loop as `for k in a:b` or `for k in a:s:b` with a positive
+constant step. The compiler can emit a Tile IR `for` when it can prove the
+trip count is exact. A negative or runtime step may require a general loop.
+To avoid overflow near `typemax`, the compiler can shift a unit range with
+a known start, widen a narrow counter or handle the last iteration separately.
+
+With a runtime `Int32` bound `n`, the following loop can wrap and continue
+forever at `typemax(Int32)`. It stays a general Tile IR `loop`.
+
+```julia
+k = Int32(1)
+while k <= n
+    # ...
+    k += Int32(1)
+end
+```
+
+On 64-bit Julia, `k += 1` would widen the counter. To iterate over a finite
+`Int32` range, use `for k in Int32(1):n`. A general loop can slow a kernel
+down even when the branch containing it is never taken.
+
 
 ## Differences from Julia
 

@@ -207,30 +207,32 @@ emit_julia(job::TileJob, ci::Core.CodeInstance=infer(job)) = emit_julia(job.sour
 emit_julia(cache::CacheView, mi::MethodInstance) = emit_julia(mi, infer(cache, mi))
 
 """
-    emit_structured(ir::IRCode, rettype) -> (StructuredIRCode, rettype, kernel_meta)
+    emit_structured(ir::IRCode, rettype) -> (RegionIR.IR, rettype, kernel_meta)
 
-Structurize IRCode into StructuredIRCode, after splitting tuple-valued phis,
-which Tile IR control flow cannot carry.
+Split tuple-valued phis because Tile IR cannot carry tuples. Build single-exit
+control flow with `RegionIR.structurize`, then lower counted loops with
+`RegionIR.exclusive_loops!`. Tile IR requires a signed comparison, an exclusive
+upper bound and a final increment that fits the counter type.
 """
 function emit_structured(ir::CC.IRCode, rettype)
     process_meta!(ir)
     kernel_meta = extract_meta(ir)
     ir = split_tuple_phis!(ir)
-    sci = StructuredIRCode(ir)
-    return (sci, rettype, kernel_meta)
+    rir = R.structurize(ir; profile = :single_exit)
+    R.exclusive_loops!(rir)
+    return (rir, rettype, kernel_meta)
 end
 
 """
-    emit_tile(job::TileJob, sci, rettype, kernel_meta; debuginfo=true) -> (; bytecode, opt_level)
+    emit_tile(job::TileJob, ir, rettype, kernel_meta; debuginfo=true) -> (; bytecode, opt_level)
     emit_tile(job::TileJob, [ci]; debuginfo=true) -> (; bytecode, opt_level)
 
-Tile IR phase: generate bytecode from StructuredIRCode, resolving the job's
-hints against the kernel's `@compiler_options`. Also returns the resolved
-`tileiras` optimization level, which is a flag to the assembler rather than
-part of the bytecode. The one-argument form runs the preceding stages first.
+Generate Tile IR bytecode and resolve the job's hints against the kernel's
+`@compiler_options`. Also return the optimization level for `tileiras`.
+The one-argument form runs the preceding stages first.
 With `debuginfo=false`, the bytecode carries no source locations.
 """
-function emit_tile(job::TileJob, sci::StructuredIRCode, rettype, kernel_meta::Dict{Symbol,Any};
+function emit_tile(job::TileJob, ir::R.IR, rettype, kernel_meta::Dict{Symbol,Any};
                    debuginfo::Bool=true)
     (; target, params, name) = job.config
     hint(key, explicit) = resolve_hint(explicit, kernel_meta, key, target.sm_arch)
@@ -243,7 +245,7 @@ function emit_tile(job::TileJob, sci::StructuredIRCode, rettype, kernel_meta::Di
     opt_level = something(hint(:opt_level, params.opt_level), 3)
 
     bytecode = write_bytecode!(1; version=target.bytecode_version) do writer, func_buf
-        emit_kernel!(writer, func_buf, sci, rettype;
+        emit_kernel!(writer, func_buf, ir, rettype;
                      name, sm_arch=target.sm_arch, hints,
                      cache=inference_cache(job),
                      const_argtypes=const_argtypes_vector(job),
@@ -254,8 +256,8 @@ end
 
 function emit_tile(job::TileJob, ci::Core.CodeInstance=infer(job); debuginfo::Bool=true)
     ir, rettype = emit_julia(job, ci)
-    sci, rettype, kernel_meta = emit_structured(ir, rettype)
-    return emit_tile(job, sci, rettype, kernel_meta; debuginfo)
+    rir, rettype, kernel_meta = emit_structured(ir, rettype)
+    return emit_tile(job, rir, rettype, kernel_meta; debuginfo)
 end
 
 """

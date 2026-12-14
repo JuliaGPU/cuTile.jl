@@ -2,188 +2,177 @@
 #
 # Julia lowers `for i in start:stop` to a loop that tests its exit condition at
 # the bottom, entered only if the first `iterate` found the range non-empty.
-# After structurization:
+# After structurization and `R.exclusive_loops!`, for a signed unit range from
+# a constant `start`:
 #
-#     %y = if stop < start { yield true, undef } else { yield false, start }
-#     %r = if !%y[1] {
-#         %f = for %i = %y[2]:1:stop+1 init(%x) { ... }
-#         yield %f[1]
-#     } else {
-#         yield %x
+#     %done, %i0 = core.if (stop < start) {
+#         core.yield true, #undef
+#     } {
+#         core.yield false, start
+#     }
+#     %r = core.if (!%done) {
+#         %f = scf.for start-1, stop, 1, %x { (%k, ...): %i = %k + 1; ... }
+#         core.yield %f
+#     } {
+#         core.yield %x
 #     }
 #
-# A Tile IR `for` does not execute when its lower bound is not below its upper
-# bound, so the enclosing branch is redundant. It is also costly: tileiras
-# optimizes a loop nested in a branch worse (12% on a block-scaled GEMM).
+# A Tile IR `for` skips its body when the lower bound is at least the
+# upper bound. An extra branch can hinder tileiras optimization (a 12%
+# slowdown on a block-scaled GEMM).
 #
-# `forward_if_projections!` reads the iterator's projections directly (`%y[1]`
-# is the branch condition, and `%y[2]` is `start` on the only path where it is
-# defined), and `eliminate_loop_guards!` then drops a branch whose skipped path
-# would run the loop zero times and yield what the other arm yields.
+# `forward_if_projections!` replaces `%done` with the comparison and `%i0`
+# with `start`, its only defined value. `eliminate_loop_guards!` removes
+# the second branch if the loop would run zero times and return the same
+# values as the skipped path.
 
 """
-    forward_if_projections!(sci)
+    forward_if_projections!(ir)
 
-Replace extractions of `IfOp` results that do not need the branch: a result
-that one arm leaves `undef` and the other arm yields from outside the branch,
-and a result whose arms yield opposite `Bool` literals.
+Replace an `if` result with its only defined input when that input comes
+from outside the branch. For opposite Boolean literals, use the condition
+or its negation.
 """
-function forward_if_projections!(sci::StructuredIRCode)
-    r = Rewriter(sci)
-    index = defs(sci)
-    for block in eachblock(sci)
-        for inst in collect(instructions(block))
-            stmt = inst[:stmt]
-            stmt isa Expr && stmt.head === :call && length(stmt.args) == 3 &&
-                stmt.args[3] isa Int && stmt.args[2] isa SSAValue || continue
-            is_getfield_of(stmt, stmt.args[2]) || continue
-            if_inst = def(index, stmt.args[2])
-            if_inst === nothing && continue
-            op = if_inst[:stmt]
-            op isa IfOp || continue
-            forwarded = forwarded_projection(r, block, inst, op, stmt.args[3])
+function forward_if_projections!(ir::R.IR)
+    R.walk(ir) do op
+        R.kind(ir, op) == k"core.if" || return
+        for (i, v) in enumerate(R.results(ir, op))
+            R.nuses(ir, v) == 0 && continue
+            forwarded = forwarded_projection(ir, op, i)
             forwarded === nothing && continue
-            replace_uses!(r, ssavalue(inst), forwarded)
-            erase!(r, block, ssavalue(inst))
+            R.replace_uses!(ir, v => forwarded)
         end
     end
-    return sci
+    return ir
 end
 
-function forwarded_projection(r::Rewriter, block::Block, inst::Instruction, op::IfOp,
-                              field::Int)
-    then_term, else_term = terminator(op.then_region), terminator(op.else_region)
-    then_term isa YieldOp && else_term isa YieldOp || return nothing
-    1 <= field <= min(length(then_term.values), length(else_term.values)) || return nothing
-    t, e = then_term.values[field], else_term.values[field]
-    # The result may have been given the shape of a shaped condition.
-    T = CC.widenconst(inst[:type])
-    fits(v) = (V = tile_operand_type(block, v)) !== nothing &&
-              boundary_jltype(V) === boundary_jltype(T)
+# Whether operand `x` is defined outside region `r`.
+is_defined_outside(ir::R.IR, @nospecialize(x), r::Region) =
+    !(x isa IRValue && R.encloses(ir, r, R.def_region(ir, x)))
 
-    # The undefined arm may take any value, including the other arm's, as long
-    # as that one is available at the extraction too.
-    if xor(t isa Undef, e isa Undef)
-        v = t isa Undef ? e : t
-        is_defined_outside(v, op.then_region) && is_defined_outside(v, op.else_region) &&
+function forwarded_projection(ir::R.IR, op::Op, field::Int)
+    then_region, else_region = R.region(ir, op, :then), R.region(ir, op, :else)
+    then_term, else_term = R.terminator(ir, then_region), R.terminator(ir, else_region)
+    R.kind(ir, then_term) == R.kind(ir, else_term) == k"core.yield" || return nothing
+    t = R.operands(ir, then_term)[field]
+    e = R.operands(ir, else_term)[field]
+    T = CC.widenconst(R.type(ir, R.results(ir, op)[field]))
+    # Forwarding duplicates the operand at each use. Repeated reads
+    # of a binding could produce different values.
+    fits(v) = (V = tile_operand_type(ir, v)) !== nothing &&
+              boundary_jltype(V) === boundary_jltype(T) && !R.evaluated(ir, v)
+    if xor(t isa Absent, e isa Absent)
+        v = t isa Absent ? e : t
+        is_defined_outside(ir, v, then_region) && is_defined_outside(ir, v, else_region) &&
             fits(v) || return nothing
         return v
     end
-
-    if (t === true && e === false) || (t === false && e === true)
-        cond = op.condition
+    if t isa Literal && e isa Literal &&
+       ((t.value === true && e.value === false) || (t.value === false && e.value === true))
+        cond = R.operand(ir, op, :cond)
         fits(cond) || return nothing
-        t === true && return cond
-        return ssavalue(insert_before!(r, block, inst, Expr(:call, Intrinsics.xori, cond, true),
-                                       T; flag=inferred_flags(Intrinsics.xori)))
+        t.value === true && return cond
+        x = insert_call!(ir, R.after(op), Intrinsics.xori, cond, Literal(true); type = T)
+        return result(ir, x)
     end
     return nothing
 end
 
 """
-    eliminate_loop_guards!(sci)
+    eliminate_loop_guards!(ir)
 
-Inline the then-arm of every `IfOp` that only guards a `ForOp`, when the loop
+Inline the then-arm of every `if` that only guards a counted loop, when the loop
 provably runs zero times whenever the condition is false and then yields what
 the else-arm yields. Run `forward_if_projections!` first, so that the loop
 bounds and the condition refer to the same values.
 """
-function eliminate_loop_guards!(sci::StructuredIRCode)
-    while eliminate_loop_guard!(sci) end
-    return sci
+function eliminate_loop_guards!(ir::R.IR)
+    while eliminate_loop_guard!(ir) end
+    return ir
 end
 
-function eliminate_loop_guard!(sci::StructuredIRCode)
-    index = defs(sci)
-    for block in eachblock(sci)
-        for inst in instructions(block)
-            op = inst[:stmt]
-            op isa IfOp && is_loop_guard(index, op) || continue
-            fold_constant_if!(sci, block, ssavalue(inst), true) && return true
-        end
+function eliminate_loop_guard!(ir::R.IR)
+    folded = false
+    R.walk(ir) do op
+        !folded && R.kind(ir, op) == k"core.if" && is_loop_guard(ir, op) || return
+        folded = fold_constant_if!(ir, op, true)
     end
-    return false
+    return folded
 end
 
-function is_loop_guard(index, op::IfOp)
-    all(inst -> inst[:stmt] === nothing, instructions(op.else_region)) &&
-        plain_yield(op.else_region) || return false
-    plain_yield(op.then_region) || return false
-
-    loops = [inst for inst in instructions(op.then_region) if inst[:stmt] isa ForOp]
+function is_loop_guard(ir::R.IR, op::Op)
+    then_region, else_region = R.region(ir, op, :then), R.region(ir, op, :else)
+    R.first_op(ir, else_region) == R.terminator(ir, else_region) && plain_yield(ir, else_region) ||
+        return false
+    plain_yield(ir, then_region) || return false
+    loops = [x for x in R.ops(ir, then_region) if R.kind(ir, x) == k"scf.for"]
     length(loops) == 1 || return false
     loop = only(loops)
-    for_op = loop[:stmt]::ForOp
-
-    # The then-arm will run unconditionally, so apart from the loop it may only
-    # contain operations that cannot fail or have effects.
-    for inst in instructions(op.then_region)
-        inst.ssa_idx == loop.ssa_idx || hoistable(op.then_region, inst[:stmt], loop) ||
-            return false
+    for x in R.ops(ir, then_region)
+        x == loop || R.isterminator(R.kind(ir, x)) || hoistable(ir, x) || return false
     end
-
-    # Tile IR requires a positive step, compared as a signed integer.
-    step = const_value(nothing, for_op.step)
+    lower, upper, step = (R.operand(ir, loop, name) for name in (:lower, :upper, :step))
+    inits = R.operands(ir, loop, :init)
+    step = const_value(nothing, step)
     step isa Signed && step > 0 || return false
-    empty_unless(index, op.condition, for_op) || return false
-
-    # When the loop runs zero times, its results are its initial values.
-    then_vals, else_vals = yield_values(op.then_region), yield_values(op.else_region)
+    empty_unless(ir, R.operand(ir, op, :cond), lower, upper) || return false
+    then_vals = R.operands(ir, R.terminator(ir, then_region))
+    else_vals = R.operands(ir, R.terminator(ir, else_region))
     length(then_vals) == length(else_vals) || return false
+    loop_results = R.results(ir, loop)
     for (t, e) in zip(then_vals, else_vals)
-        if t isa SSAValue && (t_inst = def(index, t)) !== nothing &&
-           is_getfield_of(t_inst[:stmt], ssavalue(loop))
-            # `hoistable` checked the field.
-            for_op.init_values[t_inst[:stmt].args[3]] === e || return false
+        k = t isa IRValue ? findfirst(==(t), loop_results) : nothing
+        if k !== nothing
+            inits[k] === e || return false
         else
-            t === e && is_defined_outside(t, op.then_region) || return false
+            t === e && is_defined_outside(ir, t, then_region) || return false
         end
     end
     return true
 end
 
-function hoistable(block::Block, @nospecialize(stmt), loop::Instruction)
-    (stmt === nothing || stmt isa Union{SSAValue, Argument, BlockArgument}) && return true
-    # A result of the loop.
-    if is_getfield_of(stmt, ssavalue(loop))
-        return 1 <= stmt.args[3] <= length((loop[:stmt]::ForOp).init_values)
-    end
-    # Integer arithmetic wraps rather than fails (`no_wrap_pass!` runs later).
-    call = resolve_call(block, stmt)
-    call === nothing && return false
-    func, ops = call
+function hoistable(ir::R.IR, op::Op)
+    R.kind(ir, op) == k"julia.value" &&
+        (x = R.operand(ir, op, :value); x isa IRValue || x === Literal(nothing)) && return true
+    func = callee(ir, op)
+    func === nothing && return false
+    ops = R.operands(ir, op, :args)
     return (func === Intrinsics.addi || func === Intrinsics.subi) && length(ops) == 2
 end
 
-# Whether `for_op` runs zero times whenever `cond` is false.
-function empty_unless(index, @nospecialize(cond), for_op::ForOp)
-    fact = negated_comparison(index, cond)
+function empty_unless(ir::R.IR, @nospecialize(cond), @nospecialize(lb), @nospecialize(ub))
+    fact = negated_comparison(ir, cond)
     fact === nothing && return false
     x, y, strict = fact
-    lb, ub = for_op.lower, for_op.upper
-    # ub <= lb, or ub < lb
     x === ub && y === lb && return true
-    # s < lb with ub = s + 1: s + 1 cannot wrap, and is at most lb
-    strict && y === lb && is_increment_of(index, ub, x) && return true
+    # `R.exclusive_loops!` counts a unit range `c:x` from `c - 1`.
+    # When `x < c`, the upper bound `x` is at most the lower bound.
+    strict && x === ub && is_predecessor(lb, y) && return true
     return false
 end
 
-# What holds when `cond` is false, as `(x, y, strict)` for `x < y` (strict) or
-# `x <= y`, or `nothing` if `cond` is not a signed integer comparison.
-function negated_comparison(index, @nospecialize(cond))
+# Whether constant `a` is constant `b` minus one, in one signed integer type.
+function is_predecessor(@nospecialize(a), @nospecialize(b))
+    a, b = const_value(nothing, a), const_value(nothing, b)
+    a isa Signed && b isa Signed && typeof(a) === typeof(b) || return false
+    return b != typemin(b) && a == b - one(b)
+end
+
+function negated_comparison(ir::R.IR, @nospecialize(cond))
     negated = true
     while true
-        cond isa SSAValue || return nothing
-        inst = def(index, cond)
-        inst === nothing && return nothing
-        call = resolve_call(inst.block, inst[:stmt])
-        call === nothing && return nothing
-        func, ops = call
-        if func === Intrinsics.xori && length(ops) == 2 && ops[2] === true
+        cond isa IRValue || return nothing
+        op = defining_op(ir, cond)
+        func = callee(ir, op)
+        func === nothing && return nothing
+        ops = R.operands(ir, op, :args)
+        if func === Intrinsics.xori && length(ops) == 2 && constant_operand(ir, ops[2]) === true
             negated = !negated
             cond = ops[1]
-        elseif func === Intrinsics.cmpi && length(ops) == 4 && ops[4] === Signedness.Signed
-            a, b, pred = ops
+        elseif func === Intrinsics.cmpi && length(ops) == 4 &&
+               constant_operand(ir, ops[4]) === Signedness.Signed
+            a, b = ops
+            pred = constant_operand(ir, ops[3])
             if pred === ComparisonPredicate.LessThan
                 return negated ? (b, a, false) : (a, b, true)
             elseif pred === ComparisonPredicate.LessThanOrEqual
@@ -194,17 +183,4 @@ function negated_comparison(index, @nospecialize(cond))
             return nothing
         end
     end
-end
-
-function is_increment_of(index, @nospecialize(val), @nospecialize(base))
-    val isa SSAValue || return false
-    inst = def(index, val)
-    inst === nothing && return false
-    call = resolve_call(inst.block, inst[:stmt])
-    call === nothing && return false
-    func, ops = call
-    func === Intrinsics.addi && length(ops) == 2 || return false
-    a, b = ops
-    one(x) = (c = const_value(nothing, x); c isa Integer && c == 1)
-    return (a === base && one(b)) || (b === base && one(a))
 end

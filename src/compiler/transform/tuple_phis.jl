@@ -80,9 +80,8 @@ function split_tuple_phis_once!(ir::CC.IRCode)
     return true
 end
 
-# Fresh flags for the tuples and projections the pass makes. IRStructurizer only
-# hoists a statement out of a loop guard when it is removable, consistent and
-# free of UB.
+# Fresh flags for the tuples and projections the pass makes, which have no
+# effects: Julia's ADCE only removes an unused statement whose flags say so.
 const TOTAL_FLAGS = CC.flags_for_effects(CC.EFFECTS_TOTAL)
 total_instruction(stmt, @nospecialize(T)) =
     CC.NewInstruction(stmt, T, CC.NoCallInfo(), nothing, TOTAL_FLAGS)

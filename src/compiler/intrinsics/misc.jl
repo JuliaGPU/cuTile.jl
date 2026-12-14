@@ -16,7 +16,7 @@ efunc(::typeof(Intrinsics.assert), effects::CC.Effects) =
     CC.Effects(effects; effect_free=CC.ALWAYS_FALSE, nothrow=false)
 function emit_intrinsic!(ctx::CGCtx, ::typeof(Intrinsics.assert), args)
     # Elide the AssertOp when the condition folds to `true`
-    get_constant(ctx, args[1]) === Some(true) && return nothing
+    something(get_constant(ctx, args[1]), false) === true && return nothing
 
     cond = @something emit_value!(ctx, args[1]) throw(IRError("assert: cannot resolve condition"))
     message = @something get_constant(ctx, args[2]) throw(IRError("assert: requires constant message"))
@@ -111,7 +111,7 @@ escape_printf(s::String) = replace(s, "%" => "%%")
 # Tuple constants are expanded as `(a, b, c)` matching cuTile Python.
 function format_print_arg!(format_parts::Vector{String}, tile_args::Vector{Value},
                             ctx::CGCtx, @nospecialize(arg))
-    T = value_type(ctx.current_block, arg)
+    T = R.operand_type(ctx.ir, arg)
     shaped_tile = T isa DataType && T <: Tile && !isempty(size(T))
     c = shaped_tile ? nothing : get_constant(ctx, arg)
     if c !== nothing
@@ -197,7 +197,7 @@ function emit_intrinsic!(ctx::CGCtx, ::typeof(Intrinsics.print_tko), args)
     # input token to keep prior happens-after edges instead of synthesising a
     # fresh root that would discard them.
     new_token = result isa Value ? result : input_token
-    ctx.result_tokens[ctx.current_ssa_idx] = new_token
+    ctx.result_tokens[ctx.current_op] = new_token
 
     nothing  # print returns Nothing
 end
@@ -209,7 +209,7 @@ efunc(::typeof(Intrinsics.gdc_launch_dependents_tko), effects::CC.Effects) =
 function emit_intrinsic!(ctx::CGCtx, ::typeof(Intrinsics.gdc_launch_dependents_tko), args)
     input_token = extract_token_arg!(ctx, args)
     result = encode_GdcLaunchDependentsTkoOp!(ctx.cb, Token(ctx.tt); token=input_token)
-    ctx.result_tokens[ctx.current_ssa_idx] = result
+    ctx.result_tokens[ctx.current_op] = result
     return nothing
 end
 
@@ -220,7 +220,7 @@ efunc(::typeof(Intrinsics.gdc_wait_tko), effects::CC.Effects) =
 function emit_intrinsic!(ctx::CGCtx, ::typeof(Intrinsics.gdc_wait_tko), args)
     input_token = extract_token_arg!(ctx, args)
     result = encode_GdcWaitTkoOp!(ctx.cb, Token(ctx.tt); token=input_token)
-    ctx.result_tokens[ctx.current_ssa_idx] = result
+    ctx.result_tokens[ctx.current_op] = result
     return nothing
 end
 

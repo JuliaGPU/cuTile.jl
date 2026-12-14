@@ -1,6 +1,6 @@
 # Julia built-in intrinsics
 #
-# Handles Julia built-ins that survive into the StructuredIRCode and are NOT
+# Handles Julia built-ins that survive into the structured IR and are NOT
 # lowered by rewrite_passes! (because they have no direct cuTile equivalent
 # or are compile-time-only constructs).
 #

@@ -218,9 +218,9 @@ ct.tileir_disassembler_available() && @testset "reflection macros" begin
     end
     @test Array(c) ≈ Array(a) + Array(b)
 
-    # @device_code_structured: check StructuredIRCode output
+    # @device_code_structured: check the structured IR
     @test @filecheck begin
-        @check "StructuredIRCode"
+        @check "IR ^1("
         @check "get_tile_block_id"
         @check "load_partition_view"
         @check "addf"
@@ -279,7 +279,7 @@ ct.tileir_disassembler_available() && @testset "reflection macros" begin
             @check_not "di_loc"
             print(read(joinpath(dir, "reflect_vadd.2.mlir"), String))
         end
-        @test occursin("StructuredIRCode", read(joinpath(dir, "reflect_vadd.structured.jl"), String))
+        @test occursin("IR ^1(", read(joinpath(dir, "reflect_vadd.structured.jl"), String))
         @test occursin(".entry", read(joinpath(dir, "reflect_vadd.ptx"), String))
         @test !isempty(read(joinpath(dir, "reflect_vadd.sass"), String))
 
