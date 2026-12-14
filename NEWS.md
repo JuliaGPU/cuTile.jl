@@ -26,6 +26,7 @@ releases](https://github.com/JuliaGPU/cuTile.jl/releases).
 
 - `ct.autotune(f, space)` tries combinations of tile sizes and compiler hints
   and reports their GPU timings.
+  Pass `verify` to reject inaccurate results before timing.
 - `ct.@tuned` launches a saved configuration or defaults to the first one.
   `miss=:search` tunes and saves the result for this GPU model and `tileiras`
   version. Packages can ship records and check them with `miss=:error`.

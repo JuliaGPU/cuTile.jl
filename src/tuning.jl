@@ -22,7 +22,7 @@ The outcome of [`autotune`](@ref). Its fields are
 - `trials`: one entry per configuration, in the order of the search space, each with
   the fields `config`, `time` (the fastest GPU time per call observed, in seconds; `Inf`
   for a configuration that failed), `samples` (how often it was timed) and `error` (a
-  `CapturedException` with the error it threw while being compiled, or `nothing`);
+  `CapturedException` for a compilation or verification failure, or `nothing`);
 - `prepare_time` and `measure_time`: the wall time spent compiling the candidates and
   timing them, in seconds.
 
@@ -36,9 +36,10 @@ struct TuningResult
 end
 
 """
-    autotune(f, space; samples=10, tolerance=0.02, setup=nothing, strategy=:exhaustive) -> TuningResult
+    autotune(f, space; samples=10, tolerance=0.02, setup=nothing, verify=nothing,
+             strategy=:exhaustive) -> TuningResult
 
-Find the fastest configuration of a launch by timing every configuration in `space`.
+Find a fast launch configuration by searching `space`.
 `f(config)` performs the launch, or several, for one configuration:
 
 ```julia
@@ -75,11 +76,17 @@ For kernels that read what they write, pass `setup(config)` to restore the input
 before each launch after compilation. With `setup`, each sample times a single call,
 which CUDA events resolve to a few microseconds.
 
-`strategy` selects how the space is searched. Only `:exhaustive`, which times every
-configuration, exists.
+To check results, pass `verify=make_checker`. The search calls `make_checker()` once
+before the first warm-up. It calls the returned function after each candidate's
+warm-up has finished on the GPU. The checker must return a `Bool`. A `false` result
+rejects that candidate without timing it. Exceptions propagate. If a candidate
+might leave part of the output unwritten, use `setup` to fill it with a sentinel
+before each launch, e.g. `setup=cfg -> fill!(C, NaN32)`.
+
+The only supported `strategy` is `:exhaustive`.
 """
 function autotune(f, space; samples::Integer=10, tolerance::Real=0.02, setup=nothing,
-                  strategy::Symbol=:exhaustive)
+                  verify=nothing, strategy::Symbol=:exhaustive)
     check_strategy(strategy)
     samples >= 1 || throw(ArgumentError("samples must be at least 1, got $samples"))
     tolerance >= 0 || throw(ArgumentError("tolerance must be nonnegative, got $tolerance"))
@@ -89,11 +96,11 @@ function autotune(f, space; samples::Integer=10, tolerance::Real=0.02, setup=not
     configs = configurations(space)
     # `tuned` call sites reached from `f` do not search themselves (see `tuned`)
     with(in_search => true) do
-        tune_configurations(f, configs, samples, tolerance, setup)
+        tune_configurations(f, configs, samples, tolerance, setup, verify)
     end
 end
 
-function tune_configurations(f, configs, samples, tolerance, setup)
+function tune_configurations(f, configs, samples, tolerance, setup, verify)
     n = length(configs)
     t0 = time_ns()
     errors = prepare(f, configs)
@@ -105,7 +112,7 @@ function tune_configurations(f, configs, samples, tolerance, setup)
               sprint(showerror, first(errors)))
 
     t0 = time_ns()
-    times, counts, alive = measure(f, configs, alive, samples, setup)
+    times, counts, alive = measure(f, configs, alive, errors, samples, setup, verify)
     measure_time = (time_ns() - t0) / 1e9
 
     best = choose(times, alive, tolerance)
@@ -194,7 +201,7 @@ end
 # kernel. Events resolve a few microseconds (2 µs on an RTX 5080), so a sample of a
 # short call times a batch of calls. The L2 cache is not flushed between calls: in a
 # batch, that would need a flush before each call, outside of the time measured.
-function measure(f, configs, alive, samples, setup)
+function measure(f, configs, alive, errors, samples, setup, verify)
     stream = CUDACore.stream()
     start, stop = CUDACore.CuEvent(), CUDACore.CuEvent()
     delay = delay_function()
@@ -218,11 +225,16 @@ function measure(f, configs, alive, samples, setup)
         return CUDACore.elapsed(start, stop) / calls
     end
 
+    check = verify === nothing ? nothing : verify()
     calls = ones(Int, length(configs))
-    for i in alive
+    filter!(alive) do i
         # The first launch of a kernel can be slower, e.g. with lazy module loading.
         timed(i, 1)
-        setup === nothing || continue
+        if verify !== nothing && !(check()::Bool)
+            errors[i] = CapturedException(ErrorException("verification failed"), [])
+            return false
+        end
+        setup === nothing || return true
         # Find how many calls take about `SAMPLE_TIME`, starting from a batch long
         # enough for the events to resolve, and no more than the delay covers.
         covered() = min((MAX_DELAY - MIN_DELAY) / (2 * host[i]), MAX_CALLS)
@@ -231,7 +243,9 @@ function measure(f, configs, alive, samples, setup)
             n *= 10
         end
         calls[i] = max(1, floor(Int, min(t > 0 ? SAMPLE_TIME / t : Inf, covered())))
+        return true
     end
+    isempty(alive) && error("verification failed for every configuration that compiled")
     return race(i -> timed(i, calls[i]), alive, length(configs), samples)
 end
 
@@ -348,7 +362,8 @@ end
 =============================================================================#
 
 """
-    @tuned(f, [space]; axes..., key=(), miss=:default, strategy=:exhaustive, setup=nothing, shipped=nothing)
+    @tuned(f, [space]; axes..., key=(), miss=:default, strategy=:exhaustive, setup=nothing,
+           verify=nothing, shipped=nothing)
 
 Call [`tuned`](@ref) with the arguments given, keeping tuning records per package. They
 go to a scratch space of the package that contains the call (see
@@ -380,8 +395,8 @@ macro tuned(args...)
 end
 
 """
-    tuned(f, [space]; axes..., key=(), miss=:default, strategy=:exhaustive, setup=nothing, store,
-          shipped=nothing)
+    tuned(f, [space]; axes..., key=(), miss=:default, strategy=:exhaustive, setup=nothing,
+          verify=nothing, store, shipped=nothing)
 
 Launch `f(config)` with a saved configuration and return its result. Normally called
 through [`@tuned`](@ref), which supplies `store`.
@@ -400,10 +415,13 @@ The `miss` keyword controls record lookup.
 
 - `:default` uses the first configuration if no record applies.
 - `:search` requires a record for this GPU model and `tileiras` version. If none exists,
-  it runs `autotune` with `strategy` and `setup`, saves the winner and launches it.
+  it runs `autotune` with `strategy`, `setup` and `verify`, saves the winner and launches it.
   When searching, `setup(config)` also runs before the final launch to restore inputs.
 - `:error` throws if no record applies and lists the kernels and directories searched.
   Use an empty `store` to test a package's shipped records in isolation.
+
+Only a search calls `verify`. A record hit trusts the saved choice. Include the
+accuracy criterion in `key` if it can change or if other calls skip verification.
 
 A call reached while another `tuned` call identifies its launch, or while `autotune`
 searches, acts as with `miss=:default`.
@@ -428,8 +446,8 @@ kernel function still runs the code it was compiled from, but its record is look
 for the code of the current definition.
 """
 function tuned(f, space=nothing; key=(), miss::Symbol=:default, strategy::Symbol=:exhaustive,
-               setup=nothing, store::Union{Module, AbstractString},
-               shipped::Union{Nothing, AbstractString}=nothing, axes...)
+               setup::S=nothing, verify::V=nothing, store::Union{Module, AbstractString},
+               shipped::Union{Nothing, AbstractString}=nothing, axes...) where {S,V}
     miss === :default || miss === :search || miss === :error ||
         throw(ArgumentError("unknown `miss` value $(repr(miss)); expected `:default`, `:search` or `:error`"))
     check_strategy(strategy)
@@ -449,7 +467,7 @@ function tuned(f, space=nothing; key=(), miss::Symbol=:default, strategy::Symbol
     if choice !== nothing && applies(choice, miss)
         return f(choice.config)
     end
-    return tune(f, site, observed, miss, strategy, setup)
+    return tune(f, site, observed, miss; strategy, setup, verify)
 end
 
 struct Choice{C}
@@ -520,12 +538,13 @@ const measure_lock = ReentrantLock()
 # Set while `autotune` searches.
 const in_search = ScopedValue(false)
 
-@noinline function tune(f, site, observed, miss, strategy, setup)
+@noinline function tune(f, site, observed, miss; strategy, setup, verify)
     key, space, dev, store, shipped = site
     configs = configurations(space)
     record_key = tuning_record_key(observed, configs, key, dev)
-    index, source, searched, records = find_or_search(f, configs, record_key, observed, miss,
-                                                        strategy, setup, store, shipped, dev)
+    index, source, searched, records =
+        find_or_search(f, configs, record_key, observed, miss, store, shipped, dev;
+                       strategy, setup, verify)
     source === :default && @debug "No tuning record for a launch of $(kernel_label(observed)); using the first configuration"
     choice = Choice{config_type(typeof(space))}(configs[index], source, records)
     remember!(observed, site, choice)
@@ -572,8 +591,7 @@ end
 const TUNING_RECORD_SCHEMA = 1
 
 # One task searches per record key. Waiters repeat the lookup in their own stores.
-function find_or_search(f, configs, record_key, observed, miss, strategy, setup, store, shipped,
-                        dev)
+function find_or_search(f, configs, record_key, observed, miss, store, shipped, dev; kwargs...)
     lock(tuning_lock)
     try
         while true
@@ -595,12 +613,12 @@ function find_or_search(f, configs, record_key, observed, miss, strategy, setup,
         try
             unlock(tuning_lock)
             result = try
-                Base.@lock measure_lock autotune(f, configs; setup, strategy)
+                Base.@lock measure_lock autotune(f, configs; kwargs...)
             finally
                 # an interrupt here would leave us without the lock, unable to wake waiters
                 Base.disable_sigint(() -> lock(tuning_lock))
             end
-            index = findfirst(trial -> trial.config === result.best, result.trials)
+            index = findfirst(t -> t.error === nothing && t.config === result.best, result.trials)
             save_record(store, record_key, dev, configs, index, result, observed)
             return index, :exact, true, records_saved[]
         finally

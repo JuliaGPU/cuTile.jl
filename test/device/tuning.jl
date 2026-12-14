@@ -131,6 +131,32 @@ end
     @test length(seen) == sum(trial -> trial.samples + 1, result.trials)
 end
 
+@testset "verify after warm-up" begin
+    a = CUDA.zeros(Float32, tuning_n)
+    checks = Float32[]
+    references = Ref(0)
+    function verify()
+        references[] += 1
+        return () -> begin
+            value = first(Array(a))
+            push!(checks, value)
+            value == 1
+        end
+    end
+    launch(cfg) = @cuda backend=cuTile blocks=cld(tuning_n, cfg.tile) tuning_increment(a, ct.Constant(cfg.tile))
+    space = (tile=(256, 1024),)
+    setup = cfg -> fill!(a, cfg.tile == 256 ? 1 : 0)
+    result = ct.autotune(launch, space; setup, verify, samples=2)
+    @test references[] == 1
+    @test checks == [2, 1]
+    @test result.best == (tile=1024,)
+    failed = first(result.trials)
+    @test failed.time == Inf && failed.samples == 0
+    @test occursin("verification failed", sprint(showerror, failed.error))
+    @test_throws "verification failed" ct.autotune(launch, space; verify=() -> () -> false)
+    @test_throws "broken checker" ct.autotune(launch, space; verify=() -> () -> error("broken checker"))
+end
+
 @testset "dry run" begin
     a = CUDA.zeros(Float32, tuning_n)
     launch() = @cuda backend=cuTile blocks=cld(tuning_n, 1024) tuning_increment(a, ct.Constant(1024))
@@ -415,6 +441,46 @@ function tuning_scale(a::ct.TileArray{Float32,1}, b::ct.TileArray{Float32,1}, ti
     bid = ct.bid(1)
     ct.store(b; index=bid, tile=ct.load(a; index=bid, shape=(tile,)) .* Float32(factor))
     return
+end
+
+@testset "only a search verifies candidates" begin
+    a = CUDA.rand(Float32, tuning_n)
+    b = similar(a)
+    store = mktempdir()
+    references = Ref(0)
+    function verify()
+        references[] += 1
+        expected = Array(a)
+        return () -> Array(b) == expected
+    end
+    # The last candidate skips a block. Without setup it would pass by leaving
+    # the previous candidate's output in place.
+    blocks = cld(tuning_n, 256)
+    space = [(factor=2, blocks=blocks), (factor=1, blocks=blocks), (factor=1, blocks=blocks-1)]
+    setup = cfg -> fill!(b, NaN32)
+    function site(miss; verify=verify)
+        ct.@tuned(space; store, miss, verify, setup) do cfg
+            @cuda backend=cuTile blocks=cfg.blocks tuning_scale(
+                a, b, ct.Constant(256), ct.Constant(cfg.factor))
+        end
+    end
+    site(:default)
+    @test references[] == 0
+    @test Array(b) == 2 .* Array(a)
+    @test_throws "verification failed" site(:search; verify=() -> () -> false)
+    @test isempty(readdir(store))
+
+    site(:search)
+    record = cuTile.TOML.parsefile(only(readdir(store; join=true)))
+    @test record["index"] == 2
+    @test !haskey(record, "default_time")
+    @test only(record["fastest"])["config"] == repr(space[2])
+    for miss in (:default, :search, :error)
+        fill!(b, 0)
+        site(miss)
+        @test Array(b) == Array(a)
+    end
+    @test references[] == 1
 end
 
 @testset "the memo tells launches of other code apart" begin

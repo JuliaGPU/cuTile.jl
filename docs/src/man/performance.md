@@ -47,32 +47,40 @@ result = ct.autotune(space) do (; tm, tn, hints)
 end
 ```
 
-The search compiles every configuration first, concurrently, and then times them in
-turns, dropping the configurations that fall far behind. Configurations within 2% of
-the fastest count as equally fast, and the earliest of them in the space wins, so put
-the configuration you would use without tuning first. A configuration that fails to
-compile is reported in the table and skipped. The compiled kernels are the ones a
-later launch with the same arguments uses, so launching the winner needs no
-compilation, and the compiled code is cached on disk (see
-[Caching](execution.md#Caching)), so that searching again in a later session mostly
-skips `tileiras`.
+The search compiles the candidates concurrently, skips those that fail and times
+the rest in rounds. It drops slow candidates early. Among the survivors within 2%
+of the fastest, the first wins, so list your default first. The compiled kernels
+are [cached](execution.md#Caching) for later launches. Use `result.best` directly
+or save the choice with [`ct.@tuned`](#Tuned-launches).
 
-The search launches every configuration many times on the same arrays. A kernel that
-reads what it writes, such as one that accumulates into its output, needs its inputs
-restored before each launch: pass a `setup` function, which is called with the
-configuration before every launch, or tune on scratch data whose contents do not
-matter. `ct.autotune` does not remember its result: use `result.best` to choose the
-values in your code, or let the launch site look them up, as described next.
+The candidates share the same arrays. If the kernel reads what it writes, pass a
+`setup` function to restore the inputs before each launch, or tune on scratch data.
 
-The search times the GPU work of each launch with CUDA events. Before each timed sample,
-it queues a short kernel that keeps the GPU busy while the host launches the calls of
-the sample, so that these run back to back and the host's launch overhead, which can
-exceed the time of a short kernel, is left out. That needs a launch function that
-queues its work without waiting for the GPU. For short kernels, a sample times a batch
-of calls that takes about a millisecond; with `setup`, a sample times a single call,
-which the events resolve to a few microseconds.
-The calls of a batch run on whatever the previous call left in the GPU's L2 cache, as
-the launches of an application usually do.
+Tile sizes can change the order of accumulation and hence the accuracy. Pass
+`verify` to reject results outside your tolerance. Here the search computes a
+reference once, then checks the output after each candidate's warm-up. Filling
+`C` with `NaN` before each launch catches a grid that leaves some tiles unwritten.
+Otherwise those tiles could still contain the previous candidate's correct result.
+
+```julia
+check_matmul = () -> begin
+    reference = A * B
+    () -> isapprox(C, reference; rtol=1e-2)
+end
+result = ct.autotune(space; verify=check_matmul, setup=cfg -> fill!(C, NaN32)) do (; tm, tn, hints)
+    @cuda backend=cuTile blocks=cld(M, tm) * cld(N, tn) hints... matmul(
+        A, B, C, ct.Constant(tm), ct.Constant(tn), ct.Constant(32))
+end
+```
+
+A `false` result skips the candidate before timing. If none pass, the search
+throws. An exception from the checker or a GPU fault stops the search immediately.
+
+CUDA events time the work on the GPU. A short delay kernel gives the host time to
+queue the launches before timing starts, so keep the launch function asynchronous.
+Short calls run in batches of about a millisecond, without flushing the GPU's L2
+cache between calls. With `setup`, each sample times a single call, which the
+events resolve to a few microseconds.
 
 The following starting points were measured on an RTX 5080 (sm_120) with `tileiras`
 13.5, using the examples, without locked clocks.
@@ -177,8 +185,9 @@ tm >= tn); miss) do (; tm, tn) … end`.
 
 On each call, `ct.@tuned` runs the function once with the first configuration and
 kernel launches disabled. The resulting kernel code, the search space, the GPU's
-compute capability and the optional `key` identify the record. The session remembers
-the choice, so subsequent calls can skip reading the file.
+compute capability and the optional `key` identify the record. Even reordering the
+candidates changes which record applies. The session remembers the choice, so
+subsequent calls can skip reading the file.
 
 Changes to the code generated for the first configuration invalidate the record.
 This includes changes due to `ct.Constant` values, element types or array layout.
@@ -210,6 +219,12 @@ for the code of the current definition.
 If a kernel reads what it writes, pass `setup` to restore its inputs. The call that
 searches runs `setup(config)` before each launch in the search and once more before
 the final launch. Calls that skip the search skip `setup` too.
+
+`ct.@tuned` also accepts `verify`. Only a search builds the checker and runs it.
+A record hit trusts the saved choice, and a fallback to the first configuration
+runs unchecked. Include the accuracy requirement in `key`, e.g.
+`key=(nextpow(2, M), nextpow(2, N), rtol)`, to keep records for different
+tolerances separate from each other and from unchecked searches.
 
 Searching during CUDA graph capture throws an error. When several tasks request the
 same search, one searches and the others wait for the record.
