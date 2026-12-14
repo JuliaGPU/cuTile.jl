@@ -301,6 +301,22 @@ end
     end
 end
 
+@testset "nested integer offsets" begin
+    function nested_offsets(out::ct.TileArray{Int32,1}, a::Int32, b::Int32)
+        x = a - (b - Int32(1)) + Int32(1)
+        y = a + (b + Int32(1)) - Int32(1)
+        ct.store(out, 1, fill(x, (16,)))
+        ct.store(out, 2, fill(y, (16,)))
+        return
+    end
+
+    out = CUDA.zeros(Int32, 32)
+    for (a, b) in ((Int32(5), Int32(2)), (typemax(Int32), typemin(Int32)))
+        @cuda backend=cuTile nested_offsets(out, a, b)
+        @test Array(out)[[1, 17]] == Int32[a - b + Int32(2), a + b]
+    end
+end
+
 @testset "signed comparison after a wrapping addition" begin
     function compare_increment(out::ct.TileArray{Int32,1}, x::Int32, b::Int32, y::Int32)
         direct = ifelse(x + Int32(1) <= y, Int32(1), Int32(0))

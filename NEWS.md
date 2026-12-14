@@ -55,6 +55,9 @@ releases](https://github.com/JuliaGPU/cuTile.jl/releases).
 - Signed comparisons such as `x + Int32(1) <= y` now preserve wrapping
   arithmetic at `x == typemax(Int32)`.
 
+- The compiler no longer simplifies integer expressions of the form
+  `a - (b - c) + c` to `a - b` when `c` is a constant.
+
 
 ## v1.2.1 (unreleased)
 

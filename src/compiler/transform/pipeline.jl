@@ -90,11 +90,9 @@ const ALGEBRA_RULES = R.RewriteRule[
     R.@rewrite(k"tile.subi"(k"tile.addi"(~x, ~c0), ~c1) => ~x, same_const(:c0, :c1))
     R.@rewrite(k"tile.addi"(k"tile.subi"(~x, ~c0), ~c1) => ~x, same_const(:c0, :c1))
 
-    # Cancel the same pair when the index also includes an offset.
+    # Cancel (a + (b + c)) - c when a gather index includes an offset.
     R.@rewrite(k"tile.subi"(k"tile.addi"(~a, k"tile.addi"(~b, ~c0)), ~c1) =>
              k"tile.addi"(~a, ~b), same_const(:c0, :c1))
-    R.@rewrite(k"tile.addi"(k"tile.subi"(~a, k"tile.subi"(~b, ~c0)), ~c1) =>
-             k"tile.subi"(~a, ~b), same_const(:c0, :c1))
 
     # Expose cancellations hidden by shape changes.
     R.@rewriter k"tile.subi"(k"tile.reshape"(~x, ~s), ~c) => commute_arith_transparent
