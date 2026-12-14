@@ -88,6 +88,9 @@ julia --project=examples examples/benchmarks.jl  # Julia
 uv run python examples/benchmarks.py             # Python (for comparison)
 ```
 
+Pass `--search` to the Julia benchmarks to tune tile sizes and compiler hints for
+your GPU. Later runs reuse the saved configurations.
+
 Results comparing cuTile.jl 1.2 against cuTile Python 1.7.0 on an RTX 5080 (`tileiras` 13.5.37,
 20 runs, 5 warmup, min time reported):
 
