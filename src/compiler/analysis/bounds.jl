@@ -2,7 +2,7 @@
 #
 # Tracks integer-valued SSA values to a closed interval `[lo, hi]` (with
 # optionally-open endpoints). Mirrors LLVM's `ConstantRange` /
-# `ValueTracking::computeConstantRange` adapted to `StructuredIRCode`.
+# `ValueTracking::computeConstantRange` adapted to the structured IR.
 # Sibling to `DivByAnalysis` (analysis/divisibility.jl), built on the
 # same `ForwardAnalysis` framework.
 #
@@ -75,9 +75,9 @@ function integer_range(x::Integer)
 end
 
 function operand_value(::BoundsAnalysis, r::DataflowResult, @nospecialize(op))
-    op isa Integer && return integer_range(op)
-    op isa QuoteNode && op.value isa Integer && return integer_range(op.value)
     op isa LatticeAnchor && return r[op]
+    c = constant_operand(r.ir, op)
+    c isa Integer && return integer_range(c)
     return TOP_RANGE
 end
 
@@ -86,7 +86,7 @@ end
 =============================================================================#
 
 function transfer(a::BoundsAnalysis, r::DataflowResult, @nospecialize(func),
-                  ops, block::Block, @nospecialize(inst))
+                  ops, ir::R.IR, op::Op)
     # Arithmetic transfers compute the exact mathematical interval, but
     # the hardware op wraps modulo the result's element width — clamp
     # each result through `clamp_to_width` so a range the runtime value
@@ -94,28 +94,33 @@ function transfer(a::BoundsAnalysis, r::DataflowResult, @nospecialize(func),
     if func === Intrinsics.addi
         length(ops) >= 2 || return TOP_RANGE
         return clamp_to_width(
-            range_add(operand_value(a, r, ops[1]), operand_value(a, r, ops[2])), inst)
+            range_add(operand_value(a, r, ops[1]), operand_value(a, r, ops[2])), result_eltype(ir, op))
     end
     if func === Intrinsics.subi
         length(ops) >= 2 || return TOP_RANGE
         return clamp_to_width(
-            range_sub(operand_value(a, r, ops[1]), operand_value(a, r, ops[2])), inst)
+            range_sub(operand_value(a, r, ops[1]), operand_value(a, r, ops[2])), result_eltype(ir, op))
     end
     if func === Intrinsics.muli
         length(ops) >= 2 || return TOP_RANGE
         return clamp_to_width(
-            range_mul(operand_value(a, r, ops[1]), operand_value(a, r, ops[2])), inst)
+            range_mul(operand_value(a, r, ops[1]), operand_value(a, r, ops[2])), result_eltype(ir, op))
     end
     if func === Intrinsics.negi
         length(ops) >= 1 || return TOP_RANGE
-        return clamp_to_width(range_neg(operand_value(a, r, ops[1])), inst)
+        return clamp_to_width(range_neg(operand_value(a, r, ops[1])), result_eltype(ir, op))
+    end
+
+    if func === Intrinsics.iota
+        shape = constant_operand(ir, ops[1])
+        shape isa Tuple{Int} && only(shape) > 0 || return TOP_RANGE
+        return clamp_to_width(IntRange(0, only(shape) - 1), result_eltype(ir, op))
     end
 
     if func === Intrinsics.constant
         length(ops) >= 2 || return TOP_RANGE
-        sv = ops[2]
+        sv = constant_operand(ir, ops[2])
         sv isa Integer && return integer_range(sv)
-        sv isa QuoteNode && sv.value isa Integer && return integer_range(sv.value)
         return TOP_RANGE
     end
 
@@ -129,11 +134,11 @@ function transfer(a::BoundsAnalysis, r::DataflowResult, @nospecialize(func),
     # intersection), passes through for any other predicate kind. The
     # predicate is resolved through `constant_operand`: pass-constructed
     # assumes embed it raw, user-written ones arrive as a `QuoteNode` or
-    # const-inferred SSAValue.
+    # value inference made constant.
     if func === Intrinsics.assume
         length(ops) >= 2 || return TOP_RANGE
         x_range = operand_value(a, r, ops[1])
-        pred = constant_operand(block, ops[2])
+        pred = constant_operand(ir, ops[2])
         if pred isa Bounded
             return range_intersect(x_range,
                                    IntRange(pred.lb === nothing ? nothing : Int(pred.lb),
@@ -152,8 +157,8 @@ function transfer(a::BoundsAnalysis, r::DataflowResult, @nospecialize(func),
     if func === Intrinsics.bitcast
         length(ops) >= 2 || return TOP_RANGE
         v = operand_value(a, r, ops[1])
-        src_T = bitinteger_eltype(value_type(block, ops[1]))
-        dst_T = bitinteger_eltype(constant_operand(block, ops[2]))
+        src_T = bitinteger_eltype(R.operand_type(ir, ops[1]))
+        dst_T = bitinteger_eltype(constant_operand(ir, ops[2]))
         (v isa IntRange && src_T !== nothing && dst_T !== nothing &&
          bitinteger_width(src_T) == bitinteger_width(dst_T)) || return TOP_RANGE
         src_signed = src_T <: Signed
@@ -168,9 +173,9 @@ function transfer(a::BoundsAnalysis, r::DataflowResult, @nospecialize(func),
     if func === Intrinsics.exti
         length(ops) >= 3 || return TOP_RANGE
         v = operand_value(a, r, ops[1])
-        s = constant_operand(block, ops[3])
-        src_T = bitinteger_eltype(value_type(block, ops[1]))
-        dst_T = bitinteger_eltype(constant_operand(block, ops[2]))
+        s = constant_operand(ir, ops[3])
+        src_T = bitinteger_eltype(R.operand_type(ir, ops[1]))
+        dst_T = bitinteger_eltype(constant_operand(ir, ops[2]))
         (v isa IntRange && src_T !== nothing && dst_T !== nothing) || return TOP_RANGE
         nonnegative = v.lo !== nothing && v.lo >= 0
         if s === Signedness.Signed
@@ -194,7 +199,7 @@ function transfer(a::BoundsAnalysis, r::DataflowResult, @nospecialize(func),
     # `arr.strides[i]` are non-negative by construction (Int32 widths
     # carry `[0, ∞)` even before launch-value specialisation).
     if func === Base.getfield
-        ref = decode_tilearray_field(block, ops)
+        ref = decode_tilearray_field(ir, ops)
         ref === nothing && return TOP_RANGE
         return tilearray_field_bounds(ref)
     end
@@ -202,25 +207,11 @@ function transfer(a::BoundsAnalysis, r::DataflowResult, @nospecialize(func),
     return TOP_RANGE
 end
 
-# Override the framework's default ForOp transfer to seed the IV with
-# its static bounds (see `compute_iv_range`). Back-edges are collected
-# via `reachable_terminators`, mirroring the framework's ForOp handler.
-function transfer_cf!(analysis::BoundsAnalysis, result::DataflowResult,
-                      op::ForOp, ssa::SSAValue, ::Block, tracker::ChangeTracker)
-    iv = compute_iv_range(analysis, result, op)
-    record!(analysis, result, op.iv_arg, iv, tracker)
-
-    for (arg, v) in zip(op.body.args, op.init_values)
-        record!(analysis, result, arg, operand_value(analysis, result, v), tracker)
-    end
-    walk!(analysis, result, op.body, tracker)
-    for t in reachable_terminators(op.body)
-        t isa ContinueOp || continue
-        for (arg, v) in zip(op.body.args, t.values)
-            record!(analysis, result, arg, operand_value(analysis, result, v), tracker)
-        end
-    end
-    record!(analysis, result, ssa, top(analysis), tracker)
+# A counted loop's counter is seeded with its static bounds (see `compute_iv_range`).
+function produced_value(a::BoundsAnalysis, r::DataflowResult, ir::R.IR, op::Op)
+    R.kind(ir, op) == k"scf.for" || return top(a)
+    lower, upper, step = (R.operand(ir, op, name) for name in (:lower, :upper, :step))
+    return compute_iv_range(a, r, lower, upper, step)
 end
 
 # ForOp iterates `iv ∈ [lower, upper)` with stride `step > 0`, so
@@ -231,10 +222,11 @@ end
 # `lower`, `upper`, and `step` are exact and the divisibility holds. The
 # divisibility compares remainders, since `upper - lower` may not fit in
 # an `Int`.
-function compute_iv_range(a::BoundsAnalysis, r::DataflowResult, op::ForOp)
-    lower = operand_value(a, r, op.lower)
-    upper = operand_value(a, r, op.upper)
-    step  = operand_value(a, r, op.step)
+function compute_iv_range(a::BoundsAnalysis, r::DataflowResult, @nospecialize(lower_op),
+                          @nospecialize(upper_op), @nospecialize(step_op))
+    lower = operand_value(a, r, lower_op)
+    upper = operand_value(a, r, upper_op)
+    step  = operand_value(a, r, step_op)
     iv_lo = (lower === nothing) ? nothing : lower.lo
     iv_hi = (upper === nothing || upper.hi === nothing) ? nothing :
             sub_or_nothing(upper.hi, 1)
@@ -304,9 +296,11 @@ end
 
 # Arithmetic above is over ℤ. An open, inverted, or out-of-width interval
 # may wrap at runtime, so it degrades to top.
-function clamp_to_width(rng::Union{Nothing, IntRange}, @nospecialize(inst))
+# The integer element type of `op`'s result, or `nothing`.
+result_eltype(ir::R.IR, op::Op) = bitinteger_eltype(R.type(ir, result(ir, op)))
+
+function clamp_to_width(rng::Union{Nothing, IntRange}, T)
     rng === nothing && return rng               # ⊥ stays ⊥
-    T = inst isa Instruction ? bitinteger_eltype(inst[:type]) : nothing
     T === nothing && return rng
     sizeof(T) <= 8 || return TOP_RANGE
     (rng.lo === nothing || rng.hi === nothing) && return TOP_RANGE
@@ -345,11 +339,11 @@ end
 const BoundsInfo = DataflowResult{BoundsAnalysis, Union{Nothing, IntRange}}
 
 """
-    analyze_bounds(sci::StructuredIRCode) -> BoundsInfo
+    analyze_bounds(ir) -> BoundsInfo
 
-Run forward bounds analysis on `sci`.
+Run forward bounds analysis on `ir`.
 """
-analyze_bounds(sci::StructuredIRCode) = analyze(BoundsAnalysis(), sci)::BoundsInfo
+analyze_bounds(ir::R.IR) = analyze_or_give_up(BoundsAnalysis(), ir)::BoundsInfo
 
 """
     bounds(info, op) -> IntRange
@@ -359,8 +353,8 @@ unknown / non-integer operands. Returns an exact `IntRange(n, n)` for
 integer literals that fit in an `Int`.
 """
 function bounds(info::BoundsInfo, @nospecialize(op))
-    op isa Integer && return integer_range(op)
-    op isa QuoteNode && op.value isa Integer && return integer_range(op.value)
+    c = op isa LatticeAnchor ? nothing : constant_operand(info.ir, op)
+    c isa Integer && return integer_range(c)
     if op isa LatticeAnchor
         v = info[op]
         return v === nothing ? TOP_RANGE : v

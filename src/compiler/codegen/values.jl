@@ -5,16 +5,15 @@
 
 Emit/resolve a value reference to a CGVal using multiple dispatch.
 """
-function emit_value!(ctx::CGCtx, ssa::SSAValue)
-    # Reading a poisoned result marks the current statement as a cascade, so its
+function emit_value!(ctx::CGCtx, v::IRValue)
+    # Reading a poisoned result marks the current operation as a cascade, so its
     # (derived) failure is suppressed in favour of the root cause.
-    ssa.id in ctx.poisoned && (ctx.touched_poison = true)
-    tv = ctx[ssa]
-    tv !== nothing || throw(IRError("SSAValue %$(ssa.id) not found in context"))
+    d = defining_op(ctx.ir, v)
+    d !== nothing && d in ctx.poisoned && (ctx.touched_poison = true)
+    tv = ctx[v]
+    tv !== nothing || throw(IRError("$v not found in context"))
     return tv
 end
-emit_value!(ctx::CGCtx, arg::Argument) = ctx[arg]
-emit_value!(ctx::CGCtx, block_arg::BlockArgument) = ctx[block_arg]
 
 function emit_value!(ctx::CGCtx, val::Integer)
     jltype = typeof(val)
@@ -36,33 +35,29 @@ function emit_value!(ctx::CGCtx, node::QuoteNode)
     emit_value!(ctx, node.value)
 end
 
-function emit_value!(ctx::CGCtx, expr::Expr)
-    # Try to extract constant from Expr (e.g., call to tuple or type assert)
-    if expr.head === :call
-        callee = expr.args[1]
-        # Handle Core.tuple - store component refs and extract constants if all available
-        if callee isa GlobalRef && callee.mod === Core && callee.name === :tuple
-            component_refs = collect(Any, expr.args[2:end])  # [SSAValue(3), SSAValue(4), ...]
+# A literal operand: the object it holds.
+emit_value!(ctx::CGCtx, l::Literal) = emit_value!(ctx, l.value)
 
-            # Emit each component and collect types/constants
-            component_types = Type[]
-            component_constants = Any[]
-            for ref in component_refs
-                tv = emit_value!(ctx, ref)
-                tv === nothing && return nothing
-                push!(component_types, tv.jltype)
-                push!(component_constants, tv.constant === nothing ? nothing : something(tv.constant))
-            end
-
-            jltype = Tuple{component_types...}
-            return tuple_value(jltype, component_refs, component_constants)
-        end
+# A `Core.tuple` call: its components and, where all are known, its constant.
+function emit_tuple!(ctx::CGCtx, component_refs::Vector{Any})
+    component_types = Type[]
+    component_constants = Any[]
+    for ref in component_refs
+        tv = emit_value!(ctx, ref)
+        tv === nothing && return nothing
+        push!(component_types, tv.jltype)
+        push!(component_constants, tv.constant === nothing ? nothing : something(tv.constant))
     end
-    nothing
+    return tuple_value(Tuple{component_types...}, component_refs, component_constants)
 end
 
+# The value of a binding that is constant, or `nothing`.
+global_constant(ref::GlobalRef) =
+    isdefined(ref.mod, ref.name) && isconst(ref.mod, ref.name) ? Some(getglobal(ref.mod, ref.name)) :
+    nothing
+
 function emit_value!(ctx::CGCtx, ref::GlobalRef)
-    val = @something(IRStructurizer.const_value(ctx.sci, ref),
+    val = @something(global_constant(ref),
                      throw(IRError("non-`const` global $ref is not supported in kernel IR " *
                                    "(kernels cannot dynamically read mutable host globals)")))
     T = typeof(val)
@@ -77,16 +72,10 @@ function emit_value!(ctx::CGCtx, ref::GlobalRef)
     ghost_value(T, val)
 end
 
-function emit_value!(ctx::CGCtx, node::PiNode)
-    # PiNode narrows the type. If the narrowed type is Type{T}, extract T
-    if node.typ isa Type{<:Type}
-        return ghost_value(node.typ, node.typ.parameters[1])
-    end
-    # Otherwise emit the underlying value
-    emit_value!(ctx, node.val)
-end
-
 emit_value!(ctx::CGCtx, ::Nothing) = ghost_value(Nothing, nothing)
+
+# A value already emitted (a component of a tuple a subprogram receives)
+emit_value!(ctx::CGCtx, tv::CGVal) = tv
 
 """
     get_constant(ctx, ref) -> Union{Some, Nothing}
@@ -99,15 +88,9 @@ Use `@something get_constant(ctx, ref) throw(...)` to require a constant
 and unwrap in one step.
 """
 function get_constant(ctx::CGCtx, @nospecialize(ref))
+    ref isa Literal && return R.known_constant(ctx.ir, ref)
     # Direct values (not IR references) - return as-is
-    if !(ref isa SSAValue || ref isa Argument ||
-         ref isa Expr || ref isa GlobalRef || ref isa QuoteNode)
-        return Some(ref)
-    end
-    # QuoteNodes are compile-time constants by definition; unwrap directly
-    # rather than via emit_value!, which would emit a dead ConstantOp (or
-    # fail outright for non-Tile types like AssumePredicate).
-    ref isa QuoteNode && return Some(ref.value)
+    (ref isa IRValue || ref isa GlobalRef) || return Some(ref)
     # IR references - extract constant through emit_value!
     tv = emit_value!(ctx, ref)
     tv === nothing && return nothing
@@ -144,9 +127,9 @@ end
 # Types are compile-time only values
 emit_value!(ctx::CGCtx, @nospecialize(val::Type)) = ghost_value(Type{val}, val)
 
-# Undef values (dead-code branches, unexported loop slots) -> zero constant
-function emit_value!(ctx::CGCtx, undef::Undef)
-    T = CC.widenconst(undef.type)
+# An absent input (dead-code branches, unexported loop slots) of type `T`: a zero
+function emit_undef!(ctx::CGCtx, @nospecialize(T))
+    T = CC.widenconst(T)
     (is_ghost_type(T) || is_empty_tile_type(T)) && return ghost_value(T)
     type_id = tile_type_for_julia!(ctx, T)
     elem_type = T <: Tile ? eltype(T) : T

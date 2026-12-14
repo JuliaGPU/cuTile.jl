@@ -1,9 +1,9 @@
-# Debug info emission: converts IRStructurizer SourceLocation stacks to Tile IR debug attrs
+# Debug info emission: converts RegionIR source locations to Tile IR debug attrs
 
 """
     DebugInfoEmitter
 
-Converts Julia source location information (from IRStructurizer's `source_location`)
+Converts Julia source location information (from RegionIR's `source_location`)
 into Tile IR debug attributes (DIFile, DICompileUnit, DISubprogram, DILoc, CallSite).
 """
 struct DebugInfoEmitter
@@ -84,18 +84,17 @@ function make_diloc(emitter::DebugInfoEmitter, loc::SourceLocation;
 end
 
 """
-    resolve_debug_attr!(emitter, sci, ssa_idx) -> DebugAttrId
+    resolve_debug_attr!(emitter, ctx, op) -> DebugAttrId
 
-Resolve the debug attribute for a statement at `ssa_idx`. Returns `DebugAttrId(0)`
+Resolve the debug attribute for operation `op`. Returns `DebugAttrId(0)`
 if no debug info is available.
 
-The inlining stack from `source_location(sci, ssa_idx)` is converted to a chain of
+The inlining stack from `source_location(ctx, op)` is converted to a chain of
 DILoc and CallSite attributes: innermost location wrapped by successive CallSite entries.
 """
-function resolve_debug_attr!(emitter::DebugInfoEmitter, sci::StructuredIRCode,
-                             ssa_idx::Int;
+function resolve_debug_attr!(emitter::DebugInfoEmitter, ctx, op::Op;
                              linkage_name::Union{String, Nothing}=nothing)
-    stack = source_location(sci, ssa_idx)
+    stack = source_location(ctx, op)
     isempty(stack) && return DebugAttrId(0)
 
     # Build from innermost out
@@ -116,43 +115,37 @@ function resolve_debug_attr!(emitter::DebugInfoEmitter, sci::StructuredIRCode,
 end
 
 """
-    first_located_instruction(sci, block) -> Union{Instruction, Nothing}
+    first_located_op(ir) -> Union{Op, Nothing}
 
-Depth-first search for the first instruction in `block` or its nested
-control-flow regions that carries a source location. Returns `nothing` if none do.
+The first operation of `ir`, in program order through nested regions, that carries a
+source location. Returns `nothing` if none do.
 """
-function first_located_instruction(sci::StructuredIRCode, block::Block)
-    for inst in instructions(block)
-        isempty(source_location(sci, inst)) || return inst
-        s = inst[:stmt]
-        if s isa ControlFlowOp
-            for nested in blocks(s)
-                found = first_located_instruction(sci, nested)
-                found === nothing || return found
-            end
-        end
+function first_located_op(ir::R.IR)
+    found = nothing
+    R.walk(ir) do op
+        found === nothing && !isempty(R.source_location(ir, op)) && (found = op)
     end
-    return nothing
+    return found
 end
 
 """
-    make_func_debug_attr(emitter, sci; linkage_name) -> DebugAttrId
+    make_func_debug_attr(emitter, ir; linkage_name) -> DebugAttrId
 
 Create a function-level debug attribute (DILoc scoped to DISubprogram) for a kernel.
 
-The kernel's subprogram is the outermost frame of *any* located instruction —
+The kernel's subprogram is the outermost frame of *any* located operation —
 every body op is inlined into the kernel, so they all share that frame. We scan
-the whole region tree rather than just the entry block: when all the work lives
-inside nested control flow (e.g. everything under an `if`), the entry block holds
+the whole region tree rather than just the entry region: when all the work lives
+inside nested control flow (e.g. everything under an `if`), the entry region holds
 only synthesized control flow with no source location, and an entry-only scan
 would leave the function without a debug scope while its nested ops have one —
 which the Tile IR verifier rejects.
 """
-function make_func_debug_attr(emitter::DebugInfoEmitter, sci::StructuredIRCode;
+function make_func_debug_attr(emitter::DebugInfoEmitter, ir::R.IR;
                               linkage_name::String)
-    inst = first_located_instruction(sci, sci.entry)
-    inst === nothing && return DebugAttrId(0)
-    outer = source_location(sci, inst)[1]
+    op = first_located_op(ir)
+    op === nothing && return DebugAttrId(0)
+    outer = R.source_location(ir, op)[1]
     sp = get_subprogram!(emitter, outer; linkage_name)
     m = outer.method
     m isa MethodInstance && (m = m.def)

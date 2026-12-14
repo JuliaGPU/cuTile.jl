@@ -1,8 +1,7 @@
-# Codegen tests for `cse_pass!`: lightweight value-numbering on the
-# StructuredIRCode. Mirrors LLVM's `EarlyCSE`: a recursive walk over
-# the structured-control-flow tree maintains a per-scope hash table
-# mapping `(func, return_type, operands)` to the canonical SSA, and
-# replaces redundant computations with the canonical predecessor.
+# Codegen tests for common-subexpression elimination (RegionIR's `cse!`
+# over the effect summaries of the `tile` kinds): value numbering on the
+# structured IR, after LLVM's `EarlyCSE`, keyed by an operation's kind,
+# operands and result type, with a table per lexical scope.
 
 @testset "cse — TileView dedup on self-aliasing arg" begin
     # Three loads/stores on the same TileArray collapse to one

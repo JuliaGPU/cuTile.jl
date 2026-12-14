@@ -39,7 +39,7 @@ end
 
 function ParallelTestRunner.execute(::Type{cuTileTestRecord}, mod::Module, f, name,
                                     start_time, custom_args)
-    data = @eval mod begin
+    data = Base.ScopedValues.@with cuTile.R.DEBUG => true @eval mod begin
         GC.gc(true)
         Random.seed!(1)
         if CUDA.functional()
@@ -176,8 +176,9 @@ end
 
 ## internal consistency checks
 
+# Every IR the compiler makes verifies itself after each edit, and the rewrite driver
+# checks it reached a fixpoint (RegionIR's per-IR debug switch, set around each test).
 import cuTile
-cuTile.verify_rewrites[] = true
 
 
 nothing # File is loaded via include; ensure it returns "nothing".

@@ -343,6 +343,173 @@ end
     end
 end
 
+@testset "for loop at the top of its type's range" begin
+    # A Tile IR `for` excludes its bound and increments with wrap-around, so `b + 1` as
+    # the bound of `a:b` ran zero times at `b == typemax`, and a stepped range whose last
+    # element is within a step of `typemax` ran on from `typemin`. Each kernel stores its
+    # trip count and a hash of the induction values carried through the loop.
+    function hash_kernel(out::ct.TileArray{Int32,1}, r)
+        n = Int32(0)
+        h = Int32(0)
+        for i in r
+            n += Int32(1)
+            h = h * Int32(3) + ((i - first(r)) % Int32) + Int32(1)
+        end
+        ct.store(out, 1, fill(n, (16,)))
+        ct.store(out, 2, fill(h, (16,)))
+        return
+    end
+    unit_kernel(out, a, b) = hash_kernel(out, a:b)
+    step3_kernel(out, a, b) = hash_kernel(out, a:oftype(a, 3):b)
+    from1_kernel(out, b) = hash_kernel(out, one(b):b)
+    function while_kernel(out::ct.TileArray{Int32,1}, a::UInt32)
+        n = Int32(0)
+        i = a
+        while i < 0x80000002
+            n += Int32(1)
+            i += 0x00000001
+        end
+        ct.store(out, 1, fill(n, (16,)))
+        return
+    end
+    function cpu_hash(r)
+        n = h = Int32(0)
+        for i in r
+            n += Int32(1)
+            h = h * Int32(3) + ((i - first(r)) % Int32) + Int32(1)
+        end
+        return n, h
+    end
+    for (kernel, args, r) in
+            ((unit_kernel, (Int32(5), Int32(4)), Int32(5):Int32(4)),                         # empty
+             (unit_kernel, (typemax(Int32), typemax(Int32)), typemax(Int32):typemax(Int32)), # singleton
+             (unit_kernel, (Int32(2147483645), typemax(Int32)), Int32(2147483645):typemax(Int32)),
+             (unit_kernel, (typemax(Int64) - 2, typemax(Int64)), typemax(Int64)-2:typemax(Int64)),
+             (unit_kernel, (typemin(Int64), typemin(Int64) + 2), typemin(Int64):typemin(Int64)+2),
+             (unit_kernel, (0x7ffffffe, 0x80000001), 0x7ffffffe:0x80000001),                # sign crossing
+             (unit_kernel, (typemax(UInt64) - 1, typemax(UInt64)), typemax(UInt64)-1:typemax(UInt64)),
+             (step3_kernel, (Int16(32760), Int16(32766)), Int16(32760):Int16(3):Int16(32766)),
+             (step3_kernel, (Int16(32759), Int16(32765)), Int16(32759):Int16(3):Int16(32765)),
+             (step3_kernel, (Int32(2147483641), typemax(Int32)), Int32(2147483641):Int32(3):typemax(Int32)),
+             (step3_kernel, (typemax(Int64) - 6, typemax(Int64)), typemax(Int64)-6:3:typemax(Int64)),
+             (from1_kernel, (Int32(0),), Int32(1):Int32(0)),
+             (from1_kernel, (Int32(4),), Int32(1):Int32(4)),
+             (from1_kernel, (Int64(5),), 1:5))
+        out = CUDA.zeros(Int32, 32)
+        @cuda backend=cuTile kernel(out, args...)
+        n, h = cpu_hash(r)
+        @test Array(out)[[1, 17]] == [n, h]
+    end
+    out = CUDA.zeros(Int32, 16)
+    @cuda backend=cuTile while_kernel(out, 0x7ffffffe)
+    @test Array(out)[1] == 4
+end
+
+@testset "while loop with an inclusive bound" begin
+    # `while k <= n` stays a general loop: at `n == typemax` the source never ends, which
+    # a counted loop would. What it computes, at the boundaries where it ends (the
+    # kernels of codegen/operations.jl and codegen/integration.jl).
+    function guard_store_kernel(a::ct.TileArray{Float32,1}, b::ct.TileArray{Float32,1}, n::Int32)
+        acc = zeros(Float32, (16,))
+        if n >= Int32(1)
+            ct.store(b, 2, acc)
+            k = Int32(1)
+            while k <= n
+                acc = acc + ct.load(a, k, (16,))
+                k += Int32(1)
+            end
+        end
+        ct.store(b, 1, acc)
+        return
+    end
+    function guard_else_kernel(a::ct.TileArray{Float32,1}, b::ct.TileArray{Float32,1}, n::Int32)
+        acc = zeros(Float32, (16,))
+        other = ct.load(a, 1, (16,))
+        if n >= Int32(1)
+            k = Int32(1)
+            while k <= n
+                acc = acc + ct.load(a, k, (16,))
+                k += Int32(1)
+            end
+        else
+            acc = other
+        end
+        ct.store(b, 1, acc)
+        return
+    end
+    # loop-invariant code, some of it unsafe to speculate; `m = 3` keeps every load in
+    # bounds for `n <= 1`
+    function invariant_kernel(a::ct.TileArray{Float32,1}, b::ct.TileArray{Float32,1}, n::Int32, m::Int32)
+        k = Int32(1)
+        while k <= n
+            r = m ÷ Int32(3)
+            c = ct.load(a, m, (16,))
+            q = m ÷ n
+            s = rem(m, n)
+            t = m ÷ Int32(-1)
+            g = ct.gather(a, ct.arange(16) .+ m; check_bounds=false)
+            u = ct.load(a, m, (16,); check_bounds=false)
+            ct.store(b, k, ct.load(a, q + r + s + t, (16,)) .+ c .+ g .+ u)
+            k += Int32(1)
+        end
+        return
+    end
+
+    data = CUDA.rand(Float32, 64)   # 4 tiles of 16
+    data_cpu = Array(data)
+    tiles = reshape(data_cpu, 16, 4)
+    for n in Int32[typemin(Int32), -1, 0, 1, 2, 4]
+        out = CUDA.fill(42f0, 32)
+        @cuda backend=cuTile guard_store_kernel(data, out, n)
+        out_cpu = reshape(Array(out), 16, 2)
+        @test out_cpu[:, 1] ≈ vec(sum(tiles[:, 1:n]; dims=2))
+        @test out_cpu[:, 2] == fill(n >= 1 ? 0f0 : 42f0, 16)
+
+        out = CUDA.fill(42f0, 16)
+        @cuda backend=cuTile guard_else_kernel(data, out, n)
+        @test Array(out) ≈ (n >= 1 ? vec(sum(tiles[:, 1:n]; dims=2)) : tiles[:, 1])
+    end
+    for n in Int32[typemin(Int32), -1, 0, 1]
+        out = CUDA.fill(42f0, 16)
+        @cuda backend=cuTile invariant_kernel(data, out, n, Int32(3))
+        @test Array(out) ≈ (n == 1 ? tiles[:, 1] .+ 2 .* tiles[:, 3] .+ data_cpu[4:19] : fill(42f0, 16))
+    end
+end
+
+@testset "for loop whose index escapes" begin
+    # The loop is a counted one with an empty body: what is left is its last index, or
+    # the initial value for an empty range.
+    function escape_kernel(b::ct.TileArray{Int32,1}, n::Int32)
+        last = Int32(0)
+        for k in Int32(1):n
+            last = k
+        end
+        ct.store(b, 1, fill(last, (16,)))
+        return
+    end
+    for n in Int32[typemin(Int32), -1, 0, 1, 3, typemax(Int32)]
+        out = CUDA.zeros(Int32, 16)
+        @cuda backend=cuTile escape_kernel(out, n)
+        @test Array(out) == fill(max(n, Int32(0)), 16)
+    end
+end
+
+@testset "last element of a StepRange" begin
+    # the `steprange_last` overlay, for an unsigned range whose remainder has its top
+    # bit set, and for empty and signed ranges
+    function range_last_kernel(out::ct.TileArray{T,1}, start::T, step::T, stop::T) where {T}
+        ct.store(out, 1, fill(last(start:step:stop), (16,)))
+        return
+    end
+    for (a, s, b) in ((0x00000001, 0x90000000, 0x80000001), (0x00000001, 0x00000003, 0x0000000b),
+                      (0x00000005, 0x00000002, 0x00000001), (Int32(-7), Int32(3), Int32(4)),
+                      (Int32(4), Int32(-3), Int32(-7)), (Int32(2), Int32(5), Int32(1)))
+        out = CUDA.zeros(typeof(a), 16)
+        @cuda backend=cuTile range_last_kernel(out, a, s, b)
+        @test Array(out) == fill(last(a:s:b), 16)
+    end
+end
+
 @testset "for loop store each iteration" begin
     function for_loop_store_kernel(inp::ct.TileArray{Float32,1},
                                    out::ct.TileArray{Float32,1},
@@ -383,6 +550,39 @@ end
         out = CUDA.zeros(Int32, 4)
         @cuda backend=cuTile blocks=4 overwrite_kernel(out, n)
         @test Array(out) == (n > 0 ? 2 : 1) .* (1:4)
+    end
+end
+
+@testset "values of a loop's last iteration read after it" begin
+    # Julia passes on what the last iteration computed without a value for the
+    # loop to start from: the loop is entered with an undefined carry.
+    function last_values_kernel(out::ct.TileArray{Int32,1})
+        pid = ct.bid(1)
+        y = z = pid
+        for k in Int32(1):Int32(3)
+            y = pid * k
+            z = y + k
+        end
+        out[pid] = y + z
+        return
+    end
+    function last_value_kernel(out::ct.TileArray{Int32,1}, n::Int32)
+        pid = ct.bid(1)
+        y = Int32(-1)
+        for k in Int32(1):n
+            y = pid * k
+        end
+        out[pid] = y
+        return
+    end
+
+    out = CUDA.zeros(Int32, 4)
+    @cuda backend=cuTile blocks=4 last_values_kernel(out)
+    @test Array(out) == [6p + 3 for p in 1:4]
+    for n in Int32.((0, 3))
+        out = CUDA.zeros(Int32, 4)
+        @cuda backend=cuTile blocks=4 last_value_kernel(out, n)
+        @test Array(out) == (n > 0 ? 3 .* (1:4) : fill(-1, 4))
     end
 end
 
@@ -432,4 +632,133 @@ end
     host = Array(a)
     sums = vec(sum(reshape(host[17:80], 16, 4); dims = 2))
     @test Array(b) ≈ host[17:80] .+ repeat(sums, 4)
+end
+
+@testset "RNG state through both halves of a while loop" begin
+    # Two streams advance in the loop's test (an `scf.while`'s before region) and in its
+    # body (the after region); `j`, computed in the test, makes it a `core.loop`
+    # instead. Both counters and the carried value reach the stores.
+    function rng_while(a::ct.TileArray{UInt32,1}, b::ct.TileArray{UInt32,1},
+                       c::ct.TileArray{Int32,1}, n::Int32)
+        pid = ct.bid(1)
+        i = Int32(0)
+        acc = Int32(0)
+        while (ct.Intrinsics.rng_advance(0, 1); ct.Intrinsics.rng_advance(1, 100); i < n)
+            ct.Intrinsics.rng_advance(0, 10)
+            acc += i + i
+            i += Int32(1)
+        end
+        ct.store(a, pid, ct.Intrinsics.rng_counter(0))
+        ct.store(b, pid, ct.Intrinsics.rng_counter(1))
+        ct.store(c, pid, acc)
+        return nothing
+    end
+    function rng_loop(a::ct.TileArray{UInt32,1}, b::ct.TileArray{UInt32,1},
+                      c::ct.TileArray{Int32,1}, n::Int32)
+        pid = ct.bid(1)
+        i = Int32(0)
+        acc = Int32(0)
+        while (ct.Intrinsics.rng_advance(0, 1); ct.Intrinsics.rng_advance(1, 100); j = i + i; i < n)
+            ct.Intrinsics.rng_advance(0, 10)
+            acc += j
+            i += Int32(1)
+        end
+        ct.store(a, pid, ct.Intrinsics.rng_counter(0))
+        ct.store(b, pid, ct.Intrinsics.rng_counter(1))
+        ct.store(c, pid, acc)
+        return nothing
+    end
+
+    # (the shapes the comment above says)
+    TA(T) = ct.TileArray{T, 1, Int32, ct.ArraySpec{1}(16, true)}
+    for (kernel, k) in ((rng_while, ct.R.k"scf.while"), (rng_loop, ct.R.k"core.loop"))
+        ir = first(only(ct.code_structured(kernel, Tuple{TA(UInt32), TA(UInt32), TA(Int32), Int32};
+                                           optimize = false)))
+        kinds = ct.R.Kind[]
+        ct.R.walk(op -> push!(kinds, ct.R.kind(ir, op)), ir)
+        @test k in kinds
+    end
+
+    for kernel in (rng_while, rng_loop), n in Int32[0, 1, 5]
+        a = CUDA.zeros(UInt32, 1)
+        b = CUDA.zeros(UInt32, 1)
+        c = CUDA.zeros(Int32, 1)
+        @cuda backend=cuTile blocks=1 kernel(a, b, c, n)
+        @test Array(a) == [UInt32(11n + 1)]
+        @test Array(b) == [UInt32(100(n + 1))]
+        @test Array(c) == [n * (n - 1)]
+    end
+
+    # and through a counted loop
+    function rng_for(a::ct.TileArray{UInt32,1}, b::ct.TileArray{UInt32,1},
+                     c::ct.TileArray{Int32,1}, n::Int32)
+        pid = ct.bid(1)
+        acc = Int32(0)
+        for i in Int32(1):n
+            ct.Intrinsics.rng_advance(0, 10)
+            ct.Intrinsics.rng_advance(1, 100)
+            acc += i + i
+        end
+        ct.store(a, pid, ct.Intrinsics.rng_counter(0))
+        ct.store(b, pid, ct.Intrinsics.rng_counter(1))
+        ct.store(c, pid, acc)
+        return nothing
+    end
+    for n in Int32[0, 1, 5]
+        a = CUDA.zeros(UInt32, 1)
+        b = CUDA.zeros(UInt32, 1)
+        c = CUDA.zeros(Int32, 1)
+        @cuda backend=cuTile blocks=1 rng_for(a, b, c, n)
+        @test Array(a) == [UInt32(10n)]
+        @test Array(b) == [UInt32(100n)]
+        @test Array(c) == [n * (n + 1)]
+    end
+end
+
+@testset "memory order through loops run zero, one and several times" begin
+    # Each loop reads `a` and writes it back incremented, and copies it to `b` where it
+    # tests whether to go on: every load must see the store of the iteration before, so
+    # the loop carries the tokens that order them, through both halves of a while loop.
+    function tok_for(a::ct.TileArray{Int32,1}, b::ct.TileArray{Int32,1}, n::Int32)
+        for i in Int32(1):n
+            ct.store(b, Int32(1), ct.load(a, Int32(1), (16,)))
+            ct.store(a, Int32(1), ct.load(a, Int32(1), (16,)) .+ Int32(1))
+        end
+        return nothing
+    end
+    function tok_while(a::ct.TileArray{Int32,1}, b::ct.TileArray{Int32,1}, n::Int32)
+        i = Int32(0)
+        while (ct.store(b, Int32(1), ct.load(a, Int32(1), (16,))); i < n)
+            ct.store(a, Int32(1), ct.load(a, Int32(1), (16,)) .+ Int32(1))
+            i += Int32(1)
+        end
+        return nothing
+    end
+    function tok_loop(a::ct.TileArray{Int32,1}, b::ct.TileArray{Int32,1}, n::Int32)
+        i = Int32(0)
+        while (ct.store(b, Int32(1), ct.load(a, Int32(1), (16,))); j = i + i; i < n)
+            ct.store(a, Int32(1), ct.load(a, Int32(1), (16,)) .+ Int32(1))
+            i += Int32(1) + j - j
+        end
+        return nothing
+    end
+
+    TA = ct.TileArray{Int32, 1, Int32, ct.ArraySpec{1}(16, true)}
+    for (kernel, k) in ((tok_for, ct.R.k"scf.for"), (tok_while, ct.R.k"scf.while"),
+                        (tok_loop, ct.R.k"core.loop"))
+        ir = first(only(ct.code_structured(kernel, Tuple{TA, TA, Int32}; optimize = false)))
+        kinds = ct.R.Kind[]
+        ct.R.walk(op -> push!(kinds, ct.R.kind(ir, op)), ir)
+        @test k in kinds
+    end
+
+    for n in Int32[0, 1, 5]
+        for (kernel, b_after) in ((tok_for, n), (tok_while, n + 1), (tok_loop, n + 1))
+            a = CUDA.ones(Int32, 16)
+            b = CUDA.zeros(Int32, 16)
+            @cuda backend=cuTile blocks=1 kernel(a, b, n)
+            @test Array(a) == fill(n + 1, 16)
+            @test Array(b) == fill(b_after, 16)
+        end
+    end
 end

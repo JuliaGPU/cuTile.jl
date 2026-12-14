@@ -98,7 +98,7 @@ function emit_intrinsic!(ctx::CGCtx, ::typeof(Intrinsics.atomic_cas), args)
                                memory_scope=mem_scope)
     end
     # Store result token for TokenResultNode
-    ctx.result_tokens[ctx.current_ssa_idx] = new_token
+    ctx.result_tokens[ctx.current_op] = new_token
 
     julia_shape = ColMajorShape(shape)
     CGVal(old_val, result_tile_type, Tile{elem_type, TupleType(julia_shape)})
@@ -169,7 +169,7 @@ function emit_atomic_rmw!(ctx::CGCtx, args::AbstractVector, mode::AtomicRMWMode.
                                 memory_scope=mem_scope)
     end
     # Store result token for TokenResultNode
-    ctx.result_tokens[ctx.current_ssa_idx] = new_token
+    ctx.result_tokens[ctx.current_op] = new_token
 
     julia_shape = ColMajorShape(shape)
     CGVal(old_val, result_tile_type, Tile{elem_type, TupleType(julia_shape)})
@@ -278,7 +278,7 @@ function emit_atomic_red_view!(ctx::CGCtx, args::AbstractVector,
                                               memory_ordering=MemoryOrderingSemantics.Relaxed,
                                               memory_scope=MemoryScope.Device,
                                               mode=mode, inbounds=fill(!check_bounds, ndim))
-    ctx.result_tokens[ctx.current_ssa_idx] = result_token
+    ctx.result_tokens[ctx.current_op] = result_token
     return nothing
 end
 

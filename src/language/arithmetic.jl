@@ -46,9 +46,6 @@ end
     ifelse(signbit(x) & odd, -magnitude, magnitude)
 end
 
-# integer != (Julia expands to not_int(===) — 2 ops; overlay gives 1 op)
-@overlay Base.:(!=)(x::T, y::T) where {T <: ScalarInt} = Intrinsics.cmpi(x, y, ComparisonPredicate.NotEqual, Signedness.Signed)
-
 # float != with NaN-correct semantics: Julia's `!=` on IEEEFloats lowers via
 # `ne_float` (canonicalized to `cmpf(NotEqual, Unordered)`), but non-IEEEFloat
 # scalars (BFloat16, TFloat32) take detours that can lose `Unordered`. Force

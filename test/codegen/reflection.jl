@@ -40,25 +40,25 @@ end
 @testset "code_structured" begin
     @testset "optimize=false" begin
         @test @filecheck begin
-            @check "StructuredIRCode"
+            @check "IR ^1("
             @check "get_tile_block_id"
             # Core intrinsics survive without optimization
             @check "Base.add_int"
             @check "addf"
-            ct.code_structured(reflect_vadd, TT3; optimize=false)
+            ct.print_structured(stdout, first(only(ct.code_structured(reflect_vadd, TT3; optimize=false))))
         end
     end
 
     @testset "optimize=true" begin
         @test @filecheck begin
-            @check "StructuredIRCode"
+            @check "IR ^1("
             # Token ordering inserts make_token
-            @check "MakeTokenNode"
+            @check "tile.make_token"
             @check "get_tile_block_id"
             @check "addf"
             # Core intrinsics lowered by normalize pass
             @check_not "Base.add_int"
-            ct.code_structured(reflect_vadd, TT3)
+            ct.print_structured(stdout, first(only(ct.code_structured(reflect_vadd, TT3))))
         end
     end
 end
@@ -375,7 +375,7 @@ end
             @check "make_partition_view"
             @check "(16,)"
             @check "Tuple{16}"
-            ct.code_structured(reflect_const_vadd, ConstTT; optimize=false)
+            ct.print_structured(stdout, first(only(ct.code_structured(reflect_const_vadd, ConstTT; optimize=false))))
         end
     end
 end

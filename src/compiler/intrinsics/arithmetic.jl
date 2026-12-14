@@ -35,7 +35,7 @@ function broadcast_match_shapes!(cb, tt, a::CGVal, b::CGVal, c::CGVal)
 end
 
 # The `FPMode` that `resolve_fpmodes!` appended to a floating-point operation.
-fpmode_operand(args) = args[end]::FPMode
+fpmode_operand(args) = (args[end]::Literal).value::FPMode
 
 # Encoder kwargs for an `FPMode`.
 function fpmode_kwargs(mode::FPMode)
@@ -56,7 +56,7 @@ fold_fp(ctx::CGCtx, op, args) =
 function try_const_fold(ctx::CGCtx, op, args)
     vals = Any[]
     for arg in args
-        T = value_type(ctx.current_block, arg)
+        T = R.operand_type(ctx.ir, arg)
         T isa DataType && T <: Tile && !isempty(size(T)) && return nothing
         c = get_constant(ctx, arg)
         c === nothing && return nothing

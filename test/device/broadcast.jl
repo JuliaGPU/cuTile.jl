@@ -301,6 +301,22 @@ end
     end
 end
 
+@testset "signed comparison after a wrapping addition" begin
+    function compare_increment(out::ct.TileArray{Int32,1}, x::Int32, b::Int32, y::Int32)
+        direct = ifelse(x + Int32(1) <= y, Int32(1), Int32(0))
+        nested = ifelse(x + (b + Int32(1)) <= y, Int32(1), Int32(0))
+        ct.store(out, 1, fill(direct, (16,)))
+        ct.store(out, 2, fill(nested, (16,)))
+        return
+    end
+
+    out = CUDA.zeros(Int32, 32)
+    for (x, b) in ((typemax(Int32), Int32(0)), (typemax(Int32) - Int32(1), Int32(1)))
+        @cuda backend=cuTile compare_increment(out, x, b, Int32(0))
+        @test Array(out)[[1, 17]] == [x + Int32(1) <= 0, x + (b + Int32(1)) <= 0]
+    end
+end
+
 @testset "tile vs scalar comparison" begin
     function cmp_scalar_kernel(a::ct.TileArray{Float32,1},
                                out::ct.TileArray{Float32,1})

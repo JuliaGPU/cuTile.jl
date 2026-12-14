@@ -22,6 +22,19 @@ releases](https://github.com/JuliaGPU/cuTile.jl/releases).
   the unchecked forms where the value is known to fit
   ([#415](https://github.com/JuliaGPU/cuTile.jl/pull/415)).
 
+- cuTile now uses [RegionIR](https://github.com/JuliaCompilers/RegionIR.jl)
+  for structured control flow. `code_structured` pairs a `RegionIR.IR` with
+  the return type. Callers working with `StructuredIRCode` should switch to
+  RegionIR's regions, operations and values.
+
+- A loop such as `while k <= n` with an `Int32` counter, increment
+  `k += Int32(1)` and runtime `Int32` bound now stays a general Tile IR
+  `loop`. At `n == typemax(Int32)` the counter wraps and the loop never ends.
+  Previously the loop ran zero times. For a finite range, write
+  `for k in Int32(1):n`. A counted loop can be faster, as in the matmul
+  example. Even an untaken branch containing a general loop can slow a
+  kernel down.
+
 *Minor changes*:
 
 - Launching a kernel costs less host time: a launch with two array arguments
@@ -30,6 +43,17 @@ releases](https://github.com/JuliaGPU/cuTile.jl/releases).
   compiled kernel are now cached; a `TileKernel` obtained from
   `cuTile.cufunction` is therefore rebuilt on every lookup, and two lookups of
   one kernel compare equal by their `fun` rather than with `===`.
+
+*Bug fixes*:
+
+- Counted loops now match Julia at the limits of their integer type.
+  Ranges ending at `typemax(Int32)` and unsigned ranges crossing the sign
+  bit, such as `0x7ffffffe:0x80000001`, could previously run zero times.
+  Avoiding overflow can cost extra work when bounds are known only at
+  runtime. A zero step triggers a device assertion even for equal endpoints.
+
+- Signed comparisons such as `x + Int32(1) <= y` now preserve wrapping
+  arithmetic at `x == typemax(Int32)`.
 
 
 ## v1.2.1 (unreleased)

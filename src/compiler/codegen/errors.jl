@@ -1,7 +1,7 @@
 # Deferred codegen diagnostics
 #
 # Codegen does not abort on the first unsupported construct. Each eager
-# `throw(IRError(...))` is caught at the per-statement boundary (`emit_block!`),
+# `throw(IRError(...))` is caught at the per-operation boundary (`emit_region!`),
 # recorded with the offending statement's kernel-side inlining stack, and
 # replaced by a poison placeholder so emission continues and collects every
 # problem. `report_errors!` raises the aggregate at the end of `emit_kernel!`.
@@ -17,12 +17,12 @@
 """
     record_error!(ctx, msg)
 
-Record a deferred codegen diagnostic for the statement currently being emitted
-(`ctx.current_ssa_idx`), capturing its kernel-side inlining stack. Returns
+Record a deferred codegen diagnostic for the operation currently being emitted
+(`ctx.current_op`), capturing its kernel-side inlining stack. Returns
 `nothing`.
 """
 function record_error!(ctx::CGCtx, msg::AbstractString)
-    stack = source_location(ctx.sci, ctx.current_ssa_idx)
+    stack = source_location(ctx, ctx.current_op)
     push!(ctx.errors, CodegenError(String(msg), stack))
     return nothing
 end
@@ -40,10 +40,10 @@ poison_type!(ctx::CGCtx) = tile_type_for_julia!(ctx, Tile{Int32, Tuple{}})
 """
     poison_value(ctx) -> CGVal
 
-A real (0-D `i32` constant) placeholder value stored for a poisoned SSA result,
-so downstream consumers that read it get a structurally valid `Value` rather
-than crashing on a missing one. The SSA index is separately tracked in
-`ctx.poisoned` so consumers can recognise the read as poison.
+A real (0-D `i32` constant) placeholder value stored for a poisoned result, so
+downstream consumers that read it get a structurally valid `Value` rather than
+crashing on a missing one. The operation is separately tracked in `ctx.poisoned`
+so consumers can recognise the read as poison.
 
 Carries no `constant` (unlike a normal `emit_value!` of a literal): a poison
 result must not masquerade as a compile-time constant, or consumers that read
@@ -109,36 +109,26 @@ function prune_derived_errors!(ctx::CGCtx, range::UnitRange{Int})
 end
 
 """
-    reads_poison(ctx, stmt) -> Bool
+    reads_poison(ctx, op) -> Bool
 
-Statically check whether any operand of `stmt` is a poisoned SSA value. The
-dynamic `touched_poison` flag only catches operands the emitter actually read
-(via `emit_value!`) before failing; emitters that throw early — e.g. rejecting
-a statement on its type before touching arguments — would otherwise report a
-cascade as a fresh root cause.
+Statically check whether any operand of `op` is a result of a poisoned operation. The
+dynamic `touched_poison` flag only catches operands the emitter actually read (via
+`emit_value!`) before failing; emitters that throw early — e.g. rejecting an operation
+on its type before touching arguments — would otherwise report a cascade as a fresh
+root cause. A `tile.token_result` of a poisoned (failed) memory operation, which
+registered no result token, is a cascade too.
 """
-function reads_poison(ctx::CGCtx, @nospecialize(stmt))
-    check(@nospecialize(v)) = v isa SSAValue && v.id in ctx.poisoned
-    if stmt isa Expr
-        return any(check, stmt.args)
-    elseif stmt isa IfOp
-        return check(stmt.condition)
-    elseif stmt isa ForOp
-        return check(stmt.lower) || check(stmt.upper) || check(stmt.step) ||
-               any(check, stmt.init_values)
-    elseif stmt isa Union{WhileOp, LoopOp}
-        return any(check, stmt.init_values)
-    elseif stmt isa PiNode
-        return check(stmt.val)
-    elseif stmt isa TokenResultNode
-        # References its memory op by raw SSA index; a poisoned (failed) memory
-        # op registered no result token, so the extraction failure is a cascade.
-        return stmt.mem_op_ssa in ctx.poisoned
-    elseif stmt isa JoinTokensNode
-        return any(check, stmt.tokens)
-    else
-        return check(stmt)   # alias statements: the stmt IS the operand
+function reads_poison(ctx::CGCtx, op::Op)
+    ir = ctx.ir
+    for o in R.operands(ir, op)
+        if o isa IRValue
+            d = defining_op(ir, o)
+            d !== nothing && d in ctx.poisoned && return true
+        elseif o isa R.Token
+            o.op in ctx.poisoned && return true
+        end
     end
+    return false
 end
 
 """

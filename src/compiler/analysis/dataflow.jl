@@ -1,33 +1,13 @@
-# Generic forward sparse dataflow framework.
-#
-# One reusable driver for monotonic forward analyses over StructuredIRCode.
-# Each concrete analysis subtypes `ForwardAnalysis{T}` and implements a small
-# protocol (`bottom`, `top`, `tmerge`, `transfer`). The driver handles block
-# walking, fixpoint iteration, and the structured-control-flow merges at
-# IfOp / ForOp / WhileOp / LoopOp.
-#
-# Driver shape: per-anchor lattice in a Dict, whole-CFG re-walk until no
-# element changes for a full pass (capped at `max_iters`). Deliberately no
-# worklist: cuTile kernels are small and our lattices are short-height, so
-# the `ops × height` bound already dominates any per-op worklist overhead.
-# Upgrade path if this ever becomes a bottleneck: reuse the rewrite engine's
-# `Worklist` (SSAValue-keyed), generalise the key to `LatticeAnchor`, and
-# add an inverse-of-`transfer_cf!` index for indirect flow through
-# IfOp/ForOp/WhileOp/LoopOp (so a moved `ContinueOp.values[i]` re-enqueues
-# the matching `body.args[i]`, etc.).
-#
-# API shape borrowed from MLIR's `SparseForwardDataFlowAnalysis` (per-Value
-# lattice, queryable result post-convergence) and Julia's `AbstractLattice`
-# (lattice-as-interface, fallthrough composition).
+# Forward dataflow over SSA values. As in MLIR's SparseForwardDataFlowAnalysis,
+# the lattice belongs to each value. RegionIR transfers determine how values
+# meet at control-flow joins. Walk the IR until a full pass changes no facts.
 
 """
     LatticeAnchor
 
-The keys that dataflow results are indexed by: an SSA value defined in some
-block, a block argument, or a kernel parameter reference (`Argument`).
-`BlockArgument` is used for loop-carried values and IfOp outputs.
+An operation result or a region argument, including a kernel argument.
 """
-const LatticeAnchor = Union{SSAValue, BlockArgument, Argument}
+const LatticeAnchor = IRValue
 
 
 #=============================================================================
@@ -37,36 +17,31 @@ const LatticeAnchor = Union{SSAValue, BlockArgument, Argument}
 """
     ForwardAnalysis{T}
 
-Abstract supertype for monotonic forward sparse dataflow analyses whose
-lattice element type is `T`. Concrete analyses subtype this and implement:
+A monotone forward analysis with lattice elements of type `T`. Implement
+the following methods for a concrete analysis `a`.
 
-- `bottom(a)::T`  — the "no info yet" element. Returned for any anchor absent
-  from the result dict; every anchor starts at `bottom` before propagation.
-- `top(a)::T`     — the "maximally loose" element. Returned by the default
-  `init_arg` and used for unknown-op transfer fallback. `tmerge(x, top) == top`.
-- `tmerge(a, x::T, y::T)::T` — least upper bound. Must be monotone and commute.
-- `T` must support `==` — the driver treats a merge whose result is `===` or
-  `==` to the old element as no progress (short-circuits the `dirty` flag).
-- `transfer(a, result, func, ops, block, inst)::T` — lattice element for the
-  result of a resolved call. `result` is the live `DataflowResult` being built
-  (read-only; use `result[op]` to query operand anchors).
+- `bottom(a)::T` is the initial value for every SSA value.
+- `top(a)::T` represents an unknown result. Joining with top gives top.
+- `tmerge(a, x::T, y::T)::T` computes the least upper bound. The driver
+  detects changes using `===` and `==`, so `T` must support equality.
+- `transfer(a, result, func, ops, ir, op)::T` computes the result of a
+  resolved call. Use `result[v]` to read the current facts for an SSA
+  operand `v`. Leave `result` unchanged.
 
-Optional methods, with defaults:
+The driver joins inputs separately for each region argument and each
+result of a region owner. For example, each `if` result receives the
+corresponding value from each arm. A counted loop can return its initial
+values if it skips the body.
 
-- `operand_value(a, result, op)::T` — lattice value for an operand in a
-  transfer-function position. Default routes anchors to `result[anchor]`
-  and returns `top(a)` for anything else. Override to recognise raw
-  literal operands (e.g. an integer literal is its own constant for a
-  constant analysis).
-- `init_arg(a, i, argtype)::T` — seed for kernel parameter `Argument(i)` with
-  inferred type `argtype`. Default returns `top(a)`.
-- `max_iters(a)::Int` — convergence cap. Default 32. The driver errors if the
-  dirty flag is still set after this many outer iterations.
+Override these methods to refine the defaults.
 
-The default control-flow transfer handles `IfOp`, `ForOp`, `WhileOp`, and
-`LoopOp` by recursing into sub-blocks and joining yielded / loop-carried
-values via `tmerge`. Override `transfer_cf` per analysis if a specialized rule
-is needed.
+- `operand_value(a, result, op)::T` looks up SSA values and returns top
+  for other operands. Override it to recognize literals.
+- `init_arg(a, i, argtype)::T` initializes kernel argument `i` to top.
+- `produced_value(a, result, ir, owner)::T` returns top for an argument
+  supplied by the owner itself, such as a loop counter.
+- `max_iters(a)::Int` limits the number of passes to 32 by default.
+  `analyze` throws `NotConverged` if the final pass still changes facts.
 """
 abstract type ForwardAnalysis{T} end
 
@@ -78,9 +53,6 @@ function transfer end
 init_arg(a::ForwardAnalysis{T}, ::Int, @nospecialize(_)) where {T} = top(a)::T
 max_iters(::ForwardAnalysis) = 32
 
-# `operand_value` is defined after `DataflowResult` below (its method
-# signature takes a `DataflowResult`).
-
 
 #=============================================================================
  Result
@@ -89,29 +61,23 @@ max_iters(::ForwardAnalysis) = 32
 """
     DataflowResult{A, T}
 
-Queryable result of a forward analysis `A` with lattice element type `T`.
+Facts computed by analysis `A` for individual SSA values.
 
-Public API:
-- `r[anchor]`        — read lattice value; absent keys collapse to
-  `bottom(analysis)` so the query is total.
-- `r[anchor] = val`  — synthesise a fresh entry (bypasses `tmerge`). Use
-  only for *newly created* SSA values (e.g. a rewriter inserting a
-  broadcast whose constant value is known by construction). Not for
-  updating anchors that the analysis already visited — call the analysis
-  again instead.
-- `has_value(r, key)` — distinguish "known bottom" from "absent".
-- `pairs(r)`         — iterate non-bottom (anchor, value) entries.
-
-`values` is an internal dict backing the above; consumers must go through
-this API rather than poking the field directly.
+- `r[v]` returns the lattice element for `v`, or bottom if absent.
+- `r[v] = x` records a fact without merging. Use this only for new SSA values,
+  such as a broadcast of a known constant inserted during rewriting.
+  Rerun the analysis when changing an existing definition.
+- `has_value(r, v)` distinguishes a stored entry from a missing one.
+- `pairs(r)` iterates over stored entries.
 """
 struct DataflowResult{A <: ForwardAnalysis, T}
     analysis::A
     values::Dict{LatticeAnchor, T}
+    ir::R.IR
 end
 
-DataflowResult(a::ForwardAnalysis{T}) where {T} =
-    DataflowResult{typeof(a), T}(a, Dict{LatticeAnchor, T}())
+DataflowResult(a::ForwardAnalysis{T}, ir::R.IR) where {T} =
+    DataflowResult{typeof(a), T}(a, Dict{LatticeAnchor, T}(), ir)
 
 Base.getindex(r::DataflowResult, @nospecialize(key)) =
     key isa LatticeAnchor ? get(r.values, key, bottom(r.analysis)) : bottom(r.analysis)
@@ -125,49 +91,35 @@ end
 """
     has_value(r, key) -> Bool
 
-True iff `key` has a non-bottom entry in the result. Useful for telling
-"genuinely unknown" from "happens to equal bottom".
+Return whether `r` contains an entry for `key`.
 """
 has_value(r::DataflowResult, @nospecialize(key)) =
     key isa LatticeAnchor && haskey(r.values, key)
 
-"""Iterate (anchor, value) entries — only non-bottom entries are stored."""
+"""Iterate over stored SSA values and their lattice elements."""
 Base.pairs(r::DataflowResult) = pairs(r.values)
 
-"""Iterate the lattice values — only non-bottom entries are stored."""
+"""Iterate over the stored lattice elements."""
 Base.values(r::DataflowResult) = values(r.values)
 
 """
     operand_value(analysis, result, op) -> T
 
-Lattice value for an operand inside a transfer function. Anchors read from
-the result; other operands default to top. Analyses override this to handle
-meaningful literals.
+Read the current fact for an SSA operand. Other operands default to top.
+Override this method to interpret literals.
 """
 operand_value(a::ForwardAnalysis, r::DataflowResult, @nospecialize(op)) =
     op isa LatticeAnchor ? r[op] : top(a)
 
 """
-    constant_operand(block::Block, op) -> value or nothing
+    constant_operand(ir, x) -> value or nothing
 
-Resolve raw, quoted, or inferred singleton constants. Returns `nothing`
-when an anchor is not constant.
+Return the known constant for `x`, or `nothing` if unknown.
 """
-function constant_operand(block::Block, @nospecialize(op))
-    op isa QuoteNode && return op.value
-    if op isa LatticeAnchor
-        T = value_type(block, op)
-        T === nothing && return nothing
-        return CC.singleton_type(T)
-    end
-    return op
-end
+constant_operand(ir::R.IR, @nospecialize(x)) =
+    (c = R.known_constant(ir, x); c === nothing ? nothing : something(c))
 
 function bitinteger_eltype(@nospecialize(T))
-    if T isa GlobalRef
-        isdefined(T.mod, T.name) || return nothing
-        T = getfield(T.mod, T.name)
-    end
     T = CC.widenconst(T)
     T isa DataType || return nothing
     T <: Tile && (T = eltype(T))
@@ -176,134 +128,156 @@ end
 
 bitinteger_width(T::DataType) = T === Bool ? 1 : sizeof(T) * 8
 
-"""
-    lookup_def_call(block::Block, val::SSAValue) -> Union{Tuple, Nothing}
-
-Walk parent blocks searching for the def of an SSAValue, returning the
-resolved `(func, operands)` tuple if it's a call. Returns `nothing` for
-non-call defs or unresolvable values. Used by transfer rules that need
-to peek through a one-step IR chain (e.g. `getfield(getfield(arg, :strides), i)`).
-"""
-function lookup_def_call(block::Block, val::SSAValue)
-    p = block
-    while p isa Block
-        entry = get(p.body, val.id, nothing)
-        if entry !== nothing
-            return resolve_call(p, entry.stmt)
-        end
-        p = p.parent
-    end
-    return nothing
-end
-
-
 #=============================================================================
  Driver
 =============================================================================#
 
-"""
-    analyze(analysis, sci) -> DataflowResult
+"""Raised when an analysis still changes after `max_iters` passes."""
+struct NotConverged <: Exception
+    msg::String
+end
+Base.showerror(io::IO, e::NotConverged) = print(io, e.msg)
 
-Run `analysis` over `sci` to fixpoint. Kernel parameter anchors
-(`Argument(i)`) are seeded from `init_arg(analysis, i, T)`; everything
-else is derived from the IR by the transfer rules.
 """
-function analyze(analysis::A, sci::StructuredIRCode) where {A <: ForwardAnalysis}
-    result = DataflowResult(analysis)
+    analyze(analysis, ir) -> DataflowResult
 
-    for (i, argtype) in enumerate(sci.argtypes)
-        v = init_arg(analysis, i, argtype)
-        if !is_bottom(analysis, v)
-            result[Argument(i)] = v
-        end
+Initialize kernel arguments with `init_arg` and apply transfer functions
+until the analysis reaches a fixed point.
+"""
+function analyze(analysis::A, ir::R.IR) where {A <: ForwardAnalysis}
+    result = DataflowResult(analysis, ir)
+
+    for (i, (v, argtype)) in enumerate(zip(kernel_args(ir), R.julia_info(ir).argtypes))
+        x = init_arg(analysis, i, argtype)
+        is_bottom(analysis, x) || (result[v] = x)
     end
 
-    tracker = ChangeTracker(true, nothing)
+    into = Dict{R.Target, Vector{R.Transfer}}()
+    for tr in R.transfers(ir)
+        push!(get!(Vector{R.Transfer}, into, tr.target), tr)
+    end
+    walk = DataflowWalk(ir, into, ChangeTracker(true, nothing))
     cap = max_iters(analysis)
     for _ in 1:cap
-        tracker.dirty || return result
-        tracker.dirty = false
-        walk!(analysis, result, sci.entry, tracker)
+        walk.tracker.dirty || return result
+        walk.tracker.dirty = false
+        walk!(analysis, result, ROOT, walk)
     end
-    tracker.dirty && error(
+    walk.tracker.dirty && throw(NotConverged(
         "dataflow analysis $(nameof(A)) did not converge in $cap iterations " *
-        "(last changed anchor: $(tracker.last_changed))")
+        "(last changed anchor: $(walk.tracker.last_changed))"))
     return result
+end
+
+# Rotating values through loop carries can take one pass per carry.
+# On timeout, discard partial facts so all queries fall back to unknown.
+function analyze_or_give_up(analysis::A, ir::R.IR) where {A <: ForwardAnalysis}
+    try
+        return analyze(analysis, ir)
+    catch e
+        e isa NotConverged || rethrow()
+        return DataflowResult(analysis, ir)
+    end
 end
 
 """
     ChangeTracker
 
-Mutable iteration state. `dirty` is the outer-loop continuation signal;
-`last_changed` carries the most recent anchor whose lattice value moved
-(`nothing` when no change has been recorded yet this run) and feeds the
-non-convergence diagnostic.
+Track whether a pass changed any facts. Keep the last changed SSA value
+for the diagnostic if the analysis fails to converge.
 """
 mutable struct ChangeTracker
     dirty::Bool
     last_changed::Union{Nothing, LatticeAnchor}
 end
 
-"""Predicate: is `v` the lattice bottom for `analysis`?"""
+"""Return whether `v` is the bottom element of `analysis`."""
 is_bottom(analysis::ForwardAnalysis, @nospecialize(v)) = v === bottom(analysis)
 
 
 #=============================================================================
- Block walk & transfer dispatch
+ Region walk & transfer dispatch
 =============================================================================#
 
-function walk!(analysis::ForwardAnalysis, result::DataflowResult, block::Block, tracker::ChangeTracker)
-    for inst in instructions(block)
-        s = inst[:stmt]
-        if s isa ControlFlowOp
-            transfer_cf!(analysis, result, s, SSAValue(inst.ssa_idx), block, tracker)
-        elseif s isa Expr
-            transfer_call!(analysis, result, block, inst, tracker)
-        elseif s isa PiNode
-            # Type-narrowing assertion on the same runtime value —
-            # pass the operand's lattice element through.
-            record!(analysis, result, SSAValue(inst.ssa_idx),
-                    operand_value(analysis, result, s.val), tracker)
+struct DataflowWalk
+    ir::R.IR
+    into::Dict{R.Target, Vector{R.Transfer}}   # the transfers into each target
+    tracker::ChangeTracker
+end
+
+function walk!(analysis::ForwardAnalysis, result::DataflowResult, r::Region, w::DataflowWalk)
+    ir = w.ir
+    for op in R.ops(ir, r)
+        k = R.kind(ir, op)
+        R.isterminator(k) && continue
+        if R.ownsregions(k)
+            transfer_cf!(analysis, result, op, w)
+        elseif (f = callee(ir, op)) !== nothing
+            record!(analysis, result, R.result(ir, op),
+                    transfer(analysis, result, f, R.operands(ir, op, :args), ir, op), w.tracker)
+        elseif k == k"julia.pi"
+            # A type refinement leaves the runtime value unchanged.
+            record!(analysis, result, R.result(ir, op),
+                    operand_value(analysis, result, R.operand(ir, op, :value)), w.tracker)
         else
-            # Statement kinds no transfer rule models (GlobalRefs, raw
-            # literals, …). Record ⊤ so the SSA never lingers at ⊥:
-            # bottom is the merge identity, and a ⊥ operand at a join
-            # would let the other side's facts survive unrefuted.
-            record!(analysis, result, SSAValue(inst.ssa_idx),
-                    top(analysis), tracker)
+            # Record top for unknown operations. Bottom is the identity of
+            # a join, so leaving a result at bottom would let facts from a
+            # different path survive the merge.
+            for v in R.results(ir, op)
+                record!(analysis, result, v, top(analysis), w.tracker)
+            end
         end
     end
 end
 
-function transfer_call!(analysis::ForwardAnalysis, result::DataflowResult,
-                        block::Block, inst::Instruction, tracker::ChangeTracker)
-    call = resolve_call(block, inst)
-    if call === nothing
-        # Unresolvable callee — same ⊥-lingering hazard as unmodeled
-        # statement kinds above.
-        record!(analysis, result, SSAValue(inst.ssa_idx), top(analysis), tracker)
-        return
+# An owner may produce a value itself or forward an input operand.
+input_value(analysis, result, ir, owner::Op, @nospecialize(u)) =
+    u === nothing ? produced_value(analysis, result, ir, owner) :
+                    operand_value(analysis, result, R.operand(ir, u))
+
+"""
+    produced_value(analysis, result, ir, owner) -> T
+
+Return the fact for an argument produced by `owner`, such as a counted
+loop's induction variable. The default is top.
+"""
+produced_value(a::ForwardAnalysis, ::DataflowResult, ::R.IR, ::Op) = top(a)
+
+"""
+    transfer_cf!(analysis, result, op, walk)
+
+Join incoming values at each region entry, walk the region, then join
+the values that complete `op` into its results.
+"""
+function transfer_cf!(analysis::ForwardAnalysis, result::DataflowResult, op::Op,
+                      w::DataflowWalk)
+    ir = w.ir
+    for r in R.regions(ir, op)
+        record_inputs!(analysis, result, op, R.entry(r), w)
+        walk!(analysis, result, r, w)
     end
-    func, ops = call
-    new_val = transfer(analysis, result, func, ops, block, inst)
-    record!(analysis, result, SSAValue(inst.ssa_idx), new_val, tracker)
+    record_inputs!(analysis, result, op, R.completion(op), w)
+end
+
+function record_inputs!(analysis::ForwardAnalysis, result::DataflowResult, op::Op,
+                        t::R.Target, w::DataflowWalk)
+    for tr in get(w.into, t, R.Transfer[]), (v, u) in R.bindings(w.ir, tr)
+        record!(analysis, result, v, input_value(analysis, result, w.ir, op, u), w.tracker)
+    end
 end
 
 """
     record!(analysis, result, key, new_val, tracker)
 
-Write `new_val` into `result` at `key`. On insert, the new value lands as-is;
-on conflict, it is merged with the existing entry via `tmerge`. On any
-actual change, flags `tracker.dirty` and records `key` as the last-changed
-anchor (feeds the non-convergence diagnostic).
+Join `new_val` with the current fact for `key`. Record any change in
+`tracker` so the driver runs another pass.
 """
 function record!(analysis::ForwardAnalysis{T}, result::DataflowResult,
                  key::LatticeAnchor, new_val::T, tracker::ChangeTracker) where {T}
     if has_value(result, key)
         old = result[key]
         merged = tmerge(analysis, old, new_val)
-        # Identity first: a NaN constant merged with itself is unchanged, but
-        # not `==` to itself.
+        # Identity detects a stable NaN even though `NaN == NaN` is false.
         (merged === old || merged == old) && return
         result[key] = merged
     else
@@ -313,125 +287,4 @@ function record!(analysis::ForwardAnalysis{T}, result::DataflowResult,
     tracker.dirty = true
     tracker.last_changed = key
     return
-end
-
-
-#=============================================================================
- Default structured-control-flow transfer
-=============================================================================#
-
-"""
-    transfer_cf!(analysis, result, op, ssa, block, tracker)
-
-Dispatched per `ControlFlowOp` subtype. Dedicated methods below cover the
-four shapes IRStructurizer currently produces (`IfOp`, `ForOp`, `WhileOp`,
-`LoopOp`). Analyses rarely need to override these — add a method for a
-particular `op` type if a specialized rule is required (e.g., an analysis
-that sharpens based on a branch condition).
-
-The generic fallback below walks every sub-block (so SSAs defined inside
-are still visited) and conservatively records the op's own SSA as `top`.
-It fires for any new `ControlFlowOp` subtype added upstream, keeping the
-framework forward-compatible instead of failing with `MethodError`.
-"""
-function transfer_cf!(analysis::ForwardAnalysis, result::DataflowResult,
-                      op::ControlFlowOp, ssa::SSAValue, ::Block, tracker::ChangeTracker)
-    for sub in blocks(op)
-        walk!(analysis, result, sub, tracker)
-    end
-    record!(analysis, result, ssa, top(analysis), tracker)
-end
-
-# IfOp — a single aggregate lattice element covering all yielded positions
-# from both regions. Our IR uses one SSA per IfOp and downstream access via
-# `getfield`, so a per-position lattice adds complexity without a consumer.
-# Same aggregate model as the existing divisibility analysis.
-function transfer_cf!(analysis::ForwardAnalysis, result::DataflowResult,
-                      op::IfOp, ssa::SSAValue, ::Block, tracker::ChangeTracker)
-    walk!(analysis, result, op.then_region, tracker)
-    walk!(analysis, result, op.else_region, tracker)
-
-    tt = op.then_region.terminator
-    et = op.else_region.terminator
-    if !(tt isa YieldOp && et isa YieldOp) || isempty(tt.values) || isempty(et.values)
-        # Shape we don't model (loop-exiting branch, no yields) — the
-        # IfOp's SSA must still leave ⊥.
-        record!(analysis, result, ssa, top(analysis), tracker)
-        return
-    end
-
-    merged = bottom(analysis)
-    n = min(length(tt.values), length(et.values))
-    for i in 1:n
-        merged = tmerge(analysis, merged, operand_value(analysis, result, tt.values[i]))
-        merged = tmerge(analysis, merged, operand_value(analysis, result, et.values[i]))
-    end
-    record!(analysis, result, ssa, merged, tracker)
-end
-
-# ForOp — body.args receives loop-carried values: join(init_values, ContinueOp
-# yields). The IV lives in `op.iv_arg` (not in `body.args`), so init/continue
-# values line up positionally with `body.args` without skipping slot 1.
-# The IV is seeded to `top` (unknown at compile time). Back-edges are
-# collected via `reachable_terminators` — a ContinueOp may sit behind a
-# nested IfOp branch, not only as the direct body terminator (same
-# scoping rule as the LoopOp handler below).
-function transfer_cf!(analysis::ForwardAnalysis, result::DataflowResult,
-                      op::ForOp, ssa::SSAValue, ::Block, tracker::ChangeTracker)
-    record!(analysis, result, op.iv_arg, top(analysis), tracker)
-    for (arg, v) in zip(op.body.args, op.init_values)
-        record!(analysis, result, arg, operand_value(analysis, result, v), tracker)
-    end
-    walk!(analysis, result, op.body, tracker)
-    for t in reachable_terminators(op.body)
-        t isa ContinueOp || continue
-        for (arg, v) in zip(op.body.args, t.values)
-            record!(analysis, result, arg, operand_value(analysis, result, v), tracker)
-        end
-    end
-    record!(analysis, result, ssa, top(analysis), tracker)
-end
-
-# WhileOp — before.args ← init ⊔ after yields; after.args ← before's ConditionOp args.
-function transfer_cf!(analysis::ForwardAnalysis, result::DataflowResult,
-                      op::WhileOp, ssa::SSAValue, ::Block, tracker::ChangeTracker)
-    for (arg, v) in zip(op.before.args, op.init_values)
-        record!(analysis, result, arg, operand_value(analysis, result, v), tracker)
-    end
-    walk!(analysis, result, op.before, tracker)
-    before_term = op.before.terminator
-    if before_term isa ConditionOp
-        for (arg, v) in zip(op.after.args, before_term.args)
-            record!(analysis, result, arg, operand_value(analysis, result, v), tracker)
-        end
-    end
-    walk!(analysis, result, op.after, tracker)
-    after_term = op.after.terminator
-    if after_term isa YieldOp
-        for (arg, v) in zip(op.before.args, after_term.values)
-            record!(analysis, result, arg, operand_value(analysis, result, v), tracker)
-        end
-    end
-    record!(analysis, result, ssa, top(analysis), tracker)
-end
-
-# LoopOp — body.args ← init ⊔ ContinueOp values ⊔ BreakOp values. ContinueOp /
-# BreakOp can appear directly as `body.terminator` or as the terminator of a
-# nested IfOp branch (transparent); nested LoopOp/ForOp/WhileOp introduce their
-# own scope and their terminators target *themselves*, not this outer LoopOp.
-# `reachable_terminators` encodes that scoping rule.
-function transfer_cf!(analysis::ForwardAnalysis, result::DataflowResult,
-                      op::LoopOp, ssa::SSAValue, ::Block, tracker::ChangeTracker)
-    for (arg, v) in zip(op.body.args, op.init_values)
-        record!(analysis, result, arg, operand_value(analysis, result, v), tracker)
-    end
-    walk!(analysis, result, op.body, tracker)
-    for t in reachable_terminators(op.body)
-        if t isa ContinueOp || t isa BreakOp
-            for (arg, v) in zip(op.body.args, t.values)
-                record!(analysis, result, arg, operand_value(analysis, result, v), tracker)
-            end
-        end
-    end
-    record!(analysis, result, ssa, top(analysis), tracker)
 end

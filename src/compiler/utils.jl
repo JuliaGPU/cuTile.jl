@@ -37,68 +37,12 @@ const AliasSet = Union{Set{Any}, AliasUniverse}
 """
     TokenType
 
-Sentinel type used in StructuredIRCode to mark SSA values and BlockArguments
-that represent memory ordering tokens. Not a runtime type.
+The type of the values that are memory ordering tokens (`tile.make_token`,
+`tile.join_tokens`, `tile.token_result`, and the loop carries that thread them).
+Not a runtime type.
 """
 struct TokenType end
 const TOKEN_TYPE = TokenType()
-
-"""
-    MakeTokenNode
-
-IR statement node: creates the root memory ordering token at kernel entry.
-Inserted by `token_order_pass!`. Emitted as `encode_MakeTokenOp!` during codegen.
-"""
-struct MakeTokenNode end
-
-"""
-    JoinTokensNode
-
-IR statement node: merges multiple token values into one.
-Inserted by `token_order_pass!`. Emitted as `encode_JoinTokensOp!` during codegen.
-"""
-struct JoinTokensNode
-    tokens::Vector{Any}  # SSAValue or BlockArgument references to token values
-end
-
-"""
-    TokenResultNode
-
-IR statement node: represents the result token produced by a memory operation.
-The memory op at `mem_op_ssa` produces both a data value and a token; this node
-extracts the token. Codegen resolves this via `ctx.result_tokens[mem_op_ssa]`.
-"""
-struct TokenResultNode
-    mem_op_ssa::Int  # SSA index of the memory operation that produced this token
-end
-
-"""
-    ThrowNode(message, runtime)
-
-Canonical form for a Julia `throw`. Runtime throws lower to a failing Tile IR
-assertion. An unavoidable top-level throw becomes a compile-time diagnostic.
-The exception object is not retained as an operand, so DCE can remove its
-otherwise-dead construction.
-"""
-struct ThrowNode
-    message::String
-    runtime::Bool
-end
-
-# walk_uses! extensions so that IRStructurizer's uses()/replace_uses! see
-# operands inside cuTile-specific IR nodes.
-IRStructurizer.walk_uses!(f, node::JoinTokensNode) =
-    for i in 1:length(node.tokens); f(IRStructurizer.IndexedUseRef(node.tokens, i)); end
-IRStructurizer.walk_uses!(f, ::TokenResultNode) = nothing
-IRStructurizer.walk_uses!(f, ::MakeTokenNode) = nothing
-IRStructurizer.walk_uses!(f, ::ThrowNode) = nothing
-
-# operands extensions for cuTile-specific IR nodes.
-operands(::Block, s::JoinTokensNode) = s.tokens
-operands(::Block, s::TokenResultNode) = Any[SSAValue(s.mem_op_ssa)]
-operands(::Block, ::MakeTokenNode) = Any[]
-operands(::Block, ::ThrowNode) = Any[]
-
 
 """
     is_token_type(typ) -> Bool
@@ -167,7 +111,7 @@ cannot disagree. Values that are not tiles (tokens, views, tuples, ...) have an 
 
 - `constant`: `Some(x)` for compile-time constants, `nothing` otherwise. Shaped
   tiles use a scalar payload for splats and a Julia-order array for dense values.
-- `tuple`: component refs (`SSAValue`s, `CGVal`s, …) for tuple values used by `cat()` and similar.
+- `tuple`: component refs (`IRValue`s, literals, `CGVal`s) for tuple values used by `cat()` and similar.
 """
 struct CGVal
     v::Union{Value, Vector{Value}, Nothing}  # Single value, multi-value, or nothing
@@ -177,7 +121,7 @@ struct CGVal
     # e.g., (1, [2, 1]) means "argument 1, field 2, sub-field 1"
     arg_ref::Union{Tuple{Int, Vector{Int}}, Nothing}
     constant::Union{Some, Nothing}
-    tuple::Union{Vector{Any}, Nothing}  # For tuples: component refs (SSAValue, etc.)
+    tuple::Union{Vector{Any}, Nothing}  # For tuples: component refs (IRValue, etc.)
 end
 
 # Convenience constructors for concrete values
@@ -269,36 +213,32 @@ Holds all state during Tile IR code generation for a kernel function.
 Maps Julia SSA values to CGVals and manages bytecode emission.
 """
 mutable struct CGCtx
-    # SSA value mapping: original Julia SSA index -> CGVal
-    # Uses global/original indices everywhere (no local renumbering)
-    # Loop/if ops store a CGVal with tuple_values field (extracted by getfield statements)
-    values::Dict{Int, CGVal}
-    args::Dict{Int, CGVal}        # Argument index -> CGVal
-    block_args::Dict{Int, CGVal}  # BlockArgument id -> CGVal (for control flow)
+    # The value of each IR value: results, region arguments, the kernel's arguments
+    values::R.ValueMap{Union{CGVal, Nothing}}
 
     # Destructured argument handling: path-keyed flat values
     # Key: (arg_idx, path) where path is e.g. [1] or [1, 2] (field indices)
     arg_flat_values::Dict{Tuple{Int, Vector{Int}}, Vector{Value}}
-    # 1-indexed by arg_idx, sized `length(sci.argtypes) + 1`. Slots 1..N
-    # mirror Julia args (entry = type for destructured struct args, `nothing`
-    # otherwise). Slot N+1 is reserved for the implicit `KernelState`.
+    # 1-indexed by arg_idx (the position among the kernel's arguments), sized
+    # `length(kernel_args(ir)) + 1`. Slots 1..N mirror Julia args (entry = type
+    # for destructured struct args, `nothing` otherwise). Slot N+1 is reserved
+    # for the implicit `KernelState`.
     arg_types::Vector{Union{Type, Nothing}}
 
     # Bytecode infrastructure
     cb::CodeBuilder
     tt::TypeTable
-    sci::StructuredIRCode
+    ir::R.IR
+    julia::R.JuliaInfo
 
     # Token bytecode type (cached for encoding token operations)
     token_type::Union{TypeId, Nothing}
 
-    # Result tokens from memory ops: mem_op SSA index → bytecode Value
-    # Populated during codegen when emitting memory ops with token args.
-    # Read by TokenResultNode emission.
-    result_tokens::Dict{Int, Value}
+    # The token each memory operation produced, read by `tile.token_result`.
+    result_tokens::Dict{Op, Value}
 
-    # Current SSA index being emitted (set by emit_statement!)
-    current_ssa_idx::Int
+    # The operation being emitted (set by `emit_region!`)
+    current_op::Op
 
     # Type cache: Julia type -> TypeId
     # An `IdDict` doesn't specialize on its keys: a `Dict` would compile methods
@@ -329,17 +269,17 @@ mutable struct CGCtx
     bounds_info::Any
 
     # Per-`Value` `AssumeOp` wrap cache. A consumer that wraps a given
-    # `Value` records the result here, with the block it was emitted in;
-    # later consumers in that block or its descendants reuse it instead
+    # `Value` records the result here, with the region it was emitted in;
+    # later consumers in that region or its descendants reuse it instead
     # of emitting a parallel `AssumeOp` chain. Mirrors cuTile Python's
     # `var_map` dedup in `_passes/propagate_divby.py`. Reset per kernel
     # by `CGCtx`'s constructor.
-    assume_wrapped::Dict{Value, Tuple{Value, Block}}
+    assume_wrapped::Dict{Value, Tuple{Value, Region}}
 
-    # Block currently being emitted. Set by `emit_block!` per region so
+    # Region currently being emitted. Set by `emit_region!` so
     # `tuple_element_source` and other parent-walking queries can start
-    # from the right scope. `nothing` when no block has been entered yet.
-    current_block::Any
+    # from the right scope. `nothing` when no region has been entered yet.
+    current_region::Union{Region, Nothing}
 
     # Set by `record_coverage!` when at least one `:code_coverage_effect` was
     # marked for this kernel. Gates the function-definition-line coverage visit
@@ -348,19 +288,19 @@ mutable struct CGCtx
 
     # Deferred codegen diagnostics. Rather than aborting on the first
     # unsupported construct, codegen catches each `IRError` at the per-
-    # statement boundary (`emit_block!`), records it here with the offending
-    # statement's kernel-side inlining stack, and continues with a poison
+    # operation boundary (`emit_region!`), records it here with the offending
+    # operation's kernel-side inlining stack, and continues with a poison
     # placeholder, so one compile surfaces all problems (cf. GPUCompiler's
     # `InvalidIRError` accumulation). `report_errors!` raises the aggregate.
     errors::Vector{CodegenError}
-    # SSA indices whose emission failed; their results are poison. A consumer
+    # Operations whose emission failed; their results are poison. A consumer
     # that reads a poisoned value sets `touched_poison`, letting the boundary
     # handler drop the cascading (derived) error and keep only the root cause.
-    poisoned::Set{Int}
+    poisoned::Set{Op}
     touched_poison::Bool
 end
 
-function CGCtx(; cb::CodeBuilder, sci::StructuredIRCode,
+function CGCtx(; cb::CodeBuilder, ir::R.IR, julia::R.JuliaInfo,
                  token_type::Union{TypeId, Nothing} = nothing,
                  type_cache::IdDict{Type, TypeId} = IdDict{Type, TypeId}(),
                  sm_arch::VersionNumber,
@@ -369,17 +309,16 @@ function CGCtx(; cb::CodeBuilder, sci::StructuredIRCode,
                  linkage_name::String = "")
     tt = cb.type_table
     CGCtx(
-        Dict{Int, CGVal}(),
-        Dict{Int, CGVal}(),
-        Dict{Int, CGVal}(),
+        R.ValueMap{Union{CGVal, Nothing}}(nothing),
         Dict{Tuple{Int, Vector{Int}}, Vector{Value}}(),
-        Vector{Union{Type, Nothing}}(nothing, length(sci.argtypes) + 1),
+        Vector{Union{Type, Nothing}}(nothing, length(kernel_args(ir)) + 1),
         cb,
         tt,
-        sci,
+        ir,
+        julia,
         token_type,
-        Dict{Int, Value}(),              # result_tokens
-        0,                               # current_ssa_idx
+        Dict{Op, Value}(),               # result_tokens
+        Op(0),                           # current_op
         type_cache,
         sm_arch,
         cache,
@@ -387,11 +326,11 @@ function CGCtx(; cb::CodeBuilder, sci::StructuredIRCode,
         linkage_name,
         nothing,                         # divby_info  — set by run_passes!
         nothing,                         # bounds_info — set by run_passes!
-        Dict{Value, Tuple{Value, Block}}(),  # assume_wrapped
-        nothing,                         # current_block — set by emit_block!
+        Dict{Value, Tuple{Value, Region}}(),  # assume_wrapped
+        nothing,                         # current_region — set by emit_region!
         false,                           # recorded_coverage — set by record_coverage!
         CodegenError[],                  # errors, accumulated by record_error!
-        Set{Int}(),                      # poisoned
+        Set{Op}(),                       # poisoned
         false,                           # touched_poison
     )
 end
@@ -404,30 +343,11 @@ bytecode_version(ctx::CGCtx) = bytecode_version(ctx.tt)
  Value lookup via indexing syntax
 =============================================================================#
 
-function Base.getindex(ctx::CGCtx, ssa::SSAValue)
-    # Simple lookup by original Julia SSA index
-    get(ctx.values, ssa.id, nothing)
-end
+Base.getindex(ctx::CGCtx, v::IRValue) = ctx.values[v]
+Base.setindex!(ctx::CGCtx, tv::CGVal, v::IRValue) = (ctx.values[v] = tv)
 
-function Base.getindex(ctx::CGCtx, arg::Argument)
-    get(ctx.args, arg.n, nothing)
-end
-
-function Base.setindex!(ctx::CGCtx, tv::CGVal, ssa::SSAValue)
-    ctx.values[ssa.id] = tv
-end
-
-function Base.setindex!(ctx::CGCtx, tv::CGVal, arg::Argument)
-    ctx.args[arg.n] = tv
-end
-
-function Base.getindex(ctx::CGCtx, block_arg::BlockArgument)
-    get(ctx.block_args, block_arg.id, nothing)
-end
-
-function Base.setindex!(ctx::CGCtx, tv::CGVal, block_arg::BlockArgument)
-    ctx.block_args[block_arg.id] = tv
-end
+# The kernel argument at position `i` (the function itself is 1).
+kernel_arg(ctx::CGCtx, i::Int) = kernel_args(ctx.ir)[i]
 
 
 #=============================================================================

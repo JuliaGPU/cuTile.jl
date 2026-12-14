@@ -1,361 +1,164 @@
-# RNG passes
+# `assign_rng_streams!` assigns stream 0 to `rng_default()` and a distinct
+# positive integer to each `rng_stream()` call. Scalar replacement exposes
+# the stream ID in each `DeviceRNG` as a literal.
 #
-# Two passes lower the RNG placeholder intrinsics to concrete SSA before
-# codegen. Both short-circuit to a no-op when no RNG intrinsic appears in
-# the IR, so kernels that don't use random numbers pay zero cost.
-#
-#   1. `assign_rng_streams!`  — replaces every `rng_default()` call with
-#      the literal `0` and every `rng_stream()` call with a unique
-#      positive `Int` (1, 2, 3, ...). After this pass every remaining
-#      RNG state intrinsic has an `Int` literal as its stream operand.
-#      The `DeviceRNG` wrapper's `stream::Int` field collapses via SROA.
-#
-#   2. `lower_rng_state!`     — rewrites the four state placeholders:
-#
-#        rng_counter(s)      — uses become s's current counter SSA
-#        rng_advance(s, n)   — emits addi(current_counter(s), n)
-#        rng_seed(s)         — uses become s's current seed SSA
-#        rng_set_seed(s, v)  — updates s's seed to `v` (no arithmetic)
-#
-#      into concrete SSA ops on per-stream `(counter, seed)` state slots.
-#      Default both slots to `UInt32(0)`.
-#
-# Both slots per stream are threaded through structured CFG independently via
-# the high-level `thread_through_loop!` / `thread_through_branches!` helpers
-# in `transform/control_flow.jl`: only `(stream, slot)` pairs actually
-# modified in a body become loop carries / IfOp yields.
-#
-# NO-OP: if no RNG intrinsic appears anywhere in the IR, the pass returns
-# immediately — kernels that don't use random numbers pay zero cost.
+# `lower_rng_state!` replaces reads and writes of each stream's counter
+# and seed with SSA values. A loop carries only the slots its body changes.
+# Likewise an `if` returns only the slots its arms change. Each terminator
+# passes the state at that point to its target.
 
 #=============================================================================
  Call recognition
 =============================================================================#
 
-function matches_rng(stmt, target)
-    stmt isa Expr || return false
-    stmt.head === :call || stmt.head === :invoke || return false
-    f_pos = stmt.head === :invoke ? 2 : 1
-    f_pos <= length(stmt.args) || return false
-    f = stmt.args[f_pos]
-    f === target && return true
-    f isa GlobalRef && isdefined(f.mod, f.name) && getfield(f.mod, f.name) === target && return true
-    return false
+const RNG_READS = (Intrinsics.rng_counter, Intrinsics.rng_seed)
+const RNG_WRITES = (Intrinsics.rng_advance, Intrinsics.rng_set_seed)
+
+is_rng(@nospecialize(f), fs) = any(g -> g === f, fs)
+
+# The first argument is the stream. Writes take a second argument.
+function rng_operand(ir::R.IR, op::Op, n::Int)
+    args = R.operands(ir, op, :args)
+    n <= length(args) || throw(IRError("RNG intrinsic missing operand #$n"))
+    return args[n]
 end
 
-is_rng_counter_call(s)  = matches_rng(s, Intrinsics.rng_counter)
-is_rng_advance_call(s)  = matches_rng(s, Intrinsics.rng_advance)
-is_rng_seed_call(s)     = matches_rng(s, Intrinsics.rng_seed)
-is_rng_set_seed_call(s) = matches_rng(s, Intrinsics.rng_set_seed)
-is_rng_stream_call(s)    = matches_rng(s, Intrinsics.rng_stream)
-is_rng_default_call(s)  = matches_rng(s, Intrinsics.rng_default)
-
-is_rng_read(s)   = is_rng_counter_call(s) || is_rng_seed_call(s)
-is_rng_write(s)  = is_rng_advance_call(s) || is_rng_set_seed_call(s)
-# Stream-creating intrinsics identify streams but don't read/write state.
-# `assign_rng_streams!` rewrites them to Int literals before state threading.
-is_rng_create_call(s) = is_rng_stream_call(s) || is_rng_default_call(s)
-is_rng_call(s)   = is_rng_read(s) || is_rng_write(s) || is_rng_create_call(s)
-
-# First non-callee argument of a :call/:invoke Expr.
-function nth_operand(stmt::Expr, n::Int)
-    start = stmt.head === :invoke ? 3 : 2
-    idx = start + n - 1
-    idx <= length(stmt.args) || throw(IRError("RNG intrinsic missing operand #$n"))
-    return stmt.args[idx]
+# Accept an integer literal or a `julia.value` that holds one.
+function const_int(ir::R.IR, @nospecialize(x))
+    op = defining_op(ir, x)
+    op !== nothing && R.kind(ir, op) == k"julia.value" && (x = R.operand(ir, op, :value))
+    x isa Literal || return nothing
+    c = constant_operand(ir, x)
+    return c isa Integer ? c : nothing
 end
 
-# Stream is always the 1st operand; the write payload (`n` or `s`) is the 2nd.
-stream_operand(stmt::Expr) = nth_operand(stmt, 1)
-payload_operand(stmt::Expr) = nth_operand(stmt, 2)
-
-# Extract a compile-time integer from an operand. Accepts QuoteNode, literal,
-# or SSA reference whose defining instruction is a visible integer literal.
-function extract_const_int(operand, block::Block)
-    if operand isa Integer
-        return operand
-    elseif operand isa QuoteNode && operand.value isa Integer
-        return operand.value
-    elseif operand isa SSAValue
-        entry = get(block.body, operand.id, nothing)
-        entry === nothing && return nothing
-        s = entry.stmt
-        if s isa Integer
-            return s
-        end
-    end
-    return nothing
-end
-
-#=============================================================================
- Stream keying
-=============================================================================#
-
-# Resolve a stream operand to a stable per-kernel key. After
-# `assign_rng_streams!` runs, every stream operand is an `Int` literal
-# (0 for the default stream, ≥1 for allocated streams). Julia's SROA
-# collapses the `DeviceRNG(id).stream` wrapping so the operand is the
-# literal directly; if SROA left a detour, we trace a simple chain.
-function stream_key(operand, block::Block)
-    if operand isa Integer
-        return Int(operand)
-    elseif operand isa QuoteNode && operand.value isa Integer
-        return Int(operand.value)
-    elseif operand isa SSAValue
-        entry = get(block.body, operand.id, nothing)
-        if entry !== nothing
-            s = entry.stmt
-            s isa Integer && return Int(s)
-        end
-    end
-    throw(IRError("RNG stream operand must resolve to an `Int` literal (got $operand)"))
-end
-
-#=============================================================================
- Detection: does a block (or any nested block) modify counter/seed for a
- specific stream?
-=============================================================================#
-
-function block_modifies_slot(block::Block, pred, hkey::Int)
-    for inst in instructions(block)
-        s = inst[:stmt]
-        if pred(s) && stream_key(stream_operand(s::Expr), block) == hkey
-            return true
-        elseif s isa ControlFlowOp
-            for b in blocks(s)
-                block_modifies_slot(b, pred, hkey) && return true
-            end
-        end
-    end
-    return false
-end
-
-sci_uses_rng(sci::StructuredIRCode) = block_uses_rng(sci.entry)
-
-function block_uses_rng(block::Block)
-    for inst in instructions(block)
-        s = inst[:stmt]
-        is_rng_call(s) && return true
-        if s isa ControlFlowOp
-            for b in blocks(s)
-                block_uses_rng(b) && return true
-            end
-        end
-    end
-    return false
-end
-
-# Collect every distinct stream ID that appears in the IR. Call once at
-# pass entry so CFG handling can iterate over all `(stream, slot)` pairs.
-# Only read/write intrinsics carry stream operands — stream-creating intrinsics
-# are the *producers* and are skipped here.
-collect_streams(sci::StructuredIRCode) = collect_streams!(Set{Int}(), sci.entry)
-
-function collect_streams!(keys::Set{Int}, block::Block)
-    for inst in instructions(block)
-        s = inst[:stmt]
-        if is_rng_read(s) || is_rng_write(s)
-            push!(keys, stream_key(stream_operand(s), block))
-        elseif s isa ControlFlowOp
-            for b in blocks(s)
-                collect_streams!(keys, b)
-            end
-        end
-    end
-    return keys
+function stream_key(ir::R.IR, op::Op)
+    x = rng_operand(ir, op, 1)
+    k = const_int(ir, x)
+    k === nothing && throw(IRError("RNG stream operand must resolve to an `Int` literal (got $x)"))
+    return Int(k)
 end
 
 #=============================================================================
  Per-stream state
 =============================================================================#
 
-# Slot values are arbitrary IR operands — `nothing` means "no value yet" (both
-# slots default to UInt32(0) on first read), otherwise whatever flows from a
-# write: literal UInt32, SSAValue, BlockArgument (CFG carry), kernel Argument,
-# etc. Typed `Any` like other IR-handling code.
-mutable struct RngState
-    counter::Any
-    seed::Any
+# Each stream has a `:counter` and a `:seed`.
+const RngSlot = Tuple{Int, Symbol}
+# An uninitialized slot reads as `UInt32(0)`.
+const RngStateMap = Dict{RngSlot, Any}
+
+slot_value(map::RngStateMap, slot::RngSlot) = something(map[slot], Literal(UInt32(0)))
+
+# The write intrinsic that changes a slot.
+slot_writer(slot::RngSlot) = slot[2] === :counter ? Intrinsics.rng_advance : Intrinsics.rng_set_seed
+
+# Whether region `r` (or a region nested in it) writes `slot`.
+function modifies(ir::R.IR, r::Region, slot::RngSlot)
+    found = false
+    R.walk(ir, r) do op
+        found || (found = callee(ir, op) === slot_writer(slot) && stream_key(ir, op) == slot[1])
+    end
+    return found
 end
 
-RngState() = RngState(nothing, nothing)
+const SLOT_TYPE = Tile{UInt32, Tuple{}}
 
-const RngStateMap = Dict{Int, RngState}
-
-# Ensure the map has an entry for `hkey`, returning it.
-state_for(map::RngStateMap, hkey::Int) = get!(RngState, map, hkey)
-
-current_counter(map::RngStateMap, hkey::Int) = begin
-    v = state_for(map, hkey).counter
-    v === nothing ? UInt32(0) : v
+struct RngLowering
+    ir::R.IR
+    slots::Vector{RngSlot}      # every slot, in the order carries and results are added
+    # Each transfer reads its source terminator's final state.
+    at_exit::Dict{Op, RngStateMap}
 end
-current_seed(map::RngStateMap, hkey::Int) = begin
-    v = state_for(map, hkey).seed
-    v === nothing ? UInt32(0) : v
-end
-
-# Copy the current map — used when forking scopes for CFG body processing
-# so inner mutations don't leak until we explicitly merge them back via
-# loop carries / IfOp yields.
-copystate_for(map::RngStateMap) = RngStateMap(k => RngState(v.counter, v.seed) for (k, v) in map)
 
 #=============================================================================
  Statement-level rewrites
 =============================================================================#
 
-function process_rng_counter!(block::Block, inst::Instruction, map::RngStateMap)
-    hkey = stream_key(stream_operand(inst[:stmt]), block)
-    replace_uses!(block, ssavalue(inst), current_counter(map, hkey))
-    delete!(block, inst)
-end
-
-function process_rng_seed!(block::Block, inst::Instruction, map::RngStateMap)
-    hkey = stream_key(stream_operand(inst[:stmt]), block)
-    replace_uses!(block, ssavalue(inst), current_seed(map, hkey))
-    delete!(block, inst)
-end
-
-function process_rng_advance!(block::Block, inst::Instruction, map::RngStateMap)
-    s = inst[:stmt]::Expr
-    hkey = stream_key(stream_operand(s), block)
-    n_operand = payload_operand(s)
-    n = extract_const_int(n_operand, block)
-    current = current_counter(map, hkey)
-    rhs = n isa Integer ? UInt32(n) : n_operand
-    new_stmt = Expr(:call, Intrinsics.addi, current, rhs)
-    new_inst = insert_before!(block, inst, new_stmt, Tile{UInt32, Tuple{}})
-    state_for(map, hkey).counter = SSAValue(new_inst.ssa_idx)
-    delete!(block, inst)
-end
-
-function process_rng_set_seed!(block::Block, inst::Instruction, map::RngStateMap)
-    s = inst[:stmt]::Expr
-    hkey = stream_key(stream_operand(s), block)
-    operand = payload_operand(s)
-    n = extract_const_int(operand, block)
-    state_for(map, hkey).seed = n isa Integer ? UInt32(n) : operand
-    delete!(block, inst)
+function lower_rng_call!(L::RngLowering, op::Op, @nospecialize(f), map::RngStateMap)
+    ir = L.ir
+    hkey = stream_key(ir, op)
+    if f === Intrinsics.rng_counter || f === Intrinsics.rng_seed
+        slot = (hkey, f === Intrinsics.rng_counter ? :counter : :seed)
+        R.replace!(ir, op => (slot_value(map, slot),))
+        return
+    elseif f === Intrinsics.rng_advance
+        n_operand = rng_operand(ir, op, 2)
+        n = const_int(ir, n_operand)
+        rhs = n isa Integer ? Literal(UInt32(n)) : n_operand
+        add = insert_call!(ir, R.before(op), Intrinsics.addi,
+                           slot_value(map, (hkey, :counter)), rhs; type = SLOT_TYPE)
+        map[(hkey, :counter)] = result(ir, add)
+    else
+        operand = rng_operand(ir, op, 2)
+        n = const_int(ir, operand)
+        map[(hkey, :seed)] = n isa Integer ? Literal(UInt32(n)) : operand
+    end
+    R.erase!(ir, op)
 end
 
 #=============================================================================
- Block traversal
+ Region traversal
 =============================================================================#
 
-function transform_block!(block::Block, map::RngStateMap)
-    snapshot = collect(instructions(block))
-    for inst in snapshot
-        s = inst[:stmt]
-        if s isa ControlFlowOp
-            transform_cf!(block, inst, s, map)
-        elseif is_rng_counter_call(s)
-            process_rng_counter!(block, inst, map)
-        elseif is_rng_advance_call(s)
-            process_rng_advance!(block, inst, map)
-        elseif is_rng_seed_call(s)
-            process_rng_seed!(block, inst, map)
-        elseif is_rng_set_seed_call(s)
-            process_rng_set_seed!(block, inst, map)
+function lower_region!(L::RngLowering, r::Region, map::RngStateMap)
+    ir = L.ir
+    for op in collect(R.ops(ir, r))
+        k = R.kind(ir, op)
+        if R.isterminator(k)
+            L.at_exit[op] = copy(map)
+        elseif k == k"scf.for" || k == k"core.loop" || k == k"scf.while" || k == k"core.if"
+            lower_control_flow!(L, op, map)
+        elseif R.ownsregions(k)
+            foreach(sub -> lower_region!(L, sub, copy(map)), R.regions(ir, op))
+        else
+            f = callee(ir, op)
+            is_rng(f, (RNG_READS..., RNG_WRITES...)) && lower_rng_call!(L, op, f, map)
         end
     end
 end
 
-#=============================================================================
- Control flow — per-stream × per-slot carry handling
-=============================================================================#
-
-struct SlotHandle
-    hkey::Int
-    which::Symbol                       # :counter or :seed
-    pred::Function                      # which write-intrinsic mutates this slot
-end
-
-slot_get(map::RngStateMap, sh::SlotHandle) = getfield(state_for(map, sh.hkey), sh.which)
-slot_set!(map::RngStateMap, sh::SlotHandle, val) =
-    (setfield!(state_for(map, sh.hkey), sh.which, val); nothing)
-slot_needs(sh::SlotHandle, block::Block) = block_modifies_slot(block, sh.pred, sh.hkey)
-
-# Enumerate all slots across every stream seen at the top level.
-function all_slots(streams)
-    slots = SlotHandle[]
-    for h in streams
-        push!(slots, SlotHandle(h, :counter, is_rng_advance_call))
-        push!(slots, SlotHandle(h, :seed,    is_rng_set_seed_call))
-    end
-    return slots
-end
-
-# Ensure a slot has a concrete SSA value available at `inst`'s insertion
-# point, lifting `nothing`/literal to SSA via an identity `addi` if needed.
-function materialize_slot!(parent_block::Block, inst::Instruction,
-                            map::RngStateMap, sh::SlotHandle)
-    cur = slot_get(map, sh)
-    cur isa SSAValue && return cur
-    cur isa IRStructurizer.BlockArgument && return cur
-    cur === nothing && (cur = UInt32(0))
-    lit = cur::UInt32
-    lift_stmt = Expr(:call, Intrinsics.addi, lit, UInt32(0))
-    new_inst = insert_before!(parent_block, inst, lift_stmt, Tile{UInt32, Tuple{}})
-    v = SSAValue(new_inst.ssa_idx)
-    slot_set!(map, sh, v)
+# Add zero to turn a literal into an SSA value before the loop.
+function materialize_slot!(ir::R.IR, op::Op, map::RngStateMap, slot::RngSlot)
+    cur = map[slot]
+    cur isa IRValue && return cur
+    lit = something(cur, Literal(UInt32(0)))::Literal
+    v = result(ir, insert_call!(ir, R.before(op), Intrinsics.addi, lit, Literal(UInt32(0));
+                                type = SLOT_TYPE))
+    map[slot] = v
     return v
 end
 
-const SLOT_TYPE = Tile{UInt32, Tuple{}}
-
-function transform_cf!(parent_block::Block, inst::Instruction,
-                       op::Union{ForOp, LoopOp, WhileOp}, map::RngStateMap)
-    regions = op isa WhileOp ? (op.before, op.after) : (op.body,)
-    active = filter(sh -> any(r -> slot_needs(sh, r), regions),
-                    all_slots(keys(map)))
+function lower_control_flow!(L::RngLowering, op::Op, map::RngStateMap)
+    ir = L.ir
+    k = R.kind(ir, op)
+    regions = collect(R.regions(ir, op))
+    active = filter(slot -> any(r -> modifies(ir, r, slot), regions), L.slots)
     if isempty(active)
-        for r in regions
-            transform_block!(r, copystate_for(map))
+        foreach(r -> lower_region!(L, r, copy(map)), regions)
+        return
+    end
+    if k == k"core.if"
+        foreach(r -> lower_region!(L, r, copy(map)), regions)
+        for slot in active
+            map[slot] = R.add_input!(ir, R.completion(op), SLOT_TYPE;
+                value = src -> slot_value(L.at_exit[R.source_op(src)], slot))
         end
         return
     end
-    inits = [materialize_slot!(parent_block, inst, map, sh) for sh in active]
-    extracted = thread_through_loop!(parent_block, inst, op, inits, SLOT_TYPE,
-        (region, region_args) -> begin
-            region_map = copystate_for(map)
-            for (sh, ra) in zip(active, region_args)
-                slot_set!(region_map, sh, ra)
+    inits = Any[materialize_slot!(ir, op, map, slot) for slot in active]
+    results = R.add_loop_state!(ir, op, SLOT_TYPE, inits) do rs, args
+        for (r, vals) in zip(rs, args)
+            inner = copy(map)
+            for (slot, v) in zip(active, vals)
+                inner[slot] = v
             end
-            transform_block!(region, region_map)
-            return [slot_get(region_map, sh) for sh in active]
-        end)
-    for (sh, val) in zip(active, extracted)
-        slot_set!(map, sh, val)
+            lower_region!(L, r, inner)
+        end
+        term -> Any[slot_value(L.at_exit[term], slot) for slot in active]
     end
-end
-
-function transform_cf!(parent_block::Block, inst::Instruction,
-                       op::IfOp, map::RngStateMap)
-    active = filter(sh -> slot_needs(sh, op.then_region) || slot_needs(sh, op.else_region),
-                    all_slots(keys(map)))
-    if isempty(active)
-        transform_block!(op.then_region, copystate_for(map))
-        transform_block!(op.else_region, copystate_for(map))
-        return
-    end
-    # Each arm starts from the parent's current state and yields its final
-    # per-slot value. `nothing` slots (never written in this arm) lift to
-    # `UInt32(0)` to keep yields type-stable.
-    extracted = thread_through_branches!(parent_block, inst, op, SLOT_TYPE,
-        region -> begin
-            region_map = copystate_for(map)
-            transform_block!(region, region_map)
-            return [(v = slot_get(region_map, sh); v === nothing ? UInt32(0) : v)
-                    for sh in active]
-        end)
-    for (sh, val) in zip(active, extracted)
-        slot_set!(map, sh, val)
-    end
-end
-
-function transform_cf!(parent_block::Block, inst::Instruction,
-                       op::ControlFlowOp, map::RngStateMap)
-    for b in blocks(op)
-        transform_block!(b, copystate_for(map))
+    for (slot, res) in zip(active, results)
+        map[slot] = res
     end
 end
 
@@ -364,82 +167,53 @@ end
 =============================================================================#
 
 """
-    assign_rng_streams!(sci::StructuredIRCode)
+    assign_rng_streams!(ir)
 
-Walk the IR and rewrite every `Intrinsics.rng_default()` call to the
-literal `0` and every `Intrinsics.rng_stream()` call to a unique positive
-`Int` (1, 2, 3, ...). After this pass, every RNG state intrinsic
-(`rng_counter`/`rng_advance`/`rng_seed`/`rng_set_seed`) has an `Int`
-literal as its stream operand — which `lower_rng_state!` reads directly.
-
-Runs before `lower_rng_state!`. No-op when no RNG intrinsics appear.
+Replace `Intrinsics.rng_default()` with the literal `0`. Number calls to
+`Intrinsics.rng_stream()` in program order starting at `1`. Run this pass
+before `lower_rng_state!`.
 """
-function assign_rng_streams!(sci::StructuredIRCode)
-    sci_uses_rng(sci) || return nothing
-    assign_rng_streams!(sci.entry, Ref(1))
+function assign_rng_streams!(ir::R.IR)
+    next_id = 1
+    R.walk(ir) do op
+        f = callee(ir, op)
+        if f === Intrinsics.rng_stream
+            R.replace!(ir, op => (Literal(next_id),))
+            next_id += 1
+        elseif f === Intrinsics.rng_default
+            R.replace!(ir, op => (Literal(0),))
+        end
+    end
     return nothing
 end
 
-function assign_rng_streams!(block::Block, next_id::Ref{Int})
-    snapshot = collect(instructions(block))
-    for inst in snapshot
-        s = inst[:stmt]
-        if s isa ControlFlowOp
-            for b in blocks(s)
-                assign_rng_streams!(b, next_id)
-            end
-        elseif is_rng_stream_call(s)
-            id = next_id[]
-            next_id[] += 1
-            replace_uses!(block, ssavalue(inst), id)
-            delete!(block, inst)
-        elseif is_rng_default_call(s)
-            replace_uses!(block, ssavalue(inst), 0)
-            delete!(block, inst)
-        end
-    end
-end
-
 """
-    lower_rng_state!(sci::StructuredIRCode)
+    lower_rng_state!(ir)
 
-Rewrite every RNG placeholder intrinsic (`rng_counter`, `rng_advance`,
-`rng_seed`, `rng_set_seed`) into concrete SSA operations on per-stream
-`(counter, seed)` state slots. Handles are integer IDs assigned by
-`assign_rng_streams!` — every stream operand is an `Int` literal at
-this point, so the pass reads it directly.
-
-Zero-cost no-op when the IR contains no RNG intrinsic calls.
+Replace counter and seed intrinsics with SSA operations for each stream ID
+assigned by `assign_rng_streams!`. Leave kernels without RNG calls unchanged.
 """
-function lower_rng_state!(sci::StructuredIRCode)
-    sci_uses_rng(sci) || return nothing
-    # Seed the state map so CFG handling iterates over every stream that
-    # appears anywhere in the IR, not only those that were written before
-    # the first enclosing loop/if was visited.
-    map = RngStateMap()
-    for hkey in collect_streams(sci)
-        map[hkey] = RngState()
+function lower_rng_state!(ir::R.IR)
+    # Include streams first written inside a branch or loop.
+    streams = Set{Int}()
+    R.walk(ir) do op
+        is_rng(callee(ir, op), (RNG_READS..., RNG_WRITES...)) && push!(streams, stream_key(ir, op))
     end
-    # Seed every stream's initial seed slot from `KernelState.seed` so that two
-    # launches of the same kernel produce different output even for non-default
-    # `DeviceRNG()` streams. The stream-ID mix in `rng_key` (language/random.jl)
-    # provides cross-stream divergence within a single launch; the host seed
-    # provides cross-launch divergence across all streams. In-kernel
-    # `Random.seed!` still overwrites a stream's seed slot. Counter stays at
-    # the default `UInt32(0)`.
-    if !isempty(map)
-        entry = sci.entry
-        anchor = first(instructions(entry))
-        T = Tile{UInt32, Tuple{}}
-        ks_inst = insert_before!(entry, anchor,
-                                 Expr(:call, Intrinsics.kernel_state), KernelState)
-        seed_inst = insert_before!(entry, anchor,
-            Expr(:call, Core.getfield, SSAValue(ks_inst.ssa_idx), QuoteNode(:seed)), T)
-        seed_ssa = SSAValue(seed_inst.ssa_idx)
-        for st in values(map)
-            st.seed = seed_ssa
-        end
+    isempty(streams) && return nothing
+    slots = RngSlot[(h, which) for h in streams for which in (:counter, :seed)]
+    map = RngStateMap(slot => nothing for slot in slots)
+    # Start each counter at zero and use the host seed for every stream,
+    # including non-default ones. The host seed varies between launches.
+    # Within a launch, `rng_key` mixes in the stream ID and `Random.seed!`
+    # can overwrite the seed of an individual stream.
+    ks = insert_call!(ir, R.at_start(ROOT), Intrinsics.kernel_state; type = KernelState)
+    seed = insert_call!(ir, R.after(ks), getfield, result(ir, ks), Literal(QuoteNode(:seed));
+                        type = SLOT_TYPE)
+    for slot in keys(map)
+        slot[2] === :seed && (map[slot] = result(ir, seed))
     end
-    transform_block!(sci.entry, map)
+    R.batch!(ir) do
+        lower_region!(RngLowering(ir, slots, Dict{Op, RngStateMap}()), ROOT, map)
+    end
     return nothing
 end

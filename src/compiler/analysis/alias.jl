@@ -1,6 +1,6 @@
 # Alias Analysis Pass
 #
-# Forward dataflow over StructuredIRCode that determines which SSA values may
+# Forward dataflow over the structured IR that determines which values may
 # point into the same allocation. Each array argument, and each array inside a
 # tuple or struct argument (`FieldRoot`), starts in its own alias set; the
 # analysis propagates those sets through getfield, pointer arithmetic, view
@@ -108,16 +108,16 @@ function init_arg(a::AliasAnalysis, i::Int, @nospecialize(argtype))
 end
 
 function transfer(a::AliasAnalysis, r::DataflowResult, @nospecialize(func),
-                  ops, block::Block, ::Any)
+                  ops, ir::R.IR, ::Op)
     # getfield: a TileArray's `ptr` keeps the array's tag; a field of a tuple
     # or struct that holds arrays gets a tag of its own. Anything else,
     # including a raw pointer field, is UNIVERSE.
     if func === getfield && length(ops) >= 2
         parent = operand_value(a, r, ops[1])
         parent isa Set || return ALIAS_UNIVERSE
-        field = ops[2] isa QuoteNode ? ops[2].value : ops[2]
-        T = value_type(block, ops[1])
-        if T === nothing || T <: TileArray
+        field = constant_operand(ir, ops[2])
+        T = R.type(ir, ops[1])          # (an operand with an alias set is a value)
+        if T <: TileArray
             return field === :ptr ? parent : ALIAS_UNIVERSE
         end
         i = field_index(T, field)
@@ -231,14 +231,16 @@ implementation detail.
 const AliasInfo = DataflowResult{AliasAnalysis, AliasElement}
 
 """
-    analyze_aliases(sci::StructuredIRCode; alias_groups=()) -> AliasInfo
+    analyze_aliases(ir; alias_groups=()) -> AliasInfo
 
-Run forward alias analysis on `sci`. Arrays listed together in `alias_groups`
-share an alias set.
+Run forward alias analysis on `ir`. Arrays listed together in `alias_groups`
+share an alias set. If the analysis does not settle within its pass limit
+(a loop that passes many arrays around among its carries), it knows nothing,
+and everything may alias anything.
 """
-Base.@nospecializeinfer analyze_aliases(sci::StructuredIRCode;
+Base.@nospecializeinfer analyze_aliases(ir::R.IR;
                                         @nospecialize(alias_groups::AliasGroups=())) =
-    analyze(AliasAnalysis(alias_groups), sci)::AliasInfo
+    analyze_or_give_up(AliasAnalysis(alias_groups), ir)::AliasInfo
 
 """
     alias_class(info::AliasInfo, op) -> AliasSet
@@ -248,7 +250,10 @@ non-anchor operands like literals) collapse to `ALIAS_UNIVERSE` — the
 "may alias anything" default policy is encoded here, once.
 """
 function alias_class(info::AliasInfo, @nospecialize(op))
-    op isa SSAValue || op isa Argument || return ALIAS_UNIVERSE
+    # results and the kernel's arguments; the other region arguments merge too much
+    op isa IRValue || return ALIAS_UNIVERSE
+    d = R.def(info.ir, op)
+    d isa ArgumentOf && d.region != ROOT && return ALIAS_UNIVERSE
     return something(info[op], ALIAS_UNIVERSE)
 end
 

@@ -1,21 +1,17 @@
 # Julia throw lowering
 
 """Return `Some(x)` when `x` can be reconstructed without runtime values."""
-function throw_constant(sci::StructuredIRCode, def_index, @nospecialize(x))
-    if x isa QuoteNode
-        return Some(x.value)
-    elseif x isa GlobalRef
-        return IRStructurizer.const_value(sci, x)
-    elseif x isa SSAValue
-        inst = def(def_index, x)
-        inst === nothing && return nothing
-        call = resolve_call(inst.block, inst[:stmt])
-        call === nothing && return nothing
-        func, args = call
+function throw_constant(ir::R.IR, @nospecialize(x))
+    if x isa IRValue
+        op = defining_op(ir, x)
+        op === nothing && return nothing
+        func = callee(ir, op)
+        func === nothing && return nothing
+        args = R.operands(ir, op, :args)
         if func === Core.tuple
             vals = Any[]
             for arg in args
-                val = throw_constant(sci, def_index, arg)
+                val = throw_constant(ir, arg)
                 val === nothing && return nothing
                 push!(vals, something(val))
             end
@@ -23,63 +19,53 @@ function throw_constant(sci::StructuredIRCode, def_index, @nospecialize(x))
         elseif func === Intrinsics.format_string
             vals = Any[]
             for arg in args
-                val = throw_constant(sci, def_index, arg)
+                val = throw_constant(ir, arg)
                 val === nothing && return nothing
                 push!(vals, something(val))
             end
             return Some(string(vals...))
         end
         return nothing
-    elseif x isa Union{Argument, BlockArgument, Expr}
-        return nothing
     else
-        return Some(x)
+        return R.known_constant(ir, x)
     end
 end
 
-function thrown_type(block::Block, @nospecialize(exception))
-    if exception isa QuoteNode
-        return typeof(exception.value)
-    elseif !(exception isa Union{SSAValue, Argument, BlockArgument, Expr, GlobalRef})
-        return typeof(exception)
-    end
-    T = value_type(block, exception)
-    T === nothing && return Exception
-    return CC.widenconst(T)
+function thrown_type(ir::R.IR, @nospecialize(exception))
+    exception isa IRValue && return CC.widenconst(R.type(ir, exception))
+    T = R.operand_type(ir, exception)
+    return T === Any ? Exception : T
 end
 
 """
 Best-effort reconstruction of an exception from its optimized constructor.
 Only constructors Julia marked removable are evaluated at compile time.
 """
-function thrown_exception(sci::StructuredIRCode, def_index, block::Block,
-                          @nospecialize(exception))
-    direct = throw_constant(sci, def_index, exception)
+function thrown_exception(ir::R.IR, @nospecialize(exception))
+    direct = throw_constant(ir, exception)
     direct !== nothing && something(direct) isa Exception && return something(direct)
-    exception isa SSAValue || return nothing
+    exception isa IRValue || return nothing
 
-    inst = def(def_index, exception)
-    inst === nothing && return nothing
-    flag = inst[:flag]
-    (flag & CC.IR_FLAGS_REMOVABLE) == CC.IR_FLAGS_REMOVABLE || return nothing
+    op = defining_op(ir, exception)
+    op === nothing && return nothing
+    (R.flags(ir, op) & CC.IR_FLAGS_REMOVABLE) == CC.IR_FLAGS_REMOVABLE || return nothing
 
-    stmt = inst[:stmt]
-    T = thrown_type(block, exception)
+    T = thrown_type(ir, exception)
     T isa Type && T <: Exception || return nothing
 
-    args = if stmt isa Expr && stmt.head === :new
-        stmt.args[2:end]
+    args = if R.kind(ir, op) == k"julia.new"
+        R.operands(ir, op, :args)
     else
-        call = resolve_call(inst.block, stmt)
-        call === nothing && return nothing
-        func, call_args = call
+        func = callee(ir, op)
+        func === nothing && return nothing
+        call_args = R.operands(ir, op, :args)
         func === T || return nothing
         call_args
     end
 
     vals = Any[]
     for arg in args
-        val = throw_constant(sci, def_index, arg)
+        val = throw_constant(ir, arg)
         val === nothing && return nothing
         push!(vals, something(val))
     end
@@ -90,47 +76,42 @@ function thrown_exception(sci::StructuredIRCode, def_index, block::Block,
     end
 end
 
-function exception_message(sci::StructuredIRCode, def_index, block::Block,
-                           @nospecialize(exception))
-    if thrown_type(block, exception) === MethodError && exception isa SSAValue
-        inst = def(def_index, exception)
-        if inst !== nothing
-            stmt = inst[:stmt]
-            args = if stmt isa Expr && stmt.head === :new
-                stmt.args[2:end]
+function exception_message(ir::R.IR, @nospecialize(exception))
+    if thrown_type(ir, exception) === MethodError && exception isa IRValue
+        op = defining_op(ir, exception)
+        if op !== nothing
+            args = if R.kind(ir, op) == k"julia.new"
+                R.operands(ir, op, :args)
             else
-                call = resolve_call(inst.block, stmt)
-                call === nothing ? Any[] : last(call)
+                callee(ir, op) === nothing ? Any[] : R.operands(ir, op, :args)
             end
-            if length(args) >= 2 && args[2] isa SSAValue
-                tuple_inst = def(def_index, args[2])
-                tuple_call = tuple_inst === nothing ? nothing :
-                             resolve_call(tuple_inst.block, tuple_inst[:stmt])
-                if tuple_call !== nothing && first(tuple_call) === Core.tuple
-                    call_args = Any[args[1]]
-                    append!(call_args, last(tuple_call))
-                    return method_error_message(sci, def_index, block, call_args)
+            if length(args) >= 2 && args[2] isa IRValue
+                tuple_op = defining_op(ir, args[2])
+                if callee(ir, tuple_op) === Core.tuple
+                    margs = Any[args[1]]
+                    append!(margs, R.operands(ir, tuple_op, :args))
+                    return method_error_message(ir, margs)
                 end
             end
         end
     end
 
-    ex = thrown_exception(sci, def_index, block, exception)
+    ex = thrown_exception(ir, exception)
     if ex !== nothing
         # `invokelatest`: the compiler runs in the world frozen at `__init__`,
         # older than the `showerror` of an exception type defined later.
         return Base.invokelatest(sprint, showerror, ex)
     end
 
-    T = thrown_type(block, exception)
+    T = thrown_type(ir, exception)
     return T isa Type && T <: Exception ? "$(T) was thrown" : "exception was thrown"
 end
 
-function method_error_message(sci::StructuredIRCode, def_index, block::Block, args)
+function method_error_message(ir::R.IR, args)
     isempty(args) && return "Unsupported function call during Tile IR compilation"
-    func = throw_constant(sci, def_index, args[1])
+    func = throw_constant(ir, args[1])
     funcstr = func === nothing ? string(args[1]) : string(something(func))
-    argtypes = Any[value_type(block, arg) for arg in args[2:end]]
+    argtypes = Any[R.operand_type(ir, arg) for arg in args[2:end]]
     typestr = isempty(argtypes) ? "" : " with argument types ($(join(argtypes, ", ")))"
     return "Unsupported function call during Tile IR compilation: $funcstr$typestr has no Tile IR equivalent"
 end
@@ -149,7 +130,7 @@ repeated to recover the exception, under the conditions Julia applies to it:
 constant arguments, foldable effects and the world inference ran in. Returns
 `nothing` without that evidence.
 """
-function bottom_call_message(sci::StructuredIRCode, stmt::Expr, func, args,
+function bottom_call_message(ir::R.IR, op::Op, func, args,
                              world::Union{UInt, Nothing},
                              const_argtypes::Union{Vector{Any}, Nothing})
     world === nothing && return nothing
@@ -158,11 +139,12 @@ function bottom_call_message(sci::StructuredIRCode, stmt::Expr, func, args,
     vals = Any[]
     for arg in args
         # Constant kernel arguments aren't part of the IR's argument types.
-        val = if arg isa Argument && const_argtypes !== nothing &&
-                 arg.n <= length(const_argtypes) && const_argtypes[arg.n] isa CC.Const
-            Some(const_argtypes[arg.n].val)
+        n = arg isa IRValue && const_argtypes !== nothing ?
+            findfirst(==(arg), kernel_args(ir)) : nothing
+        val = if n !== nothing && n <= length(const_argtypes) && const_argtypes[n] isa CC.Const
+            Some(const_argtypes[n].val)
         else
-            IRStructurizer.const_value(sci, arg)
+            R.known_constant(ir, arg)
         end
         val === nothing && return nothing
         push!(vals, something(val))
@@ -172,8 +154,8 @@ function bottom_call_message(sci::StructuredIRCode, stmt::Expr, func, args,
     # dispatches to (for an overlay, the method it overlays). Dispatch on the
     # values must pick that one too, which it does not for e.g.
     # `invoke(f, Tuple{Signed}, x)`.
-    if stmt.head === :invoke
-        mi = stmt.args[1]
+    if R.kind(ir, op) == k"julia.invoke"
+        mi = R.attributes(ir, op).target
         mi isa Core.CodeInstance && (mi = mi.def)
         mi isa Core.MethodInstance && mi.def isa Method || return nothing
         target = Base._which(mi.def.sig; world, raise=false)
@@ -195,57 +177,46 @@ function bottom_call_message(sci::StructuredIRCode, stmt::Expr, func, args,
     end
 end
 
-function builtin_throw_message(block::Block, func, args)
+function builtin_throw_message(ir::R.IR, func, args)
     is_first_order(func) || return nothing
-    argtypes = join(("::$(value_type(block, arg))" for arg in args), ", ")
+    argtypes = join(("::$(R.operand_type(ir, arg))" for arg in args), ", ")
     return "$func($argtypes) throws"
 end
 
 """
-    lower_throws!(sci; world=nothing, const_argtypes=nothing)
+    lower_throws!(ir; world=nothing, const_argtypes=nothing)
 
-Canonicalize Julia throws before normal optimization and codegen. Throws nested
-in structured control flow remain runtime failures. A throw in the entry block
-is unavoidable after Julia's CFG simplification and becomes a collected
-compile-time diagnostic.
+Lower Julia throws to `tile.throw` before optimization. A throw in the root
+region is unavoidable after Julia simplifies the CFG, so report it at compile
+time. Throws in nested regions fail at runtime.
 
-Julia leaves a call that it evaluated on constant arguments (in `world`) and
-saw throw as a call inferred `Union{}`, followed by `unreachable`. That call,
-or a `getfield` or `typeassert` inferred `Union{}`, is lowered like a `throw`
-too. Left in place, it could be removed, silently skipping the rest of its
-path: its effects may come from an overlay that does not throw where Base's
-method does. A `Union{}` call that cannot be shown to throw is kept for codegen
-to reject.
+Julia can leave a call inferred as `Union{}` followed by `unreachable`.
+Lower the call if it throws on its constant arguments in `world`, or if it
+is a `getfield` or `typeassert`. Do this before other passes rely on effects
+from an overlay that might return normally where Base throws. RegionIR's
+dead-code elimination keeps any remaining `Union{}` calls for codegen to
+reject.
 """
-function lower_throws!(sci::StructuredIRCode; world::Union{UInt, Nothing}=nothing,
+function lower_throws!(ir::R.IR; world::Union{UInt, Nothing}=nothing,
                        const_argtypes::Union{Vector{Any}, Nothing}=nothing)
-    def_index = defs(sci)
-    for block in eachblock(sci)
-        runtime = block !== sci.entry
-        for inst in instructions(block)
-            stmt = inst[:stmt]
-            call = resolve_call(block, stmt)
-            call === nothing && continue
-            func, args = call
-            message = if func === throw
-                length(args) == 1 || continue
-                exception_message(sci, def_index, block, args[1])
-            elseif @static isdefined(Core, :throw_methoderror) && func === Core.throw_methoderror
-                method_error_message(sci, def_index, block, args)
-            elseif inst[:type] === Union{}
-                replayed = bottom_call_message(sci, stmt, func, args, world, const_argtypes)
-                replayed === nothing ? builtin_throw_message(block, func, args) : replayed
-            else
-                continue
-            end
-            if message === nothing
-                # It doesn't return normally, whatever the effects claim.
-                inst[:flag] &= ~CC.IR_FLAG_NOTHROW
-                continue
-            end
-            inst[:stmt] = ThrowNode(message, runtime)
-            inst[:flag] = CC.flags_for_effects(CC.EFFECTS_THROWS)
+    R.walk(ir) do op
+        func = callee(ir, op)
+        func === nothing && return
+        args = R.operands(ir, op, :args)
+        message = if func === throw
+            length(args) == 1 || return
+            exception_message(ir, args[1])
+        elseif @static isdefined(Core, :throw_methoderror) && func === Core.throw_methoderror
+            method_error_message(ir, args)
+        elseif length(R.results(ir, op)) == 1 && R.type(ir, result(ir, op)) === Union{}
+            replayed = bottom_call_message(ir, op, func, args, world, const_argtypes)
+            replayed === nothing ? builtin_throw_message(ir, func, args) : replayed
+        else
+            return
         end
+        message === nothing && return
+        runtime = parent(ir, op) != ROOT
+        R.replace!(ir, op, K_THROW; attributes = (; message, runtime), types = ())
     end
-    return sci
+    return ir
 end

@@ -44,9 +44,9 @@ end
 
 #=============================================================================
  Direct-API tests for the analysis lattice & transfer rules. These
- bypass the codegen path and exercise `analyze_bounds` on a small SCI
- directly — they pin the lattice semantics (widening, interval
- arithmetic, ForOp IV seeding, getfield bounds) so future changes have
+ bypass the codegen path and exercise `analyze_bounds` on small IR built
+ by hand — they pin the lattice semantics (widening, interval
+ arithmetic, counted loop IV seeding, getfield bounds) so future changes have
  to keep producing the same facts.
 =============================================================================#
 
@@ -102,20 +102,27 @@ end
           cuTile.TOP_RANGE
 end
 
-using Core: SSAValue, Argument, ReturnNode
-using IRStructurizer: StructuredIRCode, Block, BlockArgument, ForOp, ContinueOp
+using cuTile: R
+using cuTile.R: @k_str, Builder, Literal, add!, value!, yield!, return!, regions, arguments
 
-@testset "bounds — ForOp IV upper bound is sound for step > 1" begin
+# An operand for building: values and globals as they are, anything else a literal.
+lit(x) = x isa Union{R.Value, GlobalRef} ? x : Literal(x)
+call!(b, f, args...; type) = value!(b, k"julia.call", Literal(f), map(lit, args)...; type)
+
+@testset "bounds — counted loop IV upper bound is sound for step > 1" begin
+    # `step` may be `:arg`, the kernel's `Int` argument.
     mk_for(lower, upper, step) = begin
-        iv = BlockArgument(1, Int)
-        body = Block()
-        body.terminator = ContinueOp(Any[])
-        fop = ForOp(lower, upper, step, iv, body, Any[])
-        entry = Block()
-        push!(entry, 1, fop, Nothing)
-        entry.terminator = ReturnNode(nothing)
-        sci = StructuredIRCode(Any[Any, Int], Any[], entry, 1)
-        (cuTile.analyze_bounds(sci), iv)
+        local iv
+        ir = hand_ir(Any[Any, Int]) do ir, b
+            step = step === :arg ? ct.kernel_args(ir)[2] : step
+            fo = add!(b, k"scf.for", lit(lower), lit(upper), lit(step); regions = 1,
+                      region_args = ((Int,),), attributes = (; inclusive = false))
+            body = only(regions(ir, fo))
+            iv = only(arguments(ir, body))
+            yield!(Builder(ir, body))
+            return!(b, Literal(nothing))
+        end
+        (cuTile.analyze_bounds(ir), iv)
     end
 
     # 0:4:<10 visits 0, 4, 8 — the last IV overshoots `upper - step`
@@ -132,7 +139,7 @@ using IRStructurizer: StructuredIRCode, Block, BlockArgument, ForOp, ContinueOp
     @test r[iv] == cuTile.IntRange(0, 9)
 
     # Unknown step: `iv < upper` alone still bounds the IV.
-    r, iv = mk_for(0, 10, Argument(2))
+    r, iv = mk_for(0, 10, :arg)
     @test r[iv] == cuTile.IntRange(0, 9)
 
     # `upper - lower` = 5 * 2^61 does not fit in an Int and wraps to -step.
@@ -141,140 +148,122 @@ using IRStructurizer: StructuredIRCode, Block, BlockArgument, ForOp, ContinueOp
     @test r[iv] == cuTile.IntRange(typemin(Int), (1 << 61) - 1)
 end
 
+# `func(constant(scalar), T, operands...)`, of type `T`: the IR and the call's result.
+function converted_ir(scalar, func, T, operands...)
+    local v
+    S = typeof(scalar)
+    ir = hand_ir(Any[Any]) do ir, b
+        c = call!(b, cuTile.Intrinsics.constant, QuoteNode(()), scalar, S; type = S)
+        v = call!(b, func, c, T, operands...; type = T)
+        return!(b, v)
+    end
+    return ir, v
+end
+
 @testset "bounds — exti consults signedness" begin
     mk_exti(scalar, T, s) = begin
-        S = typeof(scalar)
-        entry = Block()
-        push!(entry, 1, Expr(:call, cuTile.Intrinsics.constant,
-                             QuoteNode(()), scalar, S), S)
-        push!(entry, 2, Expr(:call, cuTile.Intrinsics.exti,
-                             SSAValue(1), T, QuoteNode(s)), T)
-        entry.terminator = ReturnNode(SSAValue(2))
-        sci = StructuredIRCode(Any[Any], Any[], entry, 2)
-        cuTile.analyze_bounds(sci)
+        ir, v = converted_ir(scalar, cuTile.Intrinsics.exti, T, QuoteNode(s))
+        cuTile.bounds(cuTile.analyze_bounds(ir), v)
     end
 
     # Sign-extension preserves the mathematical value.
-    r = mk_exti(Int32(-5), Int64, cuTile.Signedness.Signed)
-    @test cuTile.bounds(r, SSAValue(2)) == cuTile.IntRange(-5, -5)
+    @test mk_exti(Int32(-5), Int64, cuTile.Signedness.Signed) == cuTile.IntRange(-5, -5)
 
     # Zero-extension of a possibly-negative value reinterprets the bits
     # (Int32(-5) zexts to 2^32 - 5) — the range must not pass through.
-    r = mk_exti(Int32(-5), Int64, cuTile.Signedness.Unsigned)
-    @test cuTile.bounds(r, SSAValue(2)) == cuTile.TOP_RANGE
+    @test mk_exti(Int32(-5), Int64, cuTile.Signedness.Unsigned) == cuTile.TOP_RANGE
 
     # Zero-extension of a provably non-negative value stays exact.
-    r = mk_exti(Int32(5), Int64, cuTile.Signedness.Unsigned)
-    @test cuTile.bounds(r, SSAValue(2)) == cuTile.IntRange(5, 5)
+    @test mk_exti(Int32(5), Int64, cuTile.Signedness.Unsigned) == cuTile.IntRange(5, 5)
 
     # Sign-extension reinterprets the high bit of an unsigned source.
-    r = mk_exti(UInt8(250), Int32, cuTile.Signedness.Signed)
-    @test cuTile.bounds(r, SSAValue(2)) == cuTile.TOP_RANGE
+    @test mk_exti(UInt8(250), Int32, cuTile.Signedness.Signed) == cuTile.TOP_RANGE
 
     # Values below the signed maximum have the same interpretation.
-    r = mk_exti(UInt8(5), Int32, cuTile.Signedness.Signed)
-    @test cuTile.bounds(r, SSAValue(2)) == cuTile.IntRange(5, 5)
+    @test mk_exti(UInt8(5), Int32, cuTile.Signedness.Signed) == cuTile.IntRange(5, 5)
 
     # The destination interpretation can also change the value.
-    r = mk_exti(Int8(-5), UInt32, cuTile.Signedness.Signed)
-    @test cuTile.bounds(r, SSAValue(2)) == cuTile.TOP_RANGE
-    r = mk_exti(Int8(5), UInt32, cuTile.Signedness.Signed)
-    @test cuTile.bounds(r, SSAValue(2)) == cuTile.IntRange(5, 5)
+    @test mk_exti(Int8(-5), UInt32, cuTile.Signedness.Signed) == cuTile.TOP_RANGE
+    @test mk_exti(Int8(5), UInt32, cuTile.Signedness.Signed) == cuTile.IntRange(5, 5)
 end
 
 @testset "bounds — bitcast consults source and destination signedness" begin
-    function bitcast_sci(scalar, T)
-        S = typeof(scalar)
-        entry = Block()
-        push!(entry, 1, Expr(:call, cuTile.Intrinsics.constant,
-                             QuoteNode(()), scalar, S), S)
-        push!(entry, 2, Expr(:call, cuTile.Intrinsics.bitcast,
-                             SSAValue(1), T), T)
-        entry.terminator = ReturnNode(SSAValue(2))
-        StructuredIRCode(Any[Any], Any[], entry, 2)
+    bitcast_bounds(scalar, T) = let (ir, v) = converted_ir(scalar, cuTile.Intrinsics.bitcast, T)
+        cuTile.bounds(cuTile.analyze_bounds(ir), v)
     end
 
-    r = cuTile.analyze_bounds(bitcast_sci(Int32(-1), UInt32))
-    @test cuTile.bounds(r, SSAValue(2)) == cuTile.TOP_RANGE
-
-    r = cuTile.analyze_bounds(bitcast_sci(Int32(5), UInt32))
-    @test cuTile.bounds(r, SSAValue(2)) == cuTile.IntRange(5, 5)
-
-    r = cuTile.analyze_bounds(bitcast_sci(UInt8(250), Int8))
-    @test cuTile.bounds(r, SSAValue(2)) == cuTile.TOP_RANGE
-
-    r = cuTile.analyze_bounds(bitcast_sci(UInt8(5), Int8))
-    @test cuTile.bounds(r, SSAValue(2)) == cuTile.IntRange(5, 5)
-
-    r = cuTile.analyze_bounds(bitcast_sci(Int32(-1), Float32))
-    @test cuTile.bounds(r, SSAValue(2)) == cuTile.TOP_RANGE
+    @test bitcast_bounds(Int32(-1), UInt32) == cuTile.TOP_RANGE
+    @test bitcast_bounds(Int32(5), UInt32) == cuTile.IntRange(5, 5)
+    @test bitcast_bounds(UInt8(250), Int8) == cuTile.TOP_RANGE
+    @test bitcast_bounds(UInt8(5), Int8) == cuTile.IntRange(5, 5)
+    @test bitcast_bounds(Int32(-1), Float32) == cuTile.TOP_RANGE
 
     # The unknown bitcast range must not justify a no-wrap flag on an add
     # that wraps from typemax(UInt32) to zero.
-    sci = bitcast_sci(Int32(-1), UInt32)
-    entry = sci.entry
-    push!(entry, 3, Expr(:call, cuTile.Intrinsics.constant,
-                         QuoteNode(()), UInt32(1), UInt32), UInt32)
-    push!(entry, 4, Expr(:call, cuTile.Intrinsics.addi,
-                         SSAValue(2), SSAValue(3)), UInt32)
-    entry.terminator = ReturnNode(SSAValue(4))
-    r = cuTile.analyze_bounds(sci)
-    @test cuTile.bounds(r, SSAValue(4)) == cuTile.TOP_RANGE
-    cuTile.no_wrap_pass!(sci, r)
-    @test length(entry.body[4].stmt.args) == 3
+    local add
+    ir = hand_ir(Any[Any]) do ir, b
+        c = call!(b, cuTile.Intrinsics.constant, QuoteNode(()), Int32(-1), Int32; type = Int32)
+        cast = call!(b, cuTile.Intrinsics.bitcast, c, UInt32; type = UInt32)
+        one = call!(b, cuTile.Intrinsics.constant, QuoteNode(()), UInt32(1), UInt32;
+                    type = UInt32)
+        add = call!(b, cuTile.Intrinsics.addi, cast, one; type = UInt32)
+        return!(b, add)
+    end
+    r = cuTile.analyze_bounds(ir)
+    @test cuTile.bounds(r, add) == cuTile.TOP_RANGE
+    cuTile.no_wrap_pass!(ir, r)
+    @test length(ct.R.operands(ir, ct.defining_op(ir, add), :args)) == 2
 end
 
 @testset "bounds — arithmetic clamps to the result element width" begin
     mk_add(T) = begin
-        entry = Block()
-        push!(entry, 1, Expr(:call, cuTile.Intrinsics.constant,
-                             QuoteNode(()), typemax(Int32), Int32), Int32)
-        push!(entry, 2, Expr(:call, cuTile.Intrinsics.addi,
-                             SSAValue(1), SSAValue(1)), T)
-        entry.terminator = ReturnNode(SSAValue(2))
-        sci = StructuredIRCode(Any[Any], Any[], entry, 2)
-        cuTile.analyze_bounds(sci)
+        local add
+        ir = hand_ir(Any[Any]) do ir, b
+            c = call!(b, cuTile.Intrinsics.constant, QuoteNode(()), typemax(Int32), Int32;
+                      type = Int32)
+            add = call!(b, cuTile.Intrinsics.addi, c, c; type = T)
+            return!(b, add)
+        end
+        cuTile.bounds(cuTile.analyze_bounds(ir), add)
     end
 
     # i32 + i32 wraps at runtime: the exact sum 2^32 - 2 escapes Int32,
     # so the wrapped value can land anywhere.
-    r = mk_add(Int32)
-    @test cuTile.bounds(r, SSAValue(2)) == cuTile.TOP_RANGE
+    @test mk_add(Int32) == cuTile.TOP_RANGE
 
     # The same sum fits an Int64 destination and is kept exact.
-    r = mk_add(Int64)
-    @test cuTile.bounds(r, SSAValue(2)) ==
+    @test mk_add(Int64) ==
           cuTile.IntRange(2 * Int(typemax(Int32)), 2 * Int(typemax(Int32)))
 end
 
 @testset "bounds — host Int overflow widens to top" begin
-    entry = Block()
-    push!(entry, 1, Expr(:call, cuTile.Intrinsics.assume, Argument(2),
-                         QuoteNode(cuTile.Bounded(typemin(Int), -1))), Int)
-    push!(entry, 2, Expr(:call, cuTile.Intrinsics.addi,
-                         SSAValue(1), SSAValue(1)), Int)
-    push!(entry, 3, Expr(:call, cuTile.Intrinsics.addi,
-                         SSAValue(2), 2), Int)
-    entry.terminator = ReturnNode(SSAValue(3))
-    sci = StructuredIRCode(Any[Any, Int], Any[], entry, 3)
+    local twice, plus2
+    ir = hand_ir(Any[Any, Int]) do ir, b
+        x = call!(b, cuTile.Intrinsics.assume, ct.kernel_args(ir)[2],
+                  QuoteNode(cuTile.Bounded(typemin(Int), -1)); type = Int)
+        twice = call!(b, cuTile.Intrinsics.addi, x, x; type = Int)
+        plus2 = call!(b, cuTile.Intrinsics.addi, twice, 2; type = Int)
+        return!(b, plus2)
+    end
 
-    r = cuTile.analyze_bounds(sci)
-    @test cuTile.bounds(r, SSAValue(2)) == cuTile.TOP_RANGE
-    @test cuTile.bounds(r, SSAValue(3)) == cuTile.TOP_RANGE
+    r = cuTile.analyze_bounds(ir)
+    @test cuTile.bounds(r, twice) == cuTile.TOP_RANGE
+    @test cuTile.bounds(r, plus2) == cuTile.TOP_RANGE
 
-    cuTile.no_wrap_pass!(sci, r)
-    @test length(entry.body[3].stmt.args) == 3
+    cuTile.no_wrap_pass!(ir, r)
+    @test length(ct.R.operands(ir, ct.defining_op(ir, plus2), :args)) == 2
 end
 
 @testset "bounds — assume(Bounded) refines through a QuoteNode predicate" begin
-    entry = Block()
-    push!(entry, 1, Expr(:call, cuTile.Intrinsics.assume, Argument(2),
-                         QuoteNode(cuTile.Bounded(0, 63))), Int)
-    entry.terminator = ReturnNode(SSAValue(1))
-    sci = StructuredIRCode(Any[Any, Int], Any[], entry, 1)
+    local v
+    ir = hand_ir(Any[Any, Int]) do ir, b
+        v = call!(b, cuTile.Intrinsics.assume, ct.kernel_args(ir)[2],
+                  QuoteNode(cuTile.Bounded(0, 63)); type = Int)
+        return!(b, v)
+    end
 
-    r = cuTile.analyze_bounds(sci)
-    @test cuTile.bounds(r, SSAValue(1)) == cuTile.IntRange(0, 63)
+    r = cuTile.analyze_bounds(ir)
+    @test cuTile.bounds(r, v) == cuTile.IntRange(0, 63)
 end
 
 @testset "bounds — combine narrows structural with dataflow" begin
@@ -295,15 +284,15 @@ end
 
 @testset "bounds — integer literals outside the Int range are unbounded" begin
     mask = 0x8000_0000_0000_0000
-    entry = Block()
-    push!(entry, 1, Expr(:call, cuTile.Intrinsics.constant,
-                         QuoteNode(()), mask, UInt64), UInt64)
-    push!(entry, 2, Expr(:call, cuTile.Intrinsics.broadcast,
-                         mask, QuoteNode((16,))), cuTile.Tile{UInt64, Tuple{16}})
-    entry.terminator = ReturnNode(SSAValue(2))
-    r = cuTile.analyze_bounds(StructuredIRCode(Any[Any], Any[], entry, 2))
-    @test all(==(cuTile.TOP_RANGE),
-              cuTile.bounds.(Ref(r), (SSAValue(1), SSAValue(2), mask)))
+    local c, bc
+    ir = hand_ir(Any[Any]) do ir, b
+        c = call!(b, cuTile.Intrinsics.constant, QuoteNode(()), mask, UInt64; type = UInt64)
+        bc = call!(b, cuTile.Intrinsics.broadcast, mask, QuoteNode((16,));
+                   type = cuTile.Tile{UInt64, Tuple{16}})
+        return!(b, bc)
+    end
+    r = cuTile.analyze_bounds(ir)
+    @test all(==(cuTile.TOP_RANGE), cuTile.bounds.(Ref(r), (c, bc, Literal(mask))))
 end
 
 @testset "bounds — kernels with integer literals outside the Int range compile" begin

@@ -320,6 +320,63 @@ end
     end
 end
 
+@testset "token_order — LICM moves an invariant load past unrelated stores" begin
+    # The tokens a loop's memory operations produce and join order them without touching
+    # memory, so a load whose token comes from before the loop leaves it...
+    @test @filecheck begin
+        @check_label "entry"
+        @check "load_view_tko"
+        @check "for"
+        @check_not "load_view_tko"
+        @check "store_view_tko"
+        code_tiled(Tuple{AT, AT, Int32}) do a, b, n
+            for i in Int32(1):n
+                ct.store(b, i, ct.load(a, 1, (16,)))
+            end
+            return
+        end
+    end
+    # ... but not when a store in the loop may write what it reads: its token is then
+    # carried by the loop
+    @test @filecheck begin
+        @check_label "entry"
+        @check_not "load_view_tko"
+        @check "iter_values"
+        @check "load_view_tko"
+        @check "store_view_tko"
+        code_tiled(Tuple{AT, AT, Int32}) do a, b, n
+            for i in Int32(1):n
+                ct.store(a, i + Int32(1), ct.load(a, 1, (16,)))
+            end
+            return
+        end
+    end
+end
+
+@testset "token_order — the effects RegionIR's passes read" begin
+    # After token threading a load and a store take tokens, so their order is carried by
+    # them (`:ordered`); the operations that make and join tokens touch no memory.
+    ir = first(only(ct.code_structured(Tuple{AT, AT, Int32}) do a, b, n
+        for i in Int32(1):n
+            ct.store(b, i, ct.load(a, 1, (16,)))
+        end
+        return
+    end))
+    of(name) = only(op for op in all_ops(ir) if string(ct.R.kind(ir, op)) == name)
+    load, store = of("tile.load_partition_view"), of("tile.store_partition_view")
+    @test ct.R.effects(ir, load) ==
+          (; removable = true, speculatable = true, repeatable = true, memory = :ordered)
+    @test ct.R.effects(ir, store) ==
+          (; removable = false, speculatable = false, repeatable = false, memory = :ordered)
+    @test !ct.R.interferes(ir, load, store)
+    for op in all_ops(ir)
+        string(ct.R.kind(ir, op)) in ("tile.make_token", "tile.join_tokens", "tile.token_result") &&
+            @test ct.R.effects(ir, op).memory === :none
+    end
+    # the load left the loop
+    @test parent(ir, load) == ct.R.ROOT
+end
+
 @testset "alias_groups" begin
     ptr(addr) = reinterpret(Ptr{Float32}, UInt(addr))
     arr(addr, n, stride=1) = AT(ptr(addr), (Int32(n),), (Int32(stride),))

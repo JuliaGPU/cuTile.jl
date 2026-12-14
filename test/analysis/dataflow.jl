@@ -1,19 +1,25 @@
 # Unit tests for the generic forward sparse dataflow framework.
 #
 # These tests pin driver ergonomics and convergence behaviour using a toy
-# analysis over plain Julia IR (via IRStructurizer's `code_structured`).
-# Deep CFG-correctness tests live in `test/codegen/*.jl`, where real cuTile
-# intrinsic IR exercises `IfOp` / `ForOp` / `WhileOp` paths with shape
-# that we can assert against.
+# analysis over plain Julia IR (via RegionIR's `code_structured`) and over IR
+# built by hand. Deep CFG-correctness tests live in `test/codegen/*.jl`, where
+# real cuTile intrinsic IR exercises `if`s and loops with shapes that we can
+# assert against.
 
-using Core: SSAValue, Argument, ReturnNode, PiNode, GlobalRef
-using IRStructurizer
-using IRStructurizer: code_structured, Block, BlockArgument, ForOp, LoopOp,
-                      IfOp, YieldOp, ContinueOp, ControlFlowOp,
-                      StructuredIRCode, blocks, instructions
+using cuTile: R
+using cuTile.R: @k_str, Builder, Literal, value!, if!, loop!, yield!, continue!, break!,
+                return!, results, regions, arguments
 
-using cuTile: ForwardAnalysis, DataflowResult, analyze, record!, has_value, LatticeAnchor
+using cuTile: ForwardAnalysis, DataflowResult, analyze, record!, has_value, LatticeAnchor,
+              constant_operand
 import cuTile: bottom, top, tmerge, transfer, max_iters, operand_value
+
+# An operand for building: values and globals as they are, anything else a literal.
+lit(x) = x isa Union{R.Value, GlobalRef} ? x : Literal(x)
+call!(b, f, args...; type) = value!(b, k"julia.call", Literal(f), map(lit, args)...; type)
+
+structured(f, argtypes) =
+    first(only(R.code_structured(f, argtypes; profile = :single_exit)))
 
 # ── toy analysis: trivial 3-state constant tracking on Int scalars ───────
 
@@ -33,16 +39,16 @@ function tmerge(::ConstInt, a, b)
 end
 
 function operand_value(::ConstInt, r::DataflowResult, @nospecialize(op))
-    op isa Integer && return Int(op)
-    op isa QuoteNode && op.value isa Integer && return Int(op.value)
     op isa LatticeAnchor && return r[op]
+    c = constant_operand(r.ir, op)
+    c isa Integer && return Int(c)
     CTOP
 end
 
 # Post-inference the IR contains Core.Intrinsics.add_int / sub_int rather
 # than Base.:+ / Base.:- (which are inlined away), so hook those.
 function transfer(a::ConstInt, r::DataflowResult, @nospecialize(func), ops,
-                  ::Block, ::Any)
+                  ::R.IR, ::R.Op)
     if (func === Core.Intrinsics.add_int || func === Core.Intrinsics.sub_int) &&
        length(ops) == 2
         x = operand_value(a, r, ops[1]); y = operand_value(a, r, ops[2])
@@ -57,96 +63,112 @@ end
 # ── driver basics ────────────────────────────────────────────────────────
 
 @testset "analyze runs on straight-line IR" begin
-    sci, _ = code_structured(Tuple{Int}) do n::Int
+    ir = structured(Tuple{Int}) do n::Int
         return n + 5 + 3
-    end |> only
-    r = analyze(ConstInt(), sci)
+    end
+    r = analyze(ConstInt(), ir)
 
     # init_arg seeds CTOP for the closure and the Int arg.
-    @test r[Argument(2)] === CTOP
-    # Every statement SSA in the entry block should have been visited.
-    for inst in instructions(sci.entry)
-        inst[:stmt] isa Expr || continue
-        @test has_value(r, SSAValue(inst.ssa_idx))
+    @test r[ct.kernel_args(ir)[2]] === CTOP
+    # Every result in the root region should have been visited.
+    for op in R.ops(ir, R.ROOT), v in results(ir, op)
+        @test has_value(r, v)
     end
 end
 
-@testset "analyze runs on a loop-bearing IR (ForOp / WhileOp)" begin
-    sci, _ = code_structured(Tuple{Int, Int}) do n::Int, acc::Int
+@testset "analyze runs on a loop-bearing IR" begin
+    ir = structured(Tuple{Int, Int}) do n::Int, acc::Int
         i = 0
         while i < n
             acc += 1
             i += 1
         end
         return acc
-    end |> only
-    r = analyze(ConstInt(), sci)
+    end
+    r = analyze(ConstInt(), ir)
 
-    # The loop's body args should have received a lattice value (at minimum
-    # their init_values propagated in via propagate_loop_carried!).
-    for inst in instructions(sci.entry)
-        s = inst[:stmt]
-        if s isa ForOp
-            @test has_value(r, s.iv_arg)          # IV arg seeded to ⊤
-            for arg in s.body.args
-                arg === s.iv_arg && continue
-                @test has_value(r, arg)
-            end
-            break
-        end
+    # The loop is promoted to a counted one. Its body arguments should have
+    # received a lattice value: the counter is produced by the loop (⊤), the
+    # carries at least their initial values.
+    fors = filter(op -> R.kind(ir, op) == k"scf.for", all_ops(ir))
+    @test length(fors) == 1
+    for arg in arguments(ir, only(regions(ir, only(fors))))
+        @test has_value(r, arg)
     end
 end
 
 
-# Dummy CF op used to exercise the generic `transfer_cf!` fallback.
-struct FakeCFOp <: ControlFlowOp
-    region::Block
+# A region owner cuTile knows nothing about: it runs its region once and completes with
+# what the region yields.
+const K_FAKE_CF = R.register_kind!(:dataflow_test, :fake_cf; results = 1, regions = 1,
+    owner = R.RegionOwner(
+        entry_successors = (ir, op) -> [R.entry(only(regions(ir, op)))],
+        region_successors = (ir, op, r) -> [R.completion(op)]))
+
+@testset "unknown region owners are analysed through their transfers" begin
+    local inner, outer
+    ir = hand_ir(Any[Any]) do ir, b
+        op = R.build!(b, K_FAKE_CF; types = (Int,), regions = 1) do op
+            rb = only(R.region_builders(b, op))
+            inner = call!(rb, Core.Intrinsics.add_int, 2, 3; type = Int)
+            yield!(rb, inner)
+        end
+        outer = only(results(ir, op))
+        return!(b, outer)
+    end
+    r = analyze(ConstInt(), ir)
+
+    # The region's operations are analysed, and the owner's result is what
+    # the region yields to its completion, as the owner's interface says.
+    @test r[inner] === 5
+    @test r[outer] === 5
 end
-IRStructurizer.blocks(op::FakeCFOp) = (op.region,)
 
-@testset "fallback transfer_cf! handles unknown ControlFlowOp subtypes" begin
-    # Sub-block has no instructions we can assert on, but we can confirm the
-    # outer op's SSA was recorded as `top` — the safe default.
-    region = Block()
-    region.terminator = ReturnNode(nothing)
-    entry = Block()
-    push!(entry, 1, FakeCFOp(region), Any)
-    entry.terminator = ReturnNode(nothing)
-
-    sci = StructuredIRCode(Any[Any], Any[], entry, 1)
-    r = analyze(ConstInt(), sci)
-
-    @test r[SSAValue(1)] === CTOP
+@testset "each result of an `if` or a loop has its own value" begin
+    # A result joins what the transfers into its operation's completion carry at its
+    # position: what the arms yield, what the loop breaks with.
+    local ifop, lp
+    ir = hand_ir(Any[Any, Bool]) do ir, b
+        c = arguments(ir, R.ROOT)[2]
+        ifop = if!(b, c; types = (Int, Int)) do t, e, _
+            yield!(t, Literal(1), Literal(7))
+            yield!(e, Literal(1), Literal(8))
+        end
+        lp = loop!(b, Literal(4); types = (Int, Int)) do body, args, op
+            if!(body, c) do t, e, _
+                break!(t, op, Literal(2), only(args))
+                yield!(e)
+            end
+            continue!(body, op, only(args))
+        end
+        return!(b, Literal(nothing))
+    end
+    r = analyze(ConstInt(), ir)
+    @test [r[v] for v in results(ir, ifop)] == [1, CTOP]
+    @test [r[v] for v in results(ir, lp)] == [2, 4]
 end
 
-@testset "nested LoopOp carries don't leak across loop scope" begin
-    # Two nested LoopOps. The inner ContinueOp's values target the inner
-    # loop; they must NOT be merged into the outer loop's body.args.
+@testset "nested loop carries don't leak across loop scope" begin
+    # Two nested loops. The inner `continue`'s values target the inner
+    # loop; they must NOT be merged into the outer loop's carries.
     #
-    # Outer carry: init 100, outer ContinueOp 100  → a_out stays at 100.
-    # Inner carry: init 200, inner ContinueOp 999  → a_in collapses to CTOP.
+    # Outer carry: init 100, outer continue 100  → a_out stays at 100.
+    # Inner carry: init 200, inner continue 999  → a_in collapses to CTOP.
     # If the framework crossed the inner loop scope, 999 would land on a_out
     # too, dragging it to CTOP.
-    a_out = BlockArgument(1, Int)
-    a_in  = BlockArgument(2, Int)
-
-    inner_body = Block()
-    push!(inner_body.args, a_in)
-    inner_body.terminator = ContinueOp(Any[999])
-    inner_loop = LoopOp(inner_body, Any[200])
-
-    outer_body = Block()
-    push!(outer_body.args, a_out)
-    push!(outer_body, 1, inner_loop, Nothing)
-    outer_body.terminator = ContinueOp(Any[100])
-    outer_loop = LoopOp(outer_body, Any[100])
-
-    entry = Block()
-    push!(entry, 2, outer_loop, Nothing)
-    entry.terminator = ReturnNode(nothing)
-
-    sci = StructuredIRCode(Any[Any], Any[], entry, 2)
-    r = analyze(ConstInt(), sci)
+    local a_out, a_in
+    ir = hand_ir(Any[Any]) do ir, b
+        loop!(b, Literal(100)) do body, args, outer
+            a_out = only(args)
+            loop!(body, Literal(200)) do ibody, iargs, inner
+                a_in = only(iargs)
+                continue!(ibody, inner, Literal(999))
+            end
+            continue!(body, outer, Literal(100))
+        end
+        return!(b, Literal(nothing))
+    end
+    r = analyze(ConstInt(), ir)
 
     @test r[a_out] === 100      # outer carry preserved; inner didn't leak in
     @test r[a_in]  === CTOP     # inner carry: 200 ⊔ 999 → ⊤
@@ -155,61 +177,60 @@ end
 
 # ── soundness: ⊥ must never act as best-info at a join ──────────────────
 
-@testset "PiNode passes through; unmodeled statements record ⊤" begin
-    entry = Block()
-    push!(entry, 1, Expr(:call, Core.Intrinsics.add_int, 2, 3), Int)
-    push!(entry, 2, PiNode(SSAValue(1), Int), Int)
-    push!(entry, 3, GlobalRef(Base, :pi), Any)
-    entry.terminator = ReturnNode(SSAValue(2))
-    sci = StructuredIRCode(Any[Any], Any[], entry, 3)
-    r = analyze(ConstInt(), sci)
+@testset "pi passes through; unmodeled statements record ⊤" begin
+    local pi_v, global_v
+    ir = hand_ir(Any[Any]) do ir, b
+        sum = call!(b, Core.Intrinsics.add_int, 2, 3; type = Int)
+        pi_v = value!(b, k"julia.pi", sum; type = Int, attributes = (; type = Int))
+        global_v = value!(b, k"julia.value", GlobalRef(Base, :pi); type = Any)
+        return!(b, pi_v)
+    end
+    r = analyze(ConstInt(), ir)
 
-    @test r[SSAValue(2)] === 5      # PiNode forwards its operand's fact
-    @test r[SSAValue(3)] === CTOP   # no transfer rule — never lingers at ⊥
+    @test r[pi_v] === 5         # pi forwards its operand's fact
+    @test r[global_v] === CTOP  # no transfer rule — never lingers at ⊥
 end
 
-@testset "PiNode-fed loop carry does not keep the init value's fact" begin
-    # Loop carry: init 16, ContinueOp yields a PiNode of an unanalysed
-    # argument. The PiNode's SSA used to linger at ⊥ (walk! skipped
-    # non-Expr statements), and ⊥ is the merge identity — so the carry
+@testset "pi-fed loop carry does not keep the init value's fact" begin
+    # Loop carry: init 16, the continue passes a pi of an unanalysed
+    # argument. The pi's result used to linger at ⊥ (the walk skipped
+    # non-call statements), and ⊥ is the merge identity — so the carry
     # incorrectly kept "divisible by 16" across iterations that replace
     # it with an arbitrary value.
-    carry = BlockArgument(1, Int)
-    body = Block()
-    push!(body.args, carry)
-    push!(body, 1, PiNode(Argument(2), Int), Int)
-    body.terminator = ContinueOp(Any[SSAValue(1)])
-    loop = LoopOp(body, Any[16])
-    entry = Block()
-    push!(entry, 2, loop, Nothing)
-    entry.terminator = ReturnNode(nothing)
-    sci = StructuredIRCode(Any[Any, Int], Any[], entry, 2)
+    local carry
+    ir = hand_ir(Any[Any, Int]) do ir, b
+        loop!(b, Literal(16)) do body, args, lp
+            carry = only(args)
+            p = value!(body, k"julia.pi", ct.kernel_args(ir)[2]; type = Int,
+                       attributes = (; type = Int))
+            continue!(body, lp, p)
+        end
+        return!(b, Literal(nothing))
+    end
 
-    r = cuTile.analyze_divisibility(sci)
+    r = cuTile.analyze_divisibility(ir)
     @test cuTile.div_by(r, carry) == 1
 end
 
-@testset "ForOp merges continues nested behind IfOp branches" begin
-    # A ContinueOp may sit inside a nested IfOp branch rather than as
-    # the direct body terminator. Its values must be merged into the
-    # loop carries like the direct back-edge's.
-    iv = BlockArgument(1, Int)
-    carry = BlockArgument(2, Int)
-    then_r = Block()
-    then_r.terminator = ContinueOp(Any[999])
-    else_r = Block()
-    else_r.terminator = YieldOp(Any[])
-    body = Block()
-    push!(body.args, carry)
-    push!(body, 1, IfOp(true, then_r, else_r), Nothing)
-    body.terminator = ContinueOp(Any[carry])
-    fop = ForOp(0, 10, 1, iv, body, Any[100])
-    entry = Block()
-    push!(entry, 2, fop, Nothing)
-    entry.terminator = ReturnNode(nothing)
-    sci = StructuredIRCode(Any[Any], Any[], entry, 2)
+@testset "loops merge continues nested behind if branches" begin
+    # A continue may sit inside a nested `if` arm rather than end the body.
+    # Its values must be merged into the loop carries like the direct
+    # back-edge's. (A counted loop cannot be continued from inside an `if`,
+    # so this is a general loop.)
+    local carry
+    ir = hand_ir(Any[Any]) do ir, b
+        loop!(b, Literal(100)) do body, args, lp
+            carry = only(args)
+            if!(body, Literal(true)) do t, e, _
+                continue!(t, lp, Literal(999))
+                yield!(e)
+            end
+            continue!(body, lp, carry)
+        end
+        return!(b, Literal(nothing))
+    end
 
-    r = analyze(ConstInt(), sci)
+    r = analyze(ConstInt(), ir)
     @test r[carry] === CTOP     # 100 ⊔ 999 → ⊤, not 100
 end
 
@@ -220,104 +241,94 @@ end
     # Pass-constructed assumes embed the predicate value directly; user-
     # written kernels arrive with it const-folded into a QuoteNode. Both
     # must refine.
-    entry = Block()
-    push!(entry, 1, Expr(:call, cuTile.Intrinsics.assume, Argument(2),
-                         QuoteNode(cuTile.DivBy(16))), Int)
-    entry.terminator = ReturnNode(SSAValue(1))
-    sci = StructuredIRCode(Any[Any, Int], Any[], entry, 1)
+    local v
+    ir = hand_ir(Any[Any, Int]) do ir, b
+        v = call!(b, cuTile.Intrinsics.assume, ct.kernel_args(ir)[2],
+                  QuoteNode(cuTile.DivBy(16)); type = Int)
+        return!(b, v)
+    end
 
-    r = cuTile.analyze_divisibility(sci)
-    @test cuTile.div_by(r, SSAValue(1)) == 16
+    r = cuTile.analyze_divisibility(ir)
+    @test cuTile.div_by(r, v) == 16
 end
 
 
 # ── exti signedness (divisibility) ───────────────────────────────────────
 
+# `func(constant(scalar), T, operands...)`, of type `T`: the IR and the call's result.
+function converted_ir(scalar, func, T, operands...)
+    local v
+    S = typeof(scalar)
+    RT = T isa GlobalRef ? getglobal(T.mod, T.name) : T
+    ir = hand_ir(Any[Any]) do ir, b
+        c = call!(b, cuTile.Intrinsics.constant, QuoteNode(()), scalar, S; type = S)
+        v = call!(b, func, c, T, operands...; type = RT)
+        return!(b, v)
+    end
+    return ir, v
+end
+
 @testset "exti preserves sound divisibility" begin
     mk_exti(scalar, T, s) = begin
-        S = typeof(scalar)
-        entry = Block()
-        push!(entry, 1, Expr(:call, cuTile.Intrinsics.constant,
-                             QuoteNode(()), scalar, S), S)
-        push!(entry, 2, Expr(:call, cuTile.Intrinsics.exti,
-                             SSAValue(1), T, QuoteNode(s)), T)
-        entry.terminator = ReturnNode(SSAValue(2))
-        sci = StructuredIRCode(Any[Any], Any[], entry, 2)
-        cuTile.analyze_divisibility(sci)
+        ir, v = converted_ir(scalar, cuTile.Intrinsics.exti, T, QuoteNode(s))
+        cuTile.div_by(cuTile.analyze_divisibility(ir), v)
     end
 
     # Sign-extension preserves the value, and so the divisor.
-    r = mk_exti(Int8(-6), Int32, cuTile.Signedness.Signed)
-    @test cuTile.div_by(r, SSAValue(2)) == 6
+    @test mk_exti(Int8(-6), Int32, cuTile.Signedness.Signed) == 6
 
     # Zero-extension of Int8(-6) yields 250 = -6 + 2^8, which is not a
     # multiple of 6; only divisors of gcd(6, 2^8) = 2 survive.
-    r = mk_exti(Int8(-6), Int32, cuTile.Signedness.Unsigned)
-    @test cuTile.div_by(r, SSAValue(2)) == 2
+    @test mk_exti(Int8(-6), Int32, cuTile.Signedness.Unsigned) == 2
 
     # Sign-extension of UInt8(250) produces -6, so the same reduction applies.
-    r = mk_exti(UInt8(250), Int32, cuTile.Signedness.Signed)
-    @test cuTile.div_by(r, SSAValue(2)) == 2
+    @test mk_exti(UInt8(250), Int32, cuTile.Signedness.Signed) == 2
 
     # A differently signed destination also reinterprets the result.
-    r = mk_exti(Int8(-6), UInt32, cuTile.Signedness.Signed)
-    @test cuTile.div_by(r, SSAValue(2)) == 2
+    @test mk_exti(Int8(-6), UInt32, cuTile.Signedness.Signed) == 2
 
     # The reduction also works when 2^srcbits does not fit in Int.
-    r = mk_exti(Int64(-6), Int128, cuTile.Signedness.Unsigned)
-    @test cuTile.div_by(r, SSAValue(2)) == 2
+    @test mk_exti(Int64(-6), Int128, cuTile.Signedness.Unsigned) == 2
 end
 
 
 @testset "bitcast preserves only sound analysis facts" begin
-    function bitcast_sci(scalar, T; target=T)
-        S = typeof(scalar)
-        entry = Block()
-        push!(entry, 1, Expr(:call, cuTile.Intrinsics.constant,
-                             QuoteNode(()), scalar, S), S)
-        push!(entry, 2, Expr(:call, cuTile.Intrinsics.bitcast,
-                             SSAValue(1), target), T)
-        entry.terminator = ReturnNode(SSAValue(2))
-        StructuredIRCode(Any[Any], Any[], entry, 2)
+    bitcast_ir(scalar, T) = converted_ir(scalar, cuTile.Intrinsics.bitcast, T)
+    divby(scalar, T) = let (ir, v) = bitcast_ir(scalar, T)
+        cuTile.div_by(cuTile.analyze_divisibility(ir), v)
     end
 
     # Reinterpretation preserves bits, not the scalar value tracked by
     # ConstantAnalysis.
-    sci = bitcast_sci(Int32(-1), UInt32)
-    constants = cuTile.analyze_constants(sci)
-    @test cuTile.const_value(constants, SSAValue(2)) === nothing
+    ir, v = bitcast_ir(Int32(-1), UInt32)
+    constants = cuTile.analyze_constants(ir)
+    @test cuTile.const_value(constants, v) === nothing
 
     # A signedness change can add 2^width to the mathematical value. Only
     # power-of-two divisors survive that change.
-    divisibility = cuTile.analyze_divisibility(bitcast_sci(Int32(-3), UInt32))
-    @test cuTile.div_by(divisibility, SSAValue(2)) == 1
-    divisibility = cuTile.analyze_divisibility(bitcast_sci(Int32(-4), UInt32))
-    @test cuTile.div_by(divisibility, SSAValue(2)) == 4
-    divisibility = cuTile.analyze_divisibility(
-        bitcast_sci(Int32(-4), UInt32; target=GlobalRef(Core, :UInt32)))
-    @test cuTile.div_by(divisibility, SSAValue(2)) == 4
-    divisibility = cuTile.analyze_divisibility(bitcast_sci(Int64(-6), UInt64))
-    @test cuTile.div_by(divisibility, SSAValue(2)) == 2
+    @test divby(Int32(-3), UInt32) == 1
+    @test divby(Int32(-4), UInt32) == 4
+    @test divby(Int32(-4), GlobalRef(Core, :UInt32)) == 4
+    @test divby(Int64(-6), UInt64) == 2
 
     # Same-signedness integer bitcasts retain the divisor; non-integer
     # bitcasts do not carry integer divisibility facts.
-    divisibility = cuTile.analyze_divisibility(bitcast_sci(Int32(-6), Int32))
-    @test cuTile.div_by(divisibility, SSAValue(2)) == 6
-    divisibility = cuTile.analyze_divisibility(bitcast_sci(Int32(-4), Float32))
-    @test cuTile.div_by(divisibility, SSAValue(2)) == 1
+    @test divby(Int32(-6), Int32) == 6
+    @test divby(Int32(-4), Float32) == 1
 end
 
 @testset "divisibility of integer literals outside the Int range" begin
     function constant_divby(val)
+        local c, bc
         T = typeof(val)
-        entry = Block()
-        push!(entry, 1, Expr(:call, cuTile.Intrinsics.constant,
-                             QuoteNode(()), val, T), T)
-        push!(entry, 2, Expr(:call, cuTile.Intrinsics.broadcast,
-                             val, QuoteNode((16,))), cuTile.Tile{T, Tuple{16}})
-        entry.terminator = ReturnNode(SSAValue(2))
-        r = cuTile.analyze_divisibility(StructuredIRCode(Any[Any], Any[], entry, 2))
-        return cuTile.div_by.(Ref(r), (SSAValue(1), SSAValue(2), val))
+        ir = hand_ir(Any[Any]) do ir, b
+            c = call!(b, cuTile.Intrinsics.constant, QuoteNode(()), val, T; type = T)
+            bc = call!(b, cuTile.Intrinsics.broadcast, val, QuoteNode((16,));
+                       type = cuTile.Tile{T, Tuple{16}})
+            return!(b, bc)
+        end
+        r = cuTile.analyze_divisibility(ir)
+        return cuTile.div_by.(Ref(r), (c, bc, Literal(val)))
     end
 
     # Magnitudes that don't fit in an `Int` keep their power-of-2 part.
@@ -331,15 +342,8 @@ end
 
 @testset "constant analysis evaluates integer conversions" begin
     function converted_constant(scalar, func, T, operands...)
-        S = typeof(scalar)
-        entry = Block()
-        push!(entry, 1, Expr(:call, cuTile.Intrinsics.constant,
-                             QuoteNode(()), scalar, S), S)
-        push!(entry, 2, Expr(:call, func, SSAValue(1), T, operands...), T)
-        entry.terminator = ReturnNode(SSAValue(2))
-        sci = StructuredIRCode(Any[Any], Any[], entry, 2)
-        constants = cuTile.analyze_constants(sci)
-        cuTile.const_value(constants, SSAValue(2))
+        ir, v = converted_ir(scalar, func, T, operands...)
+        cuTile.const_value(cuTile.analyze_constants(ir), v)
     end
 
     signed = QuoteNode(cuTile.Signedness.Signed)
@@ -370,17 +374,93 @@ end
     @test cuTile.tmerge(a, 0.0f0, 0.0f0) === 0.0f0
     @test cuTile.tmerge(a, 0.0f0, -0.0f0) === cuTile.CONSTANT_TOP
     @test cuTile.tmerge(a, NaN32, NaN32) === NaN32
+
+    # and stops once a NaN no longer changes: an `if` whose arms both yield one
+    local ifop
+    ir = hand_ir(Any[Any, Bool]) do ir, b
+        ifop = if!(b, arguments(ir, R.ROOT)[2]; types = (Float32,)) do t, e, _
+            yield!(t, Literal(NaN32))
+            yield!(e, Literal(NaN32))
+        end
+        return!(b, only(results(ir, ifop)))
+    end
+    r = analyze(cuTile.ConstantAnalysis(), ir)
+    @test r[only(results(ir, ifop))] === NaN32
+    # a loop that completes with one
+    local lp
+    ir = hand_ir(Any[Any]) do ir, b
+        lp = loop!(b; types = (Float32,)) do body, args, op
+            break!(body, op, Literal(NaN32))
+        end
+        return!(b, only(results(ir, lp)))
+    end
+    r = analyze(cuTile.ConstantAnalysis(), ir)
+    @test r[only(results(ir, lp))] === NaN32
+end
+
+@testset "the analyses give up conservatively at their pass limit" begin
+    # An outer loop carrying `n` arrays whose inner loop hands them back rotated by one:
+    # each pass adds a root to each carry's alias set, so the sets settle after `n`.
+    TA = ct.TileArray{Float32, 1, Int32, ct.ArraySpec{1}(16, true)}
+    function rotation(n)
+        local outer
+        ir = hand_ir(Any[Any; Bool; fill(TA, n)]) do ir, b
+            c = arguments(ir, R.ROOT)[2]
+            arrays = arguments(ir, R.ROOT)[3:end]
+            outer = loop!(b, arrays...; types = fill(TA, n)) do body, args, op
+                inner = loop!(body; types = fill(TA, n)) do ib, _, iop
+                    break!(ib, iop, circshift(args, 1)...)
+                end
+                if!(body, c) do t, e, _
+                    continue!(t, op, results(ir, inner)...)
+                    break!(e, op, args...)
+                end
+                R.unreachable!(body)
+            end
+            return!(b, Literal(nothing))
+        end
+        return cuTile.alias_class(cuTile.analyze_aliases(ir), first(results(ir, outer)))
+    end
+    @test length(rotation(4)) == 4                       # every array, and nothing else
+    @test rotation(4) !== cuTile.ALIAS_UNIVERSE
+    @test rotation(40) === cuTile.ALIAS_UNIVERSE         # (more passes than allowed)
+
+    # the same with integers, all 8 but one 4: the 4 moves on a carry per pass
+    function scalar_rotation(n)
+        local outer
+        ir = hand_ir(Any[Any, Bool]) do ir, b
+            c = arguments(ir, R.ROOT)[2]
+            inits = [Literal(i == 1 ? 4 : 8) for i in 1:n]
+            outer = loop!(b, inits...; types = fill(Int, n)) do body, args, op
+                inner = loop!(body; types = fill(Int, n)) do ib, _, iop
+                    break!(ib, iop, circshift(args, 1)...)
+                end
+                if!(body, c) do t, e, _
+                    continue!(t, op, results(ir, inner)...)
+                    break!(e, op, args...)
+                end
+                R.unreachable!(body)
+            end
+            return!(b, last(results(ir, outer)))
+        end
+        v = last(results(ir, outer))
+        cuTile.analyze_constants(ir)
+        cuTile.analyze_bounds(ir)
+        return cuTile.div_by(cuTile.analyze_divisibility(ir), v)
+    end
+    @test scalar_rotation(4) == 4
+    @test scalar_rotation(40) == 1
 end
 
 @testset "constant analysis converges on a NaN constant" begin
     # The fixpoint loop re-records every value on each pass; a NaN is not `==`
     # to itself, so it must not count as a change.
-    entry = Block()
-    push!(entry, 1, Expr(:call, cuTile.Intrinsics.constant,
-                         QuoteNode(()), NaN32, Float32), Float32)
-    entry.terminator = ReturnNode(SSAValue(1))
-    sci = StructuredIRCode(Any[Any], Any[], entry, 1)
-    @test cuTile.const_value(cuTile.analyze_constants(sci), SSAValue(1)) === NaN32
+    local nan
+    ir = hand_ir(Any[Any]) do ir, b
+        nan = call!(b, cuTile.Intrinsics.constant, (), NaN32, Float32; type = Float32)
+        return!(b, nan)
+    end
+    @test cuTile.const_value(cuTile.analyze_constants(ir), nan) === NaN32
 end
 
 
@@ -392,11 +472,11 @@ struct Oscillate <: ForwardAnalysis{Int} end
 bottom(::Oscillate) = 0
 top(::Oscillate) = typemax(Int)
 tmerge(::Oscillate, a, b) = a == b ? a : a + 1      # non-monotone
-transfer(::Oscillate, r, @nospecialize(func), ops, ::Block, ::Any) = 1
+transfer(::Oscillate, r, @nospecialize(func), ops, ::R.IR, ::R.Op) = 1
 max_iters(::Oscillate) = 3
 
 @testset "non-convergence is detected and errors" begin
-    sci, _ = code_structured(Tuple{Int, Int}) do n::Int, a::Int
+    ir = structured(Tuple{Int, Int}) do n::Int, a::Int
         acc = a
         i = 0
         while i < n
@@ -404,14 +484,14 @@ max_iters(::Oscillate) = 3
             i += 1
         end
         return acc
-    end |> only
+    end
     err = try
-        analyze(Oscillate(), sci)
+        analyze(Oscillate(), ir)
         nothing
     catch e
         e
     end
-    @test err isa ErrorException
+    @test err isa cuTile.NotConverged
     # The diagnostic should name the analysis and surface a concrete
     # offending anchor to point the reader at what oscillated.
     @test occursin("Oscillate", err.msg)

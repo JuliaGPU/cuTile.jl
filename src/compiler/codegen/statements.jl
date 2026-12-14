@@ -1,77 +1,93 @@
 # statement emission
 
 """
-    emit_statement!(ctx, stmt, ssa_idx, result_type)
+    emit_statement!(ctx, op, k)
 
-Emit bytecode for a single SSA statement.
-The ssa_idx is the original Julia SSA index to store the result at.
+Emit bytecode for an operation that owns no regions, and store the value of its result.
 """
-function emit_statement!(ctx::CGCtx, @nospecialize(stmt), ssa_idx::Int, @nospecialize(result_type))
-    ctx.current_ssa_idx = ssa_idx
+function emit_statement!(ctx::CGCtx, op::Op, k::R.Kind)
+    ir = ctx.ir
+    res = R.results(ir, op)
+    result_type = isempty(res) ? Nothing : R.type(ir, res[1])
     tv = nothing
-    if stmt isa MakeTokenNode
+    # (the emitters take the arguments as a vector of their own: some consume it)
+    if haskey(FUNC_OF, k)
+        tv = emit_call!(ctx, FUNC_OF[k], collect(Any, R.operands(ir, op, :args)), result_type)
+    elseif k == k"julia.call"
+        func = callee(ir, op)
+        func === nothing && throw(IRError("Cannot resolve called function"))
+        tv = emit_call!(ctx, func, collect(Any, R.operands(ir, op, :args)), result_type)
+    elseif k == k"julia.invoke"
+        tv = emit_invoke!(ctx, op, result_type)
+    elseif k == K_MAKE_TOKEN
         tv = emit_make_token!(ctx)
-    elseif stmt isa JoinTokensNode
-        tv = emit_join_tokens!(ctx, stmt)
-    elseif stmt isa TokenResultNode
-        tv = emit_token_result!(ctx, stmt)
-    elseif stmt isa ThrowNode
-        tv = emit_throw!(ctx, stmt)
-    elseif stmt isa ReturnNode
-        emit_return!(ctx, stmt)
-    elseif stmt isa Expr
-        tv = emit_expr!(ctx, stmt, result_type)
-        if tv === nothing
-            # If emit_expr! returns nothing, try emit_value! for ghost values like tuples
-            tv = emit_value!(ctx, stmt)
+    elseif k == K_JOIN_TOKENS
+        tv = emit_join_tokens!(ctx, op)
+    elseif k == K_TOKEN_RESULT
+        tv = emit_token_result!(ctx, op)
+    elseif k == K_THROW
+        tv = emit_throw!(ctx, op)
+    elseif k == k"julia.value"
+        # a value in statement position
+        x = R.operand(ir, op, :value)
+        if x isa Absent
+            tv = emit_undef!(ctx, result_type)
+        elseif x isa Union{IRValue, GlobalRef} || x === Literal(nothing)
+            tv = emit_value!(ctx, x)
+        elseif x.value isa QuoteNode
+            tv = emit_constant!(ctx, x.value.value, result_type)
+        else
+            # a literal from constant folding or concrete evaluation
+            tv = emit_constant!(ctx, x.value, result_type)
+            tv === nothing && (tv = emit_value!(ctx, x))
         end
-    elseif stmt isa GlobalRef
-        tv = emit_value!(ctx, stmt)
-    elseif stmt isa QuoteNode
-        tv = emit_constant!(ctx, stmt.value, result_type)
-    elseif stmt isa Argument
-        tv = emit_value!(ctx, stmt)
-    elseif stmt isa SSAValue
-        tv = emit_value!(ctx, stmt)
-    elseif stmt isa PiNode
-        # PiNode is a type narrowing assertion - store the resolved value
-        tv = emit_value!(ctx, stmt)
-    elseif stmt isa Undef
-        tv = emit_value!(ctx, stmt)
-    elseif stmt === nothing
-        # Dead code elimination artifact — no value to register
+    elseif k == k"julia.pi"
+        # A pi narrows the type. If the narrowed type is Type{T}, extract T
+        T = R.attributes(ir, op).type
+        tv = T isa Type{<:Type} ? ghost_value(T, T.parameters[1]) :
+             emit_value!(ctx, R.operand(ir, op, :value))
+    elseif k == k"julia.new"
+        tv = emit_new!(ctx, op, result_type)
+    elseif k == k"julia.foreigncall"
+        throw(IRError("Foreign calls not supported in Tile IR"))
+    elseif k == k"julia.boundscheck"
+        # Keep the fallback consistent with the resolver pass.
+        tv = emit_constant!(ctx, boundscheck_value(ir, op), Bool)
+    elseif k == k"julia.static_parameter"
+        # Static type parameter reference (e.g., V in `f(::T{V}) where {V}`).
+        # Look up the concrete value from the method's sptypes.
+        idx = R.operands(ir, op)[1].value::Int
+        sp = ctx.julia.sptypes[idx]
+        sptyp = sp isa CC.VarState ? sp.typ : sp
+        tv = emit_value!(ctx, sptyp isa CC.Const ? sptyp.val : CC.widenconst(sptyp))
+    elseif k == k"julia.code_coverage_effect"
+        tv = record_coverage!(ctx)
     else
-        # Literal values from constant folding or concrete eval.
-        # Try emit_constant! first (numbers/ghost types), fall back to emit_value!.
-        tv = emit_constant!(ctx, stmt, result_type)
-        if tv === nothing
-            tv = emit_value!(ctx, stmt)
-        end
+        @warn "Unhandled operation" k
     end
-
-    # Store result by original Julia SSA index
-    if tv !== nothing
-        ctx.values[ssa_idx] = tv
-    end
+    tv === nothing || isempty(res) || (ctx[res[1]] = tv)
+    return
 end
 
-function emit_throw!(ctx::CGCtx, node::ThrowNode)
-    node.runtime || throw(IRError(node.message))
+function emit_throw!(ctx::CGCtx, op::Op)
+    (; message, runtime) = R.attributes(ctx.ir, op)
+    runtime || throw(IRError(message))
     cond = emit_value!(ctx, false)
-    encode_AssertOp!(ctx.cb, cond.v, node.message)
+    encode_AssertOp!(ctx.cb, cond.v, message)
     return nothing
 end
 
 """
-    emit_return!(ctx, node::ReturnNode)
+    emit_return!(ctx, op)
 
 Emit a return operation.
 """
-function emit_return!(ctx::CGCtx, node::ReturnNode)
-    if !isdefined(node, :val) || node.val === nothing || (node.val isa GlobalRef && node.val.name === :nothing)
+function emit_return!(ctx::CGCtx, op::Op)
+    x = R.operand(ctx.ir, op, :value)
+    if x === Literal(nothing) || (x isa GlobalRef && x.name === :nothing)
         encode_ReturnOp!(ctx.cb, Value[])
     else
-        tv = emit_value!(ctx, node.val)
+        tv = emit_value!(ctx, x)
         if tv !== nothing && !is_ghost(tv)
             encode_ReturnOp!(ctx.cb, [tv.v])
         else
@@ -81,7 +97,7 @@ function emit_return!(ctx::CGCtx, node::ReturnNode)
 end
 
 #=============================================================================
- Token IR node emission
+ Token emission
 =============================================================================#
 
 function emit_make_token!(ctx::CGCtx)
@@ -94,11 +110,11 @@ function emit_make_token!(ctx::CGCtx)
     return CGVal(v, token_type, TokenType)
 end
 
-function emit_join_tokens!(ctx::CGCtx, node::JoinTokensNode)
+function emit_join_tokens!(ctx::CGCtx, op::Op)
     tokens = Value[]
-    for tok_ref in node.tokens
-        tv = emit_value!(ctx, tok_ref)
-        tv === nothing && throw(IRError("JoinTokensNode: cannot resolve token operand $tok_ref"))
+    for o in R.operands(ctx.ir, op)
+        tv = emit_value!(ctx, o)
+        tv === nothing && throw(IRError("tile.join_tokens: cannot resolve token operand"))
         push!(tokens, tv.v)
     end
     # Deduplicate by identity (avoid join_tokens(%x, %x))
@@ -113,9 +129,10 @@ function emit_join_tokens!(ctx::CGCtx, node::JoinTokensNode)
     return CGVal(v, ctx.token_type, TokenType)
 end
 
-function emit_token_result!(ctx::CGCtx, node::TokenResultNode)
-    # The memory op at node.mem_op_ssa should have stored its result token
-    v = get(ctx.result_tokens, node.mem_op_ssa, nothing)
-    v === nothing && throw(IRError("TokenResultNode: no result token for memory op at SSA %$(node.mem_op_ssa)"))
+function emit_token_result!(ctx::CGCtx, op::Op)
+    # The memory operation named should have stored its result token
+    producer = R.operand(ctx.ir, op, :producer).op
+    v = get(ctx.result_tokens, producer, nothing)
+    v === nothing && throw(IRError("tile.token_result: no result token for memory operation $producer"))
     return CGVal(v, ctx.token_type, TokenType)
 end

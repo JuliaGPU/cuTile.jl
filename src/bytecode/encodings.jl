@@ -1269,8 +1269,9 @@ end
 Create a general loop operation with callback-based region building.
 Opcode: 65
 
-The body callback receives block arguments for loop-carried values.
-Use BreakOp to exit the loop and ContinueOp to continue iteration.
+The body callback receives block arguments for loop-carried values, of
+`carry_types` (by default the result types). Use BreakOp to exit the loop with
+values of the result types and ContinueOp to continue iteration.
 
 Example:
     results = encode_LoopOp!(cb, result_types, init_values) do block_args
@@ -1285,7 +1286,8 @@ Example:
     end
 """
 function encode_LoopOp!(body::Function, cb::CodeBuilder,
-                        result_types::Vector{TypeId}, init_values::Vector{Value})
+                        result_types::Vector{TypeId}, init_values::Vector{Value},
+                        carry_types::Vector{TypeId} = result_types)
     encode_varint!(cb.buf, Opcode.LoopOp)
     encode_typeid_seq!(cb.buf, result_types)
     encode_varint!(cb.buf, length(init_values))
@@ -1297,7 +1299,7 @@ function encode_LoopOp!(body::Function, cb::CodeBuilder,
     encode_varint!(cb.buf, 1)  # 1 region: body
 
     # Body region - block args are the loop-carried values
-    with_region(body, cb, result_types)
+    with_region(body, cb, carry_types)
 
     # Create result values
     num_results = length(result_types)

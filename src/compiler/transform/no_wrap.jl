@@ -9,63 +9,35 @@
 #
 # Tile IR encodes the flag as the `overflow` attribute on the
 # arithmetic op (`IntegerOverflow.{None, NSW, NUW, NW}`). The pass
-# stores its decision as an extra positional operand on the SCI
-# `Expr(:call|:invoke, addi, x, y)` — the addi/subi/muli emitters
-# read this trailing operand at codegen and forward it to
-# `encode_{Add,Sub,Mul}IOp!` as the overflow kwarg. Adding it after
-# inference is done is safe: type inference already accepted the
-# 2-arg form, and the codegen path resolves Exprs by raw operand
-# extraction, not Julia dispatch.
+# stores its decision as an extra trailing operand of the
+# `addi`/`subi`/`muli` call, which the emitters read at codegen and
+# forward to `encode_{Add,Sub,Mul}IOp!` as the overflow kwarg.
 #
 # An op already carrying an overflow operand is left alone — the
 # pass is idempotent.
 
 """
-    no_wrap_pass!(sci::StructuredIRCode, bounds_info::BoundsInfo)
+    no_wrap_pass!(ir, bounds_info::BoundsInfo)
 
-Walk every `addi`/`subi`/`muli` and attach the strongest
-`IntegerOverflow` flag the bounds analysis proves. Mutates the SCI in
-place by appending an `IntegerOverflow.T` value to each eligible
-instruction's operand list; the corresponding emitters read it as the
-overflow kwarg.
+Attach to every `addi`/`subi`/`muli` the strongest `IntegerOverflow`
+flag the bounds analysis proves, as a trailing operand that the
+emitters read as the overflow kwarg.
 """
-function no_wrap_pass!(sci::StructuredIRCode, bounds_info::BoundsInfo)
-    walk_no_wrap!(sci.entry, bounds_info)
-    return nothing
-end
-
-function walk_no_wrap!(block::Block, bounds_info::BoundsInfo)
-    for inst in instructions(block)
-        s = inst[:stmt]
-        if s isa ControlFlowOp
-            for sub in blocks(s)
-                walk_no_wrap!(sub, bounds_info)
-            end
-            continue
-        end
-        s isa Expr || continue
-        try_attach_no_wrap!(block, inst, bounds_info)
+function no_wrap_pass!(ir::R.IR, bounds_info::BoundsInfo)
+    R.walk(ir) do op
+        func = callee(ir, op)
+        func === nothing && return
+        ops = R.operands(ir, op, :args)
+        is_no_wrap_eligible(func) || return
+        length(ops) == 2 || return  # already annotated, leave alone
+        width = result_int_width(R.type(ir, result(ir, op)))
+        width === nothing && return
+        flag = prove_no_wrap(func, width, bounds(bounds_info, ops[1]),
+                             bounds(bounds_info, ops[2]))
+        flag === IntegerOverflow.None && return
+        append_operand!(ir, op, Literal(flag))
     end
-end
-
-function try_attach_no_wrap!(block::Block, inst::Instruction, bounds_info::BoundsInfo)
-    call = resolve_call(block, inst)
-    call === nothing && return
-    func, ops = call
-    is_no_wrap_eligible(func) || return
-    length(ops) == 2 || return  # already annotated, leave alone
-
-    width = result_int_width(inst[:type])
-    width === nothing && return
-
-    a = bounds(bounds_info, ops[1])
-    b = bounds(bounds_info, ops[2])
-
-    flag = prove_no_wrap(func, width, a, b)
-    flag === IntegerOverflow.None && return
-
-    push!(inst[:stmt].args, flag)
-    return
+    return nothing
 end
 
 is_no_wrap_eligible(@nospecialize(func)) =

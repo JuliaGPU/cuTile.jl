@@ -1,15 +1,7 @@
 module cuTile
 
-using IRStructurizer
-using IRStructurizer: Block, ControlFlowOp, BlockArgument,
-                      YieldOp, ContinueOp, BreakOp, ConditionOp,
-                      IfOp, ForOp, WhileOp, LoopOp, Undef,
-                      SourceLocation
-import IRStructurizer: operands, replace_uses!, insert_before!
-
-using Base: compilerbarrier, donotdelete
-using Core: MethodInstance, CodeInfo, SSAValue, Argument,
-            ReturnNode, PiNode, PhiNode, QuoteNode, GlobalRef
+using Base: donotdelete
+using Core: MethodInstance, SSAValue, Argument, PhiNode, QuoteNode, GlobalRef
 using Core.Compiler
 const CC = Core.Compiler
 
@@ -43,6 +35,7 @@ include("language/kernel_state.jl")
 
 # Compiler implementation
 include("compiler/interpreter.jl")
+include("compiler/ir.jl")
 include("compiler/driver.jl")
 include("compiler/reflection.jl")
 include("compiler/utils.jl")
@@ -56,8 +49,7 @@ include("compiler/analysis/divisibility.jl")
 include("compiler/analysis/bounds.jl")
 include("compiler/analysis/assume.jl")
 include("compiler/transform/tuple_phis.jl")
-include("compiler/transform/rewriter.jl")
-include("compiler/transform/rewrite.jl")
+include("compiler/transform/returns.jl")
 include("compiler/transform/boundscheck.jl")
 include("compiler/transform/throws.jl")
 include("compiler/transform/canonicalize.jl")
@@ -65,14 +57,10 @@ include("compiler/transform/fpmode.jl")
 include("compiler/transform/constant_branches.jl")
 include("compiler/transform/loop_guards.jl")
 include("compiler/transform/if_conversion.jl")
-include("compiler/transform/control_flow.jl")
 include("compiler/transform/token_keys.jl")
 include("compiler/transform/token_order.jl")
 include("compiler/transform/random.jl")
-include("compiler/transform/cse.jl")
 include("compiler/transform/no_wrap.jl")
-include("compiler/transform/licm.jl")
-include("compiler/transform/dce.jl")
 include("compiler/transform/pipeline.jl")
 include("compiler/codegen/debug.jl")
 include("compiler/codegen/errors.jl")
@@ -130,6 +118,7 @@ end
 
 function __init__()
     _initialization_world[] = Base.get_world_counter()
+    register_tile_dialect()
     if !isempty(stale_cache_preferences)
         @warn """The cuTile preference(s) $(join(stale_cache_preferences, ", ")) no longer apply: \
                  compiled kernels are stored in Julia's object cache. Use the \
@@ -138,6 +127,9 @@ function __init__()
     end
     return
 end
+
+# every intrinsic is defined by now
+register_tile_dialect()
 
 include("precompile.jl")
 
