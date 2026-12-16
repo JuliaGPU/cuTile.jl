@@ -425,6 +425,29 @@ world_kernel() = world_helper()
         @test last(only(ct.code_structured(world_probe, Tuple{}))) === WorldProbe
     end
 
+    # in a new process, because the compiler can't be frozen again
+    @testset "unfreeze_compiler!" begin
+        script = """
+            using Test
+            import cuTile as ct, GPUCompiler
+            struct WorldProbe end
+            world_probe() = WorldProbe()
+            ir, rettype = only(ct.code_typed(world_probe, Tuple{}))
+            old_world = Base.get_world_counter()
+            ct.emit_structured(::ct.CC.IRCode, ::Type{WorldProbe}) =
+                error("compiler method defined after cuTile loaded")
+            GPUCompiler.unfreeze_compiler!()
+            @test_throws "defined after cuTile loaded" ct.code_structured(ir, rettype)
+            @test_throws "defined after cuTile loaded" ct.code_structured(world_probe, Tuple{})
+            # the compiler runs in the world of its caller, not the latest one
+            @test last(only(Base.invoke_in_world(old_world, ct.code_structured,
+                                                 ir, rettype))) === WorldProbe
+            """
+        project = dirname(Base.active_project())
+        cmd = `$(Base.julia_cmd()) --startup-file=no --project=$project -e $script`
+        @test success(pipeline(cmd; stdout, stderr))
+    end
+
     @testset "kernels are looked up in the latest world" begin
         @test last(only(ct.code_typed(world_kernel, Tuple{}))) === Int
         world = Base.get_world_counter()
