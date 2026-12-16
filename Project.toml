@@ -30,6 +30,9 @@ TOML = "fa267f1f-6049-4f14-aa54-33bafae1ed76"
 DLFP8Types = "f4c16678-4a16-415b-82ef-ed337c5d6c7c"
 Microfloats = "31c70f10-a750-4521-b13c-797315ae2933"
 
+[sources]
+GPUCompiler = {url = "https://github.com/JuliaGPU/GPUCompiler.jl", rev = "tb/compiler-world"}
+
 [extensions]
 DLFP8TypesExt = "DLFP8Types"
 MicrofloatsExt = "Microfloats"
@@ -43,7 +46,7 @@ CompilerCaching = "0.6.1"
 DLFP8Types = "0.1.0"
 EnumX = "1.0"
 GPUArrays = "11, 12"
-GPUCompiler = "2.18"
+GPUCompiler = "2.30"
 GPUToolbox = "3"
 IRStructurizer = "0.7, 0.8"
 Microfloats = "0.2.6"
