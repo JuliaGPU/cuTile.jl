@@ -221,15 +221,17 @@ function emit_structured(ir::CC.IRCode, rettype)
 end
 
 """
-    emit_tile(job::TileJob, sci, rettype, kernel_meta; debuginfo=true) -> (; bytecode, opt_level, tilelibs)
-    emit_tile(job::TileJob, [ci]; debuginfo=true) -> (; bytecode, opt_level, tilelibs)
+    emit_tile(job::TileJob, sci, rettype, kernel_meta; debuginfo=true) -> (; bytecode, opt_level, tilelibs, simt)
+    emit_tile(job::TileJob, [ci]; debuginfo=true) -> (; bytecode, opt_level, tilelibs, simt)
 
 Tile IR phase: generate bytecode from StructuredIRCode, resolving the job's
 hints against the kernel's `@compiler_options`. Also returns what the assembler
 needs besides the bytecode: the resolved `tileiras` optimization level, and the
-tile libraries that the emitted foreign calls link, sorted by path. The
-one-argument form runs the preceding stages first. With `debuginfo=false`, the
-bytecode carries no source locations.
+tile libraries that the emitted foreign calls link, sorted by path, including
+those generated for SIMT functions. `simt` lists the code that CUDA.jl compiled
+for these in the job's world, which the CUBIN depends on (see
+`SIMTDependency`). The one-argument form runs the preceding stages first. With
+`debuginfo=false`, the bytecode carries no source locations.
 """
 function emit_tile(job::TileJob, sci::StructuredIRCode, rettype, kernel_meta::Dict{Symbol,Any};
                    debuginfo::Bool=true)
@@ -244,15 +246,16 @@ function emit_tile(job::TileJob, sci::StructuredIRCode, rettype, kernel_meta::Di
     opt_level = something(hint(:opt_level, params.opt_level), 3)
 
     tilelibs = Tilelib[]
+    simt = SIMTEmission(job.world)
     bytecode = write_bytecode!(1; version=target.bytecode_version) do writer, func_buf
         emit_kernel!(writer, func_buf, sci, rettype;
                      name, sm_arch=target.sm_arch, hints,
                      cache=inference_cache(job),
                      const_argtypes=const_argtypes_vector(job),
-                     alias_groups=job.config.alias_groups, debuginfo, tilelibs)
+                     alias_groups=job.config.alias_groups, debuginfo, tilelibs, simt)
     end
     sort!(tilelibs; by=lib -> lib.path)
-    return (; bytecode, opt_level, tilelibs)
+    return (; bytecode, opt_level, tilelibs, simt=simt_dependencies(simt))
 end
 
 function emit_tile(job::TileJob, ci::Core.CodeInstance=infer(job); debuginfo::Bool=true)
@@ -274,12 +277,15 @@ function compile(job::TileJob, ci::Core.CodeInstance=infer(job))
 end
 
 # `compile` without reporting the job to the hook.
-function compile_unhooked(job::TileJob, ci::Core.CodeInstance)
+compile_unhooked(job::TileJob, ci::Core.CodeInstance) = first(compile_with_dependencies(job, ci))
+
+# The CUBIN of a job, and the SIMT dependencies it was compiled with.
+function compile_with_dependencies(job::TileJob, ci::Core.CodeInstance)
     (; sm_arch, bytecode_version) = job.config.target
     validate_tileiras_target(bytecode_version)
-    (; bytecode, opt_level, tilelibs) = emit_tile(job, ci)
+    (; bytecode, opt_level, tilelibs, simt) = emit_tile(job, ci)
     dump_bytecode(job.source, bytecode)
-    return assemble(bytecode, sm_arch, opt_level, tilelibs)
+    return assemble(bytecode, sm_arch, opt_level, tilelibs), simt
 end
 
 
