@@ -96,15 +96,16 @@ spec4d = ct.ArraySpec{4}(16, true)
         end
 
         # A combiner that returns from inside a branch: the branch yields the
-        # returned value.
+        # returned value, and is flattened into a select.
         @test @filecheck begin
             @check_label "entry"
             code_tiled(Tuple{ct.TileArray{Float32,1,Int32,spec1d}}) do a
                 tile = ct.load(a, ct.bid(1), (16,))
                 @check "scan"
-                @check "[[IF:%[0-9]+]] = if"
+                @check_not "= if"
                 @check "addf"
-                @check "yield [[IF]]"
+                @check "[[SEL:%[0-9]+]] = select"
+                @check "yield [[SEL]]"
                 r = accumulate(tile; dims=1, init=0.0f0) do acc, elem
                     elem > 100.0f0 && return acc
                     return acc + elem
@@ -1141,16 +1142,16 @@ spec4d = ct.ArraySpec{4}(16, true)
         end
 
         # A combiner that returns from inside a branch: the branch yields the
-        # returned value.
+        # returned value, and nested branches are flattened into selects.
         @test @filecheck begin
             @check_label "entry"
             code_tiled(Tuple{ct.TileArray{Float32,2,Int32,spec2d}}) do a
                 tile = ct.load(a, ct.bid(1), (4, 16))
                 @check "reduce"
-                @check "[[OUTER:%[0-9]+]] = if"
-                @check "[[INNER:%[0-9]+]] = if"
+                @check_not "= if"
                 @check "addf"
-                @check "yield [[INNER]]"
+                @check "[[INNER:%[0-9]+]] = select"
+                @check "[[OUTER:%[0-9]+]] = select %{{[0-9]+}}, [[INNER]],"
                 @check "yield [[OUTER]]"
                 r = reduce(tile; dims=2, init=0.0f0) do acc, elem
                     if elem > 0.0f0
@@ -1173,8 +1174,10 @@ spec4d = ct.ArraySpec{4}(16, true)
                 vals = ct.load(a, ct.bid(1), (4, 16))
                 idxs = ct.load(b, ct.bid(1), (4, 16))
                 @check "reduce"
-                @check "[[IF:%[0-9]+]]:2 = if {{.*}} -> (tile<f32>, tile<i32>)"
-                @check "yield [[IF]]#0, [[IF]]#1"
+                @check_not "= if"
+                @check "[[VAL:%[0-9]+]] = select {{.*}} tile<f32>"
+                @check "[[IDX:%[0-9]+]] = select {{.*}} tile<i32>"
+                @check "yield [[VAL]], [[IDX]]"
                 r = mapreduce(identity, (x, y) -> x[1] >= y[1] ? x : y, vals, idxs;
                               dims=2, init=(-Inf32, Int32(0)))
                 Base.donotdelete(r)
@@ -1233,6 +1236,19 @@ spec4d = ct.ArraySpec{4}(16, true)
             ct.store(a, ct.bid(1), r)
             return
         end
+        @test_throws "an assertion (\"negative\") is not supported in the combiner of a reduction" code_tiled(
+            Tuple{ct.TileArray{Float32,2,Int32,spec2d}}) do a
+            tile = ct.load(a, ct.bid(1), (4, 16))
+            r = reduce(tile; dims=2, init=0.0f0) do acc, elem
+                if elem > 0.0f0
+                    ct.@assert acc >= 0.0f0 "negative"
+                    return acc + elem
+                end
+                return acc
+            end
+            ct.store(a, ct.bid(1), r)
+            return
+        end
         @test_throws "a throw (ArgumentError: negative) is not supported in the combiner of a reduction" code_tiled(
             Tuple{ct.TileArray{Float32,2,Int32,spec2d}}) do a
             tile = ct.load(a, ct.bid(1), (4, 16))
@@ -1254,13 +1270,15 @@ spec4d = ct.ArraySpec{4}(16, true)
             return
         end
         # Its verifier rejects a loop there too, even one without side effects,
-        # but accepts a branch.
+        # and tileiras 13.3 also rejects a branch, so the branch is flattened
+        # into a select.
         @test @filecheck begin
             @check_label "entry"
             code_tiled(Tuple{ct.TileArray{Float32,2,Int32,spec2d}}) do a
                 tile = ct.load(a, ct.bid(1), (4, 16))
                 @check "reduce"
-                @check "= if"
+                @check_not "= if"
+                @check "select"
                 r = reduce(tile; dims=2, init=0.0f0) do acc, elem
                     if elem > acc
                         y = acc * 2.0f0 + elem
