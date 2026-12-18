@@ -91,3 +91,24 @@ end
         code_tiled(kernel, argtypes)
     end
 end
+
+@testset "dce — branch that only returns" begin
+    # The `||` sends both of its true edges to the store, so the return sits in
+    # a nested branch with no other effect. It decides whether the store runs.
+    spec = ct.ArraySpec{1}(16, true)
+    @test @filecheck begin
+        @check_label "entry"
+        @check "if"
+        @check "if"
+        @check "return"
+        @check "store_view_tko"
+        code_tiled(Tuple{ct.TileArray{Float32,1,Int32,spec}, Float32, Float32}) do a, x, y
+            if x > 0f0 || y > 0f0
+            else
+                return
+            end
+            ct.store(a, ct.bid(1), ct.load(a, ct.bid(1), (16,)))
+            return
+        end
+    end
+end

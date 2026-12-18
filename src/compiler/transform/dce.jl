@@ -310,6 +310,9 @@ function _build_terminator_deps!(graph, roots, term, block,
         end
 
     elseif term isa ReturnNode
+        # A return from a nested region skips whatever follows its parent, so
+        # the branch or loop holding it is live even if it has no other effect.
+        innermost_cf !== nothing && push!(roots, innermost_cf)
         if isdefined(term, :val) && is_trackable_value(term.val)
             push!(roots, term.val)
         end

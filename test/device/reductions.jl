@@ -161,6 +161,37 @@ end
     @test Array(c) == accumulate(maxof, a_cpu; dims=2, init=-Inf32)
 end
 
+@testset "combiner that returns early from a short-circuit condition" begin
+    # A maximum that skips NaNs, so NaN is its identity. Both edges of the
+    # `||` that are taken lead to the same `return acc`.
+    function nanmax(acc, elem)
+        if isnan(elem) || elem <= acc
+            return acc
+        end
+        return elem
+    end
+    function short_circuit_kernel(a::ct.TileArray{Float32,2}, b::ct.TileArray{Float32,1},
+                                  c::ct.TileArray{Float32,2})
+        pid = ct.bid(1)
+        tile = ct.load(a, (pid, 1), (1, 128))
+        ct.store(b, pid, reduce(nanmax, tile; dims=2, init=NaN32))
+        ct.store(c, (pid, 1), accumulate(nanmax, tile; dims=2, init=NaN32))
+        return
+    end
+
+    m, n = 64, 128
+    a_cpu = randn(Float32, m, n)
+    a_cpu[rand(1:m*n, m*n ÷ 4)] .= NaN32
+    a = CuArray(a_cpu)
+    b = CUDA.zeros(Float32, m)
+    c = CUDA.zeros(Float32, m, n)
+
+    @cuda backend=cuTile blocks=m short_circuit_kernel(a, b, c)
+
+    @test isequal(Array(b), vec(reduce(nanmax, a_cpu; dims=2, init=NaN32)))
+    @test isequal(Array(c), accumulate(nanmax, a_cpu; dims=2, init=NaN32))
+end
+
 @testset "combiner that returns a tuple from a branch" begin
     # argmax over (value, index) pairs; ties go to the smaller index.
     function argmax_pair(x, y)
