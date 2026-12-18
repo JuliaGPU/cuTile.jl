@@ -39,6 +39,7 @@ include("bytecode/basic.jl")
 include("bytecode/types.jl")
 include("bytecode/writer.jl")
 include("bytecode/encodings.jl")
+include("bytecode/preview.jl")
 
 # Language definitions
 include("language/types.jl")
