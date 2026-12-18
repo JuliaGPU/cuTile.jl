@@ -75,6 +75,9 @@ releases](https://github.com/JuliaGPU/cuTile.jl/releases).
   range: an `Int64` index past `typemax(Int32)` into an `Int32`-indexed array,
   or index `UInt8(0)`, which became element 256
   ([#415](https://github.com/JuliaGPU/cuTile.jl/pull/415)).
+- A kernel keeps an early return whose branch does nothing else, as the `||`
+  in `if x > 0 || y > 0 else return end` produces. The code after the
+  branch used to run regardless of the condition.
 
 
 ## v1.2 (December 2026)
