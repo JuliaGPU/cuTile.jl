@@ -160,10 +160,13 @@ mutable struct CodeBuilder
     next_value_id::Int
     cur_debug_attr::DebugAttrId
     num_ops::Int
+    # Set when a preview operation is encoded; shared with the module's writer,
+    # which marks the bytecode as preview bytecode in its header.
+    uses_preview::Base.RefValue{Bool}
 end
 
 function CodeBuilder(string_table::StringTable, constant_table::ConstantTable,
-                     type_table::TypeTable)
+                     type_table::TypeTable, uses_preview::Base.RefValue{Bool}=Ref(false))
     CodeBuilder(
         UInt8[],
         string_table,
@@ -172,7 +175,8 @@ function CodeBuilder(string_table::StringTable, constant_table::ConstantTable,
         DebugAttrId[],
         0,
         DebugAttrId(0),  # No debug info
-        0
+        0,
+        uses_preview
     )
 end
 
@@ -456,6 +460,7 @@ mutable struct BytecodeWriter
     debug_attr_table::DebugAttrTable
     debug_info::Vector{Vector{DebugAttrId}}
     num_functions::Int
+    uses_preview::Base.RefValue{Bool}
 end
 
 function BytecodeWriter(; version::VersionNumber)
@@ -467,22 +472,26 @@ function BytecodeWriter(; version::VersionNumber)
         TypeTable(; version),
         DebugAttrTable(string_table; version),
         Vector{Vector{DebugAttrId}}[],
-        0
+        0,
+        Ref(false)
     )
 end
 
 bytecode_version(writer::BytecodeWriter) = bytecode_version(writer.type_table)
 
 """
-Write the bytecode header.
+Write the bytecode header. Bit 0 of the 16-bit version tag after major and minor
+marks bytecode that uses preview features, which `tileiras` only accepts with
+the corresponding `--preview` flag.
 """
-function write_header!(buf::Vector{UInt8}, version::VersionNumber)
+function write_header!(buf::Vector{UInt8}, version::VersionNumber; preview::Bool=false)
     append!(buf, MAGIC)
     push!(buf, UInt8(version.major))
     push!(buf, UInt8(version.minor))
-    # Patch as 2-byte little-endian
-    push!(buf, UInt8(version.patch & 0xff))
-    push!(buf, UInt8((version.patch >> 8) & 0xff))
+    # 2-byte little-endian tag
+    tag = version.patch | preview
+    push!(buf, UInt8(tag & 0xff))
+    push!(buf, UInt8((tag >> 8) & 0xff))
 end
 
 """
@@ -586,7 +595,7 @@ function write_bytecode!(f::Function, num_functions::Int;
 
     # Build final output
     buf = UInt8[]
-    write_header!(buf, version)
+    write_header!(buf, version; preview=writer.uses_preview[])
 
     # Sections in order: Func, Global (if any), Constant, Debug, Type, String, End
     write_section!(buf, Section.Func, func_buf, 8)
@@ -670,7 +679,8 @@ function add_function!(writer::BytecodeWriter, func_buf::Vector{UInt8},
     end
 
     # Create code builder for function body
-    cb = CodeBuilder(writer.string_table, writer.constant_table, writer.type_table)
+    cb = CodeBuilder(writer.string_table, writer.constant_table, writer.type_table,
+                     writer.uses_preview)
 
     return cb
 end

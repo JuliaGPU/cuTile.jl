@@ -30,7 +30,8 @@ function classify_memory_op(resolved_func)
            resolved_func === Intrinsics.store_gather_scatter_view ||
            resolved_func === Intrinsics.store_ptr_tko
         return MEM_STORE
-    elseif resolved_func === Intrinsics.print_tko || is_gdc_intrinsic(resolved_func)
+    elseif resolved_func === Intrinsics.print_tko || is_gdc_intrinsic(resolved_func) ||
+           resolved_func === Intrinsics.foreign_call
         return MEM_STORE
     elseif is_atomic_intrinsic(resolved_func) || is_atomic_red_view(resolved_func)
         return MEM_STORE

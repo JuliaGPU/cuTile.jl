@@ -108,6 +108,7 @@ module Opcode
     const GdcWaitTkoOp = 120 # since 13.4
     const FPowIOp = 121      # since 13.4 (130 in development toolchains)
     # 122 (MemoryFenceAliasTkoOp) not implemented
+    const PreviewCallOp = 16386  # SIMT preview, see `SIMT_PREVIEW_VERSION`
 end
 
 # Enums for operation attributes
@@ -238,6 +239,10 @@ module AttributeTag
     const Dictionary = 0x0a
     const OptimizationHints = 0x0b
     const Bounded = 0x0c
+    # SIMT preview: constant parameters of `PreviewCallOp`
+    const PreviewExprInt = 0xd1
+    const PreviewConcreteType = 0xdb
+    const PreviewExprConstStr = 0xe4
 end
 
 #=============================================================================
@@ -390,6 +395,63 @@ function encode_PrintTkoOp!(cb::CodeBuilder,
     num_results = bytecode_version(cb) >= v"13.2" ? 1 : 0
     result = new_op!(cb, num_results)
     return result  # Value for v13.2+, nothing for v13.1
+end
+
+"""
+    SIMT_PREVIEW_VERSION
+
+The only bytecode version in which cuTile emits the SIMT preview operations
+(`cuda_tile.preview.call`). Preview bytecode is accepted only by a `tileiras` of
+the same major and minor version, and NVIDIA may change or remove the preview in
+any release, so supporting a newer bytecode version does not extend it.
+"""
+const SIMT_PREVIEW_VERSION = v"13.5"
+
+is_simt_preview_version(version::VersionNumber) =
+    VersionNumber(version.major, version.minor) == SIMT_PREVIEW_VERSION
+
+"""
+    encode_PreviewCallOp!(cb, result_types, operands, callee, const_args) -> Vector{Value}
+
+Call the external function `callee`, which a library linked by `tileiras`
+provides. `operands` ends with the input token and `result_types` with the
+result token; the results are returned in the same order. `const_args` holds
+integers, strings and element types, passed to the provider as constant
+parameters. Marks the module as preview bytecode.
+Opcode: 16386
+"""
+function encode_PreviewCallOp!(cb::CodeBuilder, result_types::Vector{TypeId},
+                               operands::Vector{Value}, callee::String, const_args)
+    is_simt_preview_version(bytecode_version(cb)) ||
+        throw(IRError("cuda_tile.preview.call requires Tile IR v$SIMT_PREVIEW_VERSION, " *
+                      "got v$(bytecode_version(cb))"))
+    encode_varint!(cb.buf, Opcode.PreviewCallOp)
+    encode_typeid_seq!(cb.buf, result_types)
+    # Flags: no argument or result attributes
+    encode_varint!(cb.buf, 0)
+    encode_opattr_str!(cb, callee)
+    encode_varint!(cb.buf, length(const_args))
+    for arg in const_args
+        encode_preview_const_arg!(cb, arg)
+    end
+    encode_sized_operands!(cb.buf, operands)
+    cb.uses_preview[] = true
+    results = new_op!(cb, length(result_types))
+    return results isa Value ? [results] : collect(Value, results)
+end
+
+function encode_preview_const_arg!(cb::CodeBuilder, x::Integer)
+    encode_varint!(cb.buf, AttributeTag.PreviewExprInt)
+    # The attribute holds a 64-bit integer: `tileiras` reads larger values as 0.
+    encode_signed_varint!(cb.buf, Int64(x))
+end
+function encode_preview_const_arg!(cb::CodeBuilder, x::String)
+    encode_varint!(cb.buf, AttributeTag.PreviewExprConstStr)
+    encode_varint!(cb.buf, cb.string_table[x].id)
+end
+function encode_preview_const_arg!(cb::CodeBuilder, T::Type)
+    encode_varint!(cb.buf, AttributeTag.PreviewConcreteType)
+    encode_typeid!(cb.buf, lookup_dtype!(cb.type_table, T))
 end
 
 """

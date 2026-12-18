@@ -122,6 +122,55 @@ end
     end
 end
 
+@testset "SIMT preview call encoding" begin
+    cb = make_builder(v"13.5")
+    results = cuTile.encode_PreviewCallOp!(
+        cb, [cuTile.TypeId(3), cuTile.TypeId(4)], [cuTile.Value(1), cuTile.Value(2)],
+        "fft", (2, -1, "lower", Float32))
+    @test results == [cuTile.Value(0), cuTile.Value(1)]
+    f32 = cuTile.lookup_dtype!(cb.type_table, Float32)
+    @test cb.buf == UInt8[
+        0x82, 0x80, 0x01,           # opcode 16386
+        2, 3, 4,                    # result types: data, token
+        0,                          # flags: no argument or result attributes
+        0,                          # callee (string 0)
+        4,                          # constant parameters:
+        0xd1, 0x01, 0x04,           #   2
+        0xd1, 0x01, 0x01,           #   -1, zigzagged
+        0xe4, 0x01, 1,              #   "lower" (string 1)
+        0xdb, 0x01, f32.id,         #   Float32
+        2, 1, 2,                    # operands: input, token
+    ]
+    @test cb.uses_preview[]
+
+    # Without data results, the call only produces its token.
+    cb = make_builder(v"13.5")
+    @test cuTile.encode_PreviewCallOp!(cb, [cuTile.TypeId(4)], [cuTile.Value(1)],
+                                       "f", ()) == [cuTile.Value(0)]
+    @test cb.buf == UInt8[0x82, 0x80, 0x01, 1, 4, 0, 0, 0, 1, 1]
+
+    @test_throws "requires Tile IR v13.5" cuTile.encode_PreviewCallOp!(
+        make_builder(v"13.4"), [cuTile.TypeId(4)], [cuTile.Value(1)], "f", ())
+    # Integer parameters are 64-bit.
+    @test_throws InexactError cuTile.encode_PreviewCallOp!(
+        make_builder(v"13.5"), [cuTile.TypeId(4)], [cuTile.Value(1)], "f", (UInt64(1) << 63,))
+
+    # The header's version tag marks bytecode with a preview operation.
+    function module_bytes(preview)
+        cuTile.write_bytecode!(1; version=v"13.5") do writer, func_buf
+            cb = cuTile.add_function!(writer, func_buf, "k", cuTile.TypeId[], cuTile.TypeId[])
+            if preview
+                token = cuTile.encode_MakeTokenOp!(cb, cuTile.Token(writer.type_table))
+                cuTile.encode_PreviewCallOp!(cb, [cuTile.Token(writer.type_table)],
+                                             [token], "f", ())
+            end
+            cuTile.finalize_function!(func_buf, cb, writer.debug_info)
+        end
+    end
+    @test module_bytes(false)[9:12] == UInt8[13, 5, 0x00, 0x00]
+    @test module_bytes(true)[9:12] == UInt8[13, 5, 0x01, 0x00]
+end
+
 @testset "Multi-byte simple type tags" begin
     # F8E5M3FNU's tag (130) is varint-encoded over two bytes.
     tt = cuTile.TypeTable(; version=v"13.4")

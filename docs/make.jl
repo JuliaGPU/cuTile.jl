@@ -36,6 +36,7 @@ function main()
                 "man/atomics.md",
                 "man/memory_model.md",
                 "man/random.md",
+                "man/simt.md",
                 "man/host.md",
                 "man/performance.md",
                 "man/compatibility.md",

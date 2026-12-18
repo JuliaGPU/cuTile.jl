@@ -2,10 +2,11 @@
 
 """
     emit_kernel!(writer, func_buf, sci, rettype; name, sm_arch, hints=EntryHints(), const_argtypes=nothing,
-                 debuginfo=true)
+                 debuginfo=true, tilelibs=Tilelib[])
 
 Compile a StructuredIRCode to Tile IR bytecode. With `debuginfo=false`, no
-source locations are recorded.
+source locations are recorded. The tile libraries of the emitted foreign calls
+are added to `tilelibs`.
 
 When `const_argtypes` is provided, arguments with `CC.Const` entries are treated
 as compile-time constants: no kernel parameter is generated and a ConstantOp is
@@ -20,13 +21,14 @@ Base.@nospecializeinfer function emit_kernel!(writer::BytecodeWriter, func_buf::
                                               cache::CacheView,
                                               @nospecialize(const_argtypes::Union{Vector{Any}, Nothing} = nothing),
                                               @nospecialize(alias_groups::AliasGroups = ()),
-                                              debuginfo::Bool = true)
+                                              debuginfo::Bool = true,
+                                              tilelibs::Vector{Tilelib} = Tilelib[])
     tt = writer.type_table
     cb = CodeBuilder(writer.string_table, writer.constant_table, tt)
 
     debug_emitter = debuginfo ? DebugInfoEmitter(writer.debug_attr_table) : nothing
 
-    ctx = CGCtx(; cb, sci, sm_arch, cache, debug_emitter, linkage_name=name)
+    ctx = CGCtx(; cb, sci, sm_arch, cache, debug_emitter, linkage_name=name, tilelibs)
 
     # Determine which argument positions are const-seeded
     # const_argtypes is 1-indexed: [f, arg2, arg3, ...]
@@ -469,7 +471,7 @@ function emit_subprogram!(ctx::CGCtx, func, arg_types::Vector,
     sub_ctx = CGCtx(; cb=ctx.cb, sci,
                       ctx.token_type,
                       ctx.type_cache, ctx.sm_arch,
-                      ctx.cache)
+                      ctx.cache, ctx.tilelibs)
     sub_ctx.divby_info = sub_divby
     sub_ctx.bounds_info = sub_bounds
 
