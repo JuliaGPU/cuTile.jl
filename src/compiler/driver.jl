@@ -221,14 +221,15 @@ function emit_structured(ir::CC.IRCode, rettype)
 end
 
 """
-    emit_tile(job::TileJob, sci, rettype, kernel_meta; debuginfo=true) -> (; bytecode, opt_level)
-    emit_tile(job::TileJob, [ci]; debuginfo=true) -> (; bytecode, opt_level)
+    emit_tile(job::TileJob, sci, rettype, kernel_meta; debuginfo=true) -> (; bytecode, opt_level, tilelibs)
+    emit_tile(job::TileJob, [ci]; debuginfo=true) -> (; bytecode, opt_level, tilelibs)
 
 Tile IR phase: generate bytecode from StructuredIRCode, resolving the job's
-hints against the kernel's `@compiler_options`. Also returns the resolved
-`tileiras` optimization level, which is a flag to the assembler rather than
-part of the bytecode. The one-argument form runs the preceding stages first.
-With `debuginfo=false`, the bytecode carries no source locations.
+hints against the kernel's `@compiler_options`. Also returns what the assembler
+needs besides the bytecode: the resolved `tileiras` optimization level, and the
+tile libraries that the emitted foreign calls link, sorted by path. The
+one-argument form runs the preceding stages first. With `debuginfo=false`, the
+bytecode carries no source locations.
 """
 function emit_tile(job::TileJob, sci::StructuredIRCode, rettype, kernel_meta::Dict{Symbol,Any};
                    debuginfo::Bool=true)
@@ -242,14 +243,16 @@ function emit_tile(job::TileJob, sci::StructuredIRCode, rettype, kernel_meta::Di
                        hint(:num_worker_warps, params.num_worker_warps))
     opt_level = something(hint(:opt_level, params.opt_level), 3)
 
+    tilelibs = Tilelib[]
     bytecode = write_bytecode!(1; version=target.bytecode_version) do writer, func_buf
         emit_kernel!(writer, func_buf, sci, rettype;
                      name, sm_arch=target.sm_arch, hints,
                      cache=inference_cache(job),
                      const_argtypes=const_argtypes_vector(job),
-                     alias_groups=job.config.alias_groups, debuginfo)
+                     alias_groups=job.config.alias_groups, debuginfo, tilelibs)
     end
-    return (; bytecode, opt_level)
+    sort!(tilelibs; by=lib -> lib.path)
+    return (; bytecode, opt_level, tilelibs)
 end
 
 function emit_tile(job::TileJob, ci::Core.CodeInstance=infer(job); debuginfo::Bool=true)
@@ -274,9 +277,9 @@ end
 function compile_unhooked(job::TileJob, ci::Core.CodeInstance)
     (; sm_arch, bytecode_version) = job.config.target
     validate_tileiras_target(bytecode_version)
-    (; bytecode, opt_level) = emit_tile(job, ci)
+    (; bytecode, opt_level, tilelibs) = emit_tile(job, ci)
     dump_bytecode(job.source, bytecode)
-    return assemble(bytecode, sm_arch, opt_level)
+    return assemble(bytecode, sm_arch, opt_level, tilelibs)
 end
 
 

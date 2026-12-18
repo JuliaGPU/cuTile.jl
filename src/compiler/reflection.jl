@@ -7,7 +7,7 @@ public code_typed, code_ircode, code_structured
 public code_ptx, code_sass
 
 function disassemble_tileir(bytecode::Vector{UInt8}, version::VersionNumber;
-                            debuginfo::Bool=false)::String
+                            debuginfo::Bool=false, preview::Bool=false)::String
     validate_bytecode_version(version)
     disassembler_version = tileir_disassembler_version()
     version <= disassembler_version || throw(ArgumentError(
@@ -17,7 +17,8 @@ function disassemble_tileir(bytecode::Vector{UInt8}, version::VersionNumber;
     mktempdir() do dir
         input_path = joinpath(dir, "kernel.tile")
         write(input_path, bytecode)
-        read(`$disasm $input_path`, String)
+        flags = preview ? `--preview=simt` : ``
+        read(`$disasm $flags $input_path`, String)
     end
 end
 
@@ -209,14 +210,16 @@ Set `remarks=true` to also run `tileiras` and print its optimization remarks.
 This requires `tileiras` 13.4 or newer.
 """
 function code_tiled(io::IO, job::TileJob; debuginfo::Bool=false, remarks::Bool=false)
-    (; bytecode, opt_level) = invoke_frozen(emit_tile, job)
+    (; bytecode, opt_level, tilelibs) = invoke_frozen(emit_tile, job)
     bytecode_version = job.config.target.bytecode_version
-    print(io, disassemble_tileir(bytecode, bytecode_version; debuginfo))
+    print(io, disassemble_tileir(bytecode, bytecode_version; debuginfo,
+                                 preview=!isempty(tilelibs)))
     if remarks
         tileiras_version() >= v"13.4" || throw(ArgumentError(
             "tileiras optimization remarks require tileiras 13.4 or newer"))
         validate_tileiras_target(bytecode_version)
-        _, text = run_tileiras(bytecode, job.config.target.sm_arch, opt_level; remarks=true)
+        _, text = run_tileiras(bytecode, job.config.target.sm_arch, opt_level, tilelibs;
+                               remarks=true)
         if !isempty(text)
             println(io)
             println(io, "// tileiras optimization remarks")
@@ -359,7 +362,7 @@ Each kernel yields:
 | `<name>.typed.jl` | typed Julia IR, as [`code_typed`](@ref) |
 | `<name>.structured.jl` | structured IR, as [`code_structured`](@ref) |
 | `<name>.tile` | Tile IR bytecode, the input to `tileiras` |
-| `<name>.txt` | the kernel's signature, the `tileiras` command that assembles `<name>.tile` as cuTile does, and the `tileiras` version |
+| `<name>.txt` | the kernel's signature, the `tileiras` command that assembles `<name>.tile` as cuTile does, the versions of the tile libraries it links, and the `tileiras` version |
 | `<name>.mlir` | Tile IR, disassembled from `<name>.tile` with `tileirdisasm` (CUDA 13.4 and newer) |
 | `<name>.cubin` | the assembled kernel |
 | `<name>.ptx`, `<name>.sass` | as [`code_ptx`](@ref) and [`code_sass`](@ref) |
@@ -432,23 +435,27 @@ function dump_tile_job(job::TileJob; dir::AbstractString, debuginfo::Bool=true)
     if tile !== nothing
         stage("tileiras command") do
             f, tt = job_signature(job)
-            args = tileiras_args("$base.tile", "$base.cubin", sm_arch, tile.opt_level)
-            write(path(".txt"), """
-                $f($(join(tt.parameters, ", ")))
-
-                $(join(["tileiras"; args], " "))
-
-                $(rstrip(tileir_toolchain().compiler_identity))
-                """)
+            args = tileiras_args("$base.tile", "$base.cubin", sm_arch, tile.opt_level,
+                                 tile.tilelibs)
+            open(path(".txt"), "w") do io
+                println(io, f, "(", join(tt.parameters, ", "), ")\n")
+                println(io, Base.shell_escape("tileiras", args...), "\n")
+                for lib in tile.tilelibs
+                    println(io, "# ", lib.path, ": version ", lib.version)
+                end
+                isempty(tile.tilelibs) || println(io)
+                println(io, rstrip(tileir_toolchain().compiler_identity))
+            end
         end
         # Debug printing on, so that the file shows what `<name>.tile` holds.
         stage("Tile IR disassembly") do
             write(path(".mlir"), disassemble_tileir(tile.bytecode, bytecode_version;
-                                                    debuginfo=true))
+                                                    debuginfo=true,
+                                                    preview=!isempty(tile.tilelibs)))
         end
         cubin = stage("tileiras") do
             validate_tileiras_target(bytecode_version)
-            assembled, _ = run_tileiras(tile.bytecode, sm_arch, tile.opt_level)
+            assembled, _ = run_tileiras(tile.bytecode, sm_arch, tile.opt_level, tile.tilelibs)
             write(path(".cubin"), assembled)
             assembled
         end

@@ -163,15 +163,23 @@ changes incompatibly; no existing entry matches afterwards.
 const CUBIN_CACHE_SCHEMA = 4
 
 """
-    cubin_cache_fields(bytecode, sm_arch, opt_level)
+    cubin_cache_fields(bytecode, sm_arch, opt_level, tilelibs=Tilelib[])
 
 Key fields of the CUBIN cache entry for compiling `bytecode` with `tileiras` for
-`sm_arch` at `opt_level`: the full `tileiras --version` output, the target, the
-optimization level and the bytecode. Hash with
-`ObjCache.keyhash(CUBIN_CACHE_SCHEMA, cubin_cache_fields(...)...)`.
+`sm_arch` at `opt_level`, linking `tilelibs`: the full `tileiras --version`
+output, the target, the optimization level, the bytecode and the libraries'
+identities. Hash with `ObjCache.keyhash(CUBIN_CACHE_SCHEMA, cubin_cache_fields(...)...)`.
 """
-cubin_cache_fields(bytecode::Vector{UInt8}, sm_arch::VersionNumber, opt_level::Integer) =
-    (tileir_toolchain().compiler_identity, sm_arch, opt_level, bytecode)
+cubin_cache_fields(bytecode::Vector{UInt8}, sm_arch::VersionNumber, opt_level::Integer,
+                   tilelibs::Vector{Tilelib}=Tilelib[]) =
+    (tileir_toolchain().compiler_identity, sm_arch, opt_level, bytecode,
+     tilelib_fields(tilelibs)...)
+
+# Key fields identifying the tile libraries a kernel links, none for a kernel that
+# links none, so that the keys of other kernels stay the same.
+tilelib_fields(tilelibs::Vector{Tilelib}) =
+    isempty(tilelibs) ? () :
+    ("tilelibs", Iterators.flatten((lib.path, lib.version) for lib in tilelibs)...)
 
 """
     TileCompilerTimeoutError
@@ -382,21 +390,41 @@ function cleanup_tileiras_remarks(remarks::AbstractString)
     return join(folded)
 end
 
-# The `tileiras` arguments assembling `input` to `output`.
-tileiras_args(input::AbstractString, output::AbstractString, sm_arch::VersionNumber,
-              opt_level::Int) =
-    String[input, "-o", output, "--gpu-name", format_sm_arch(sm_arch),
-           "-O$(opt_level)", "--lineinfo"]
+# The `tileiras` arguments assembling `input` to `output`, linking `tilelibs`.
+function tileiras_args(input::AbstractString, output::AbstractString, sm_arch::VersionNumber,
+                       opt_level::Int, tilelibs::Vector{Tilelib}=Tilelib[])
+    args = String[input, "-o", output, "--gpu-name", format_sm_arch(sm_arch),
+                  "-O$(opt_level)", "--lineinfo"]
+    if !isempty(tilelibs)
+        push!(args, "--preview=simt")
+        for lib in tilelibs
+            push!(args, "-l", lib.path)
+        end
+    end
+    return args
+end
+
+# Foreign calls are emitted as SIMT preview bytecode, which only a `tileiras` of the
+# same major and minor version accepts.
+function check_simt_preview_tileiras()
+    version = tileiras_version()
+    is_simt_preview_version(version) || throw(ArgumentError(
+        "foreign calls require tileiras $(SIMT_PREVIEW_VERSION.major)." *
+        "$(SIMT_PREVIEW_VERSION.minor), but the selected tileiras is v$version"))
+    return nothing
+end
 
 function run_tileiras(bytecode::Vector{UInt8}, sm_arch::VersionNumber,
-                      opt_level::Int; remarks::Bool=false)
+                      opt_level::Int, tilelibs::Vector{Tilelib}=Tilelib[];
+                      remarks::Bool=false)
+    isempty(tilelibs) || check_simt_preview_tileiras()
     input_path = tempname() * ".tile"
     output_path = tempname() * ".cubin"
     remarks_path = tempname() * ".remarks.yaml"
     compiled = false
     try
         write(input_path, bytecode)
-        args = tileiras_args(input_path, output_path, sm_arch, opt_level)
+        args = tileiras_args(input_path, output_path, sm_arch, opt_level, tilelibs)
         if remarks
             append!(args, ["--remark-format=yaml", "--remarks=all",
                            "--remarks-output-file=$(remarks_path)"])
@@ -616,21 +644,26 @@ end
 =============================================================================#
 
 """
-    assemble(bytecode, sm_arch, opt_level) -> Vector{UInt8}
+    assemble(bytecode, sm_arch, opt_level, tilelibs=Tilelib[]) -> Vector{UInt8}
 
-Assemble Tile IR bytecode to a CUBIN with `tileiras`, through the disk cache.
+Assemble Tile IR bytecode to a CUBIN with `tileiras`, linking the tile libraries
+`tilelibs`, through the disk cache.
 """
-function assemble(bytecode::Vector{UInt8}, sm_arch::VersionNumber, opt_level::Int)
+function assemble(bytecode::Vector{UInt8}, sm_arch::VersionNumber, opt_level::Int,
+                  tilelibs::Vector{Tilelib}=Tilelib[])
+    isempty(tilelibs) || check_simt_preview_tileiras()
     # Cross-session cache of the tileiras output. The key covers every input
-    # that changes the CUBIN: bytecode, sm_arch, opt_level and the tileiras
-    # identity, so different compiler builds never collide. `bytecode_version`
-    # is encoded in the bytecode itself, so it's covered transitively. CUBIN is
-    # address-free, so it is always persistable.
-    disk_cache_enabled || return first(run_tileiras(bytecode, sm_arch, opt_level))
-    return ObjCache.get!(CUBIN_CACHE_NS, cubin_cache_fields(bytecode, sm_arch, opt_level)...;
-                         schema=CUBIN_CACHE_SCHEMA, persistable=true) do
-        first(run_tileiras(bytecode, sm_arch, opt_level))
-    end
+    # that changes the CUBIN: bytecode, sm_arch, opt_level, the tileiras
+    # identity and the tile libraries, so different compiler builds never
+    # collide. `bytecode_version` is encoded in the bytecode itself, so it's
+    # covered transitively. A tile library is identified by its path and
+    # version (see `Tilelib`), not its contents. CUBIN is address-free, so it is
+    # always persistable.
+    run() = first(run_tileiras(bytecode, sm_arch, opt_level, tilelibs))
+    disk_cache_enabled || return run()
+    return ObjCache.get!(run, CUBIN_CACHE_NS,
+                         cubin_cache_fields(bytecode, sm_arch, opt_level, tilelibs)...;
+                         schema=CUBIN_CACHE_SCHEMA, persistable=true)
 end
 
 # The compiled form of one configuration of a kernel: its CUBIN and, once asked
@@ -707,13 +740,14 @@ end
     kernel_digest(job::TileJob, [ci]) -> Vector{UInt8}
 
 A hash of what `job` compiles to, which tuning records are keyed by: the Tile IR
-bytecode, emitted without debug information, and the optimization level. The debug
-information holds source paths and line numbers, which differ between installations
-and change when unrelated lines are edited.
+bytecode, emitted without debug information, the optimization level and the tile
+libraries it links. The debug information holds source paths and line numbers,
+which differ between installations and change when unrelated lines are edited.
 """
 function kernel_digest(job::TileJob, ci::Core.CodeInstance=infer(job))
-    (; bytecode, opt_level) = emit_tile(job, ci; debuginfo=false)
-    return ObjCache.keyhash(KERNEL_DIGEST_SCHEMA, bytecode, opt_level)
+    (; bytecode, opt_level, tilelibs) = emit_tile(job, ci; debuginfo=false)
+    return ObjCache.keyhash(KERNEL_DIGEST_SCHEMA, bytecode, opt_level,
+                            tilelib_fields(tilelibs)...)
 end
 
 # Bump when the digest stops identifying the same code, e.g. when it covers more

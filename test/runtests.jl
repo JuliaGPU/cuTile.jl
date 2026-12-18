@@ -54,6 +54,11 @@ if !cuTile.tileir_disassembler_available()
     end
 end
 
+# Foreign calls need Tile IR 13.5 (the SIMT preview).
+if cuTile.tileir_disassembler_available() && cuTile.tileir_disassembler_version() < v"13.5"
+    delete!(testsuite, "codegen/foreign_call")
+end
+
 # Add examples to the test suite (only on Julia 1.12+, where they're supported)
 examples_root = joinpath(@__DIR__, "..", "examples")
 if VERSION >= v"1.12" && device_tests
