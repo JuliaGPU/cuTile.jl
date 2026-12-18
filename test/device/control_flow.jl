@@ -68,6 +68,26 @@ end
     @test all(Array(b3) .== 0.0f0)
 end
 
+@testset "early return from a short-circuit condition" begin
+    function short_circuit_return(a::ct.TileArray{Float32,1}, b::ct.TileArray{Float32,1},
+                                  x::Float32, y::Float32)
+        pid = ct.bid(1)
+        if x > 0f0 || y > 0f0
+        else
+            return nothing
+        end
+        ct.store(b, pid, ct.load(a, pid, (16,)))
+        return nothing
+    end
+
+    a = CUDA.rand(Float32, 64)
+    for (x, y, taken) in ((1f0, -1f0, false), (-1f0, 1f0, false), (-1f0, -1f0, true))
+        b = CUDA.zeros(Float32, 64)
+        @cuda backend=cuTile blocks=4 short_circuit_return(a, b, x, y)
+        @test Array(b) == (taken ? zeros(Float32, 64) : Array(a))
+    end
+end
+
 end
 
 @testset "branch yielding a tuple" begin
