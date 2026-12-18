@@ -261,14 +261,15 @@ const NORMALIZATION_RULES = RewriteRule[
 
 """
     run_passes!(sci::StructuredIRCode; alias_groups=(), const_argtypes=nothing,
-                fpmode=FPMode(), world=nothing) -> (DivByInfo, BoundsInfo)
+                fpmode=FPMode(), world=nothing, region_body=false) -> (DivByInfo, BoundsInfo)
 
 Run the full pass pipeline on a StructuredIRCode. Called for both
 kernel and subprogram compilation. `alias_groups` lists the kernel arrays the
 launch found overlapping; see `AliasGroups`. `const_argtypes` holds the
 kernel's constant arguments, and `fpmode` the mode a subprogram inherits from
 the operation it is compiled for. `world` is the world `sci` was inferred in.
-Returns the divisibility / bounds
+`region_body` is set for the body of a reduce or scan, whose branches are
+flattened into `select`s. Returns the divisibility / bounds
 dataflow results; the caller stores them on the `CGCtx` so consumer-op
 codegen (`make_tensor_view`, `load_ptr_tko`, `store_ptr_tko`) can
 derive per-operand `AssumePredicate` chains on demand via
@@ -278,7 +279,8 @@ Base.@nospecializeinfer function run_passes!(sci::StructuredIRCode;
                                              @nospecialize(alias_groups::AliasGroups=()),
                                              @nospecialize(const_argtypes::Union{Vector{Any}, Nothing}=nothing),
                                              fpmode::FPMode=FPMode(),
-                                             world::Union{UInt, Nothing}=nothing)
+                                             world::Union{UInt, Nothing}=nothing,
+                                             region_body::Bool=false)
     # First, so that every later pass sees branches that yield: the token pass
     # extends the yields, and if-conversion only flattens arms that yield.
     hoist_returns!(sci.entry)
@@ -296,7 +298,7 @@ Base.@nospecializeinfer function run_passes!(sci::StructuredIRCode;
     eliminate_loop_guards!(sci)
     # After the fold, so that arms holding a constant branch (`@boundscheck`)
     # can be flattened.
-    if_convert!(sci)
+    if_convert!(sci; region_body)
 
     rewrite_patterns!(sci, PRINT_FUSION_RULES)
 

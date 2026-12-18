@@ -453,7 +453,7 @@ function emit_subprogram!(ctx::CGCtx, func, arg_types::Vector,
     # `@fpmode` setting) join the kernel's, and the statement compiling the
     # subprogram is poisoned without a diagnostic of its own.
     sub_divby, sub_bounds = try
-        run_passes!(sci; fpmode, world)
+        run_passes!(sci; fpmode, world, region_body=true)
     catch e
         e isa CodegenErrors || rethrow()
         append!(ctx.errors, e.errors)
