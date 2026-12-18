@@ -672,15 +672,29 @@ end
 mutable struct TileCompilerResults
     cubin::Union{Nothing, Vector{UInt8}}
     digest::Union{Nothing, Vector{UInt8}}
+    # The code CUDA.jl compiled for the SIMT functions linked into `cubin`, which
+    # the inference result doesn't depend on; `nothing` until compiled.
+    simt::Union{Nothing, Vector{SIMTDependency}}
     # linear-scanned by context; usually holds a single entry
     kernels::Vector{Tuple{CuContext, CuFunction}}
-    TileCompilerResults() = new(nothing, nothing, Tuple{CuContext, CuFunction}[])
+    TileCompilerResults() = new(nothing, nothing, nothing, Tuple{CuContext, CuFunction}[])
+end
+
+# Whether the results, compiled or not, are valid in `world`: whether every SIMT
+# function they link compiles to the same code there. Compiles those that don't
+# have code for `world` yet, so the caller must not hold `job_results_lock`.
+function simt_valid(res::TileCompilerResults, world::UInt)
+    deps = Base.@lock job_results_lock res.simt
+    deps === nothing && return true
+    return all(dep -> simt_dependency_valid(dep, world), deps)
 end
 
 # The results of every job of a kernel, attached by CompilerCaching to the
 # kernel's inference result (and persisted with it into package images). One
 # inferred source serves every target and hint configuration, so entries are
-# keyed by config; the inference result itself outlives any one world.
+# keyed by config; the inference result itself outlives any one world. A kernel
+# calling SIMT functions can have several entries for one config, one for every
+# version of those functions it was compiled with.
 mutable struct JobResults
     entries::Vector{Pair{TileConfig, TileCompilerResults}}
     JobResults() = new(Pair{TileConfig, TileCompilerResults}[])
@@ -699,17 +713,38 @@ const compiling = IdDict{TileCompilerResults,Threads.Condition}()
 
 The results slot of a job on its CodeInstance `ci`, created empty on first
 access. Runs inference if the job's source has not been inferred yet.
+
+Results that link SIMT functions are only returned if those functions compile
+to the same code in the job's world (see `simt_valid`); otherwise a new slot
+is created. Results that are still being compiled are returned regardless, and
+checked by `compile_or_lookup` once compiled.
 """
 function cached_results(job::TileJob, ci::Core.CodeInstance=infer(job))
     table = results(inference_cache(job), ci)
-    Base.@lock job_results_lock begin
-        for (config, res) in table.entries
-            # configs are immutable, so `===` compares them structurally
-            config === job.config && return res
+    # results of this config that link SIMT functions compiling to other code now
+    invalid = nothing
+    while true
+        unchecked = nothing
+        Base.@lock job_results_lock begin
+            for (config, res) in table.entries
+                # configs are immutable, so `===` compares them structurally
+                config === job.config || continue
+                invalid !== nothing && any(r -> r === res, invalid) && continue
+                deps = res.simt
+                (deps === nothing || isempty(deps)) && return res
+                unchecked = push!(something(unchecked, TileCompilerResults[]), res)
+            end
+            if unchecked === nothing
+                res = TileCompilerResults()
+                push!(table.entries, job.config => res)
+                return res
+            end
         end
-        res = TileCompilerResults()
-        push!(table.entries, job.config => res)
-        return res
+        # checking may compile SIMT functions, so not under the lock
+        for res in unchecked
+            simt_valid(res, job.world) && return res
+            invalid = push!(something(invalid, TileCompilerResults[]), res)
+        end
     end
 end
 
@@ -729,7 +764,21 @@ function compile_or_lookup(job::TileJob)
     # Report before claiming the compilation, which other lookups of this job wait
     # for: the hook may look up the job itself.
     GPUCompiler.run_compile_hook(job)
-    ensure_cubin!(() -> compile_unhooked(job, ci), res)
+    ensure_cubin!(res) do
+        cubin, simt = compile_with_dependencies(job, ci)
+        # The digest of a kernel calling SIMT functions covers the code CUDA.jl
+        # compiled for them in this world, so it is emitted with the CUBIN. Both are
+        # recorded before the CUBIN is published, which tells waiters to check them.
+        digest = isempty(simt) ? nothing : kernel_digest(job, ci)
+        Base.@lock job_results_lock begin
+            res.simt = simt
+            digest === nothing || (res.digest = digest)
+        end
+        cubin
+    end
+    # Results compiled by a lookup in another world may link SIMT functions that
+    # compile to other code in this one.
+    simt_valid(res, job.world) || return compile_or_lookup(job)
     # Package images carry the digest, so that a tuned launch of one of their
     # kernels that finds these results does not have to emit it again.
     ccall(:jl_generating_output, Cint, ()) == 1 && ensure_digest!(res, job, ci)
@@ -979,7 +1028,22 @@ function kernel_digest(k::TileKernel{F, TT}) where {F, TT}
     # not through `compile_or_lookup`, which would report the kernel to the
     # `@device_code_*` hook as if it were compiled again
     ci = infer(job)
-    return ensure_digest!(cached_results(job, ci), job, ci)
+    # The results `k` was linked from, rather than those valid in this world: a
+    # SIMT function it calls may have been redefined since.
+    res = @something linked_results(job, ci, k.fun) cached_results(job, ci)
+    return ensure_digest!(res, job, ci)
+end
+
+# The results of the config of `job` that `fun` was linked from, if any.
+function linked_results(job::TileJob, ci::Core.CodeInstance, fun::CuFunction)
+    table = results(inference_cache(job), ci)
+    Base.@lock job_results_lock begin
+        for (config, res) in table.entries
+            config === job.config || continue
+            any(((_, linked),) -> linked === fun, res.kernels) && return res
+        end
+    end
+    return nothing
 end
 
 # Tile IR has a 24-bit grid limit per dimension.

@@ -171,6 +171,48 @@ end
     @test module_bytes(true)[9:12] == UInt8[13, 5, 0x01, 0x00]
 end
 
+# The encoding matches NVIDIA Warp's writer; test/codegen/simt.jl disassembles
+# complete modules.
+@testset "SIMT tile library modules" begin
+    tt = cuTile.TypeTable(; version=v"13.5")
+    f32 = cuTile.F32(tt)
+    fragment = cuTile.fragment_type!(tt, f32, [1];
+                                     mem_layout=cuTile.PreviewLayout([1], [1]),
+                                     fragmap=cuTile.PreviewLayout([128, 1, 1], [0, 0, 1]))
+    @test last(cuTile.items(tt)) == (UInt8[
+        0xd2, 0x01,                             # fragment
+        0xd8, 0x01, 1, 0xd1, 0x01, 2,           # shape (1), symbolically
+        1, 1, 0, 0, 0, 0, 0, 0, 0,              # and concretely
+        f32.id,
+        0,                                      # registers
+        0xd9, 0x01,                             # memory layout (1):(1)
+        1, 0xd1, 0x01, 2,
+        1, 0xd1, 0x01, 2,
+        0xd9, 0x01,                             # fragment map (128, 1, 1):(0, 0, 1)
+        3, 0xd1, 0x01, 0x80, 0x02, 0xd1, 0x01, 2, 0xd1, 0x01, 2,
+        3, 0xd1, 0x01, 0, 0xd1, 0x01, 0, 0xd1, 0x01, 2,
+        0xd1, 0x01, 2,                          # alignment 1
+    ] => fragment)
+    @test_throws "as many strides" cuTile.PreviewLayout([1, 2], [1])
+
+    In, Out = cuTile.PreviewAccess.In, cuTile.PreviewAccess.Out
+    bytes = cuTile.write_preview_module(2) do writer, func_buf
+        tile = cuTile.tile_type!(writer.type_table, cuTile.F32(writer.type_table),
+                                 cuTile.RowMajorShape([16]))
+        cuTile.declare_extern!(writer, func_buf, "f", [tile, tile], [tile], [In, Out])
+        cuTile.declare_extern!(writer, func_buf, "g", [tile], cuTile.TypeId[], [In])
+    end
+    # preview bytecode of v13.5, with two entries
+    @test bytes[9:12] == UInt8[13, 5, 0x01, 0x00]
+    @test_throws "one access mode per parameter" cuTile.write_preview_module(1) do writer, func_buf
+        cuTile.declare_extern!(writer, func_buf, "f", cuTile.TypeId[], cuTile.TypeId[], [In])
+    end
+    @test_throws "Expected 2 functions, got 1" cuTile.write_preview_module(2) do writer, func_buf
+        cuTile.declare_extern!(writer, func_buf, "f", cuTile.TypeId[], cuTile.TypeId[],
+                               cuTile.PreviewAccess.T[])
+    end
+end
+
 @testset "Multi-byte simple type tags" begin
     # F8E5M3FNU's tag (130) is varint-encoded over two bytes.
     tt = cuTile.TypeTable(; version=v"13.4")
