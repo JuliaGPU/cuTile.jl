@@ -1,21 +1,16 @@
-# Foreign calls into NVIDIA's MathDx tile libraries. They are not redistributable, so
-# these tests only run when JULIA_CUTILE_TEST_TILELIBS names a directory with
-# `cufftdx.tilelib` and `cusolverdx.tilelib`, e.g. the `nvidia/cu13/lib` directory of
-# the `nvidia-libmathdx-cu13` Python package.
+# Foreign calls into NVIDIA's MathDx tile libraries, from libmathdx_jll.
 
 using FFTW, LinearAlgebra
+using libmathdx_jll
 
-const TILELIB_DIR = get(ENV, "JULIA_CUTILE_TEST_TILELIBS", "")
-
-if isempty(TILELIB_DIR)
-    @info "Skipping foreign call tests: JULIA_CUTILE_TEST_TILELIBS is not set"
-elseif !(cuTile.is_simt_preview_version(ct.bytecode_version()) &&
-         cuTile.is_simt_preview_version(ct.tileiras_version()))
+if !(cuTile.is_simt_preview_version(ct.bytecode_version()) &&
+     cuTile.is_simt_preview_version(ct.tileiras_version()))
     @info "Skipping foreign call tests: they need Tile IR bytecode and tileiras 13.5"
 else
 
-const CUFFTDX = ct.Tilelib(joinpath(TILELIB_DIR, "cufftdx.tilelib"); version="test")
-const CUSOLVERDX = ct.Tilelib(joinpath(TILELIB_DIR, "cusolverdx.tilelib"); version="test")
+const MATHDX_VERSION = string(pkgversion(libmathdx_jll))
+const CUFFTDX = ct.Tilelib(libmathdx_jll.cufftdx_tilelib; version=MATHDX_VERSION)
+const CUSOLVERDX = ct.Tilelib(libmathdx_jll.cusolverdx_tilelib; version=MATHDX_VERSION)
 
 # Tile shapes, which kernels need as constants
 const N, R = 64, 4

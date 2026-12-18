@@ -21,9 +21,9 @@ library generates SIMT code specialized for the shapes and element types of the
 call and the target GPU, and `tileiras` links it into the kernel, mapping the
 call's tiles to the threads of the block.
 
-The MathDx tile libraries are part of the `nvidia-libmathdx-cu13` Python
-package (in its `nvidia/cu13/lib` directory, together with the `libmathdx.so.0`
-they need), and are not redistributable.
+The MathDx tile libraries are available as the file products of the
+`libmathdx_jll` package (`libmathdx_jll.cufftdx_tilelib` and so on). MathDx 0.5
+works with the `tileiras` of CUDA 13.5.
 
 
 ## Calling a library function
