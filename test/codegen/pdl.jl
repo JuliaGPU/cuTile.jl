@@ -25,6 +25,25 @@ AT = ct.TileArray{Float32, 1, Int32, spec1d}
         end
     end
 
+    # A loop-parallel store takes the pre-loop token of its own array plus the
+    # acquire token, so the wait has to become the acquire token for the store
+    # to be ordered after it.
+    @test @filecheck begin
+        @check "[[WAIT:%.+]] = gdc_wait_tko"
+        @check "for"
+        @check "load_view_tko"
+        @check "[[JOIN:%.+]] = join_tokens{{.*}}[[WAIT]]"
+        @check "store_view_tko{{.*}}token = [[JOIN]] :"
+        code_tiled(Tuple{AT, AT, Int32}; bytecode_version=v"13.4") do a, b, n
+            ct.grid_dependency_control_wait()
+            for i in 1:n
+                t = ct.load(a, i, (16,))
+                ct.store(b, i, t + t)
+            end
+            return
+        end
+    end
+
     @test @filecheck begin
         @check "if"
         @check "gdc_wait_tko"

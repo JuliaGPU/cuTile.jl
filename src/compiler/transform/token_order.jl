@@ -480,7 +480,7 @@ function transform_statement!(block::Block, inst::Instruction,
                        JoinTokensNode([last_op_tok, result_token]), TOKEN_TYPE)
         token_map[lop_key] = ssavalue(join_inst)
 
-        if has_acquire_order(memory_order) || resolved_func === Intrinsics.gdc_wait_tko
+        if has_acquire_order(memory_order)
             token_map[ACQUIRE_TOKEN_KEY] = result_token
         end
 
@@ -529,7 +529,7 @@ function transform_statement!(block::Block, inst::Instruction,
         token_map[last_op_key(alias_set)] = result_token
         token_map[last_store_key(alias_set)] = result_token
 
-        if has_acquire_order(memory_order)
+        if has_acquire_order(memory_order) || resolved_func === Intrinsics.gdc_wait_tko
             token_map[ACQUIRE_TOKEN_KEY] = result_token
         end
     end
