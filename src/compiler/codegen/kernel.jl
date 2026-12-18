@@ -447,7 +447,8 @@ function emit_subprogram!(ctx::CGCtx, func, arg_types::Vector,
     if !haskey(ctx.cache, mi)
         error("Expected $func($(join(arg_types, ", "))) to be cached already by inference.")
     end
-    sci, _, _ = emit_structured(emit_julia(ctx.cache, mi)...)
+    ir, rettype = emit_julia(ctx.cache, mi)
+    sci, _, _ = emit_structured(merge_returns!(ir), rettype)
 
     # 2b. Run the pass pipeline on subprogram IR. Its diagnostics (an invalid
     # `@fpmode` setting) join the kernel's, and the statement compiling the
