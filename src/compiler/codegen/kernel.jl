@@ -2,11 +2,11 @@
 
 """
     emit_kernel!(writer, func_buf, sci, rettype; name, sm_arch, hints=EntryHints(), const_argtypes=nothing,
-                 debuginfo=true, tilelibs=Tilelib[])
+                 debuginfo=true, tilelibs=Tilelib[], simt=SIMTEmission(cache.world))
 
 Compile a StructuredIRCode to Tile IR bytecode. With `debuginfo=false`, no
 source locations are recorded. The tile libraries of the emitted foreign calls
-are added to `tilelibs`.
+are added to `tilelibs`, and the SIMT functions it calls to `simt`.
 
 When `const_argtypes` is provided, arguments with `CC.Const` entries are treated
 as compile-time constants: no kernel parameter is generated and a ConstantOp is
@@ -22,13 +22,14 @@ Base.@nospecializeinfer function emit_kernel!(writer::BytecodeWriter, func_buf::
                                               @nospecialize(const_argtypes::Union{Vector{Any}, Nothing} = nothing),
                                               @nospecialize(alias_groups::AliasGroups = ()),
                                               debuginfo::Bool = true,
-                                              tilelibs::Vector{Tilelib} = Tilelib[])
+                                              tilelibs::Vector{Tilelib} = Tilelib[],
+                                              simt::SIMTEmission = SIMTEmission(cache.world))
     tt = writer.type_table
     cb = CodeBuilder(writer.string_table, writer.constant_table, tt)
 
     debug_emitter = debuginfo ? DebugInfoEmitter(writer.debug_attr_table) : nothing
 
-    ctx = CGCtx(; cb, sci, sm_arch, cache, debug_emitter, linkage_name=name, tilelibs)
+    ctx = CGCtx(; cb, sci, sm_arch, cache, debug_emitter, linkage_name=name, tilelibs, simt)
 
     # Determine which argument positions are const-seeded
     # const_argtypes is 1-indexed: [f, arg2, arg3, ...]
@@ -472,7 +473,7 @@ function emit_subprogram!(ctx::CGCtx, func, arg_types::Vector,
     sub_ctx = CGCtx(; cb=ctx.cb, sci,
                       ctx.token_type,
                       ctx.type_cache, ctx.sm_arch,
-                      ctx.cache, ctx.tilelibs)
+                      ctx.cache, ctx.tilelibs, ctx.simt)
     sub_ctx.divby_info = sub_divby
     sub_ctx.bounds_info = sub_bounds
 
