@@ -63,6 +63,10 @@ Besides the library and the function name, a call takes:
   returns a tuple, also for one result (`(y,) = ...`) or none;
 - the inputs, tiles and scalars.
 
+Unlike `ccall`, `foreign_call` infers the argument types from its inputs. The
+constant parameters specialize the library function and do not describe the
+types of its arguments. The return type is always a tuple of tile types.
+
 A function can have several results. cuSolverDx's Cholesky factorization, for
 example, returns the factors of a batch of matrices and a status for each:
 
