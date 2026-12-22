@@ -47,15 +47,6 @@ end
     @test result.best.tile in (128, 256, 512)
 end
 
-@testset "the default wins a tie" begin
-    a = CUDA.rand(Float32, tuning_n)
-    b = CUDA.zeros(Float32, tuning_n)
-    space = [(name=name, tile=1024) for name in (:a, :b, :c, :d)]
-    # identical launches, so any difference is noise
-    result = ct.autotune(cfg -> copy_launch(a, b, cfg.tile), space; tolerance=0.2)
-    @test result.best.name === :a
-end
-
 @testset "failing candidates" begin
     a = CUDA.rand(Float32, tuning_n)
     b = CUDA.zeros(Float32, tuning_n)

@@ -17,45 +17,63 @@
 # of the enclosing block in that arm. A failed assertion may let the kernel
 # keep running, though, so divisions are made safe in these arms too,
 # including in control flow the continuing arm keeps.
+#
+# The combiner of a reduce or scan flattens its 0-D branches too, when both
+# arms are pure. Tile IR allows only operations without side effects in those
+# bodies, and tileiras 13.3 does not count an `if` among them, even one with
+# pure arms. cuTile Python rejects branches there altogether. A branch with an
+# arm that throws or asserts stays, to be reported as unsupported in a
+# combiner.
 
 function is_shaped_condition(block::Block, @nospecialize(cond))
     T = tile_operand_type(block, cond)
     T isa DataType && T <: Tile && !isempty(size(T))
 end
 
+function is_tile_condition(block::Block, @nospecialize(cond))
+    T = tile_operand_type(block, cond)
+    T isa DataType && T <: Tile
+end
+
 """
-    if_convert!(sci)
+    if_convert!(sci; region_body=false)
 
 Flatten every `IfOp` whose condition is a shaped tile into its parent block,
-innermost first. Branches that cannot be flattened are left in place.
+innermost first. For the body of a reduce or scan (`region_body`), branches on
+0-D tiles with pure arms are flattened as well. Branches that cannot be
+flattened are left in place.
 """
-function if_convert!(sci::StructuredIRCode)
-    if_convert_block!(Rewriter(sci), sci.entry)
+function if_convert!(sci::StructuredIRCode; region_body::Bool=false)
+    if_convert_block!(Rewriter(sci), sci.entry, region_body)
     return sci
 end
 
-function if_convert_block!(r::Rewriter, block::Block)
+function if_convert_block!(r::Rewriter, block::Block, region_body::Bool)
     for inst in collect(instructions(block))
         # Flattening a branch deletes the extractions of its results.
         haskey(block, inst.ssa_idx) || continue
         stmt = inst[:stmt]
         stmt isa ControlFlowOp || continue
         for region in IRStructurizer.blocks(stmt)
-            if_convert_block!(r, region)
+            if_convert_block!(r, region, region_body)
         end
-        stmt isa IfOp && is_shaped_condition(block, stmt.condition) || continue
-        convert_if!(r, block, inst, stmt)
+        stmt isa IfOp || continue
+        cond = stmt.condition
+        (region_body ? is_tile_condition(block, cond) : is_shaped_condition(block, cond)) ||
+            continue
+        convert_if!(r, block, inst, stmt; region_body)
     end
 end
 
 # Whether an instruction may also run for lanes that do not take its arm.
-# Assertions are weakened for those lanes. Loads are removable but not speculatable: the lanes that do not take
+# Assertions are weakened for those lanes, except in a combiner, which does not
+# support them. Loads are removable but not speculatable: the lanes that do not take
 # the arm may not be allowed to access that memory.
-function speculatable(block::Block, inst::Instruction)
+function speculatable(block::Block, inst::Instruction, region_body::Bool)
     call = resolve_call(block, inst[:stmt])
     if call !== nothing
         func = call[1]
-        func === Intrinsics.assert && return true
+        func === Intrinsics.assert && return !region_body
         classify_memory_op(func) === MEM_NONE || return false
     end
     return !must_keep(block, inst)
@@ -63,13 +81,13 @@ end
 
 # `:pure` for an arm without side effects that yields, `:throw` for one that
 # ends in a throw, `:other` for any other arm.
-function arm_kind(region::Block)
+function arm_kind(region::Block, region_body::Bool)
     throws = false
     for inst in instructions(region)
         stmt = inst[:stmt]
         if stmt isa ThrowNode
             throws = true
-        elseif stmt isa ControlFlowOp || !speculatable(region, inst)
+        elseif stmt isa ControlFlowOp || !speculatable(region, inst, region_body)
             return :other
         end
     end
@@ -123,11 +141,13 @@ function make_divisions_safe!(r::Rewriter, op::ControlFlowOp)
     end
 end
 
-function convert_if!(r::Rewriter, parent::Block, inst::Instruction, op::IfOp)
+function convert_if!(r::Rewriter, parent::Block, inst::Instruction, op::IfOp;
+                     region_body::Bool=false)
     sci = r.sci
-    kinds = (arm_kind(op.then_region), arm_kind(op.else_region))
+    kinds = (arm_kind(op.then_region, region_body), arm_kind(op.else_region, region_body))
     # Either both arms are selected from, or one throws and the other continues.
-    kinds === (:pure, :pure) || count(==(:throw), kinds) == 1 || return false
+    kinds === (:pure, :pure) || !region_body && count(==(:throw), kinds) == 1 ||
+        return false
     selected = kinds === (:pure, :pure)
 
     if_ssa = ssavalue(inst)
@@ -209,12 +229,18 @@ function convert_if!(r::Rewriter, parent::Block, inst::Instruction, op::IfOp)
     results = map(enumerate(result_types)) do (i, T)
         T = CC.widenconst(T)
         if selected
-            then_vals[i] === else_vals[i] && return then_vals[i]
-            return ssavalue(insert_before!(r, parent, inst,
-                Expr(:call, Intrinsics.select, cond, then_vals[i], else_vals[i]), T;
-                flag=inferred_flags(Intrinsics.select)))
+            then_val, else_val = then_vals[i], else_vals[i]
+            then_val === else_val && return then_val
+            # A value left undefined by one arm may be anything there.
+            if !(then_val isa Undef || else_val isa Undef)
+                return ssavalue(insert_before!(r, parent, inst,
+                    Expr(:call, Intrinsics.select, cond, then_val, else_val), T;
+                    flag=inferred_flags(Intrinsics.select)))
+            end
+            val = then_val isa Undef ? else_val : then_val
+        else
+            val = something(then_vals, else_vals)[i]
         end
-        val = something(then_vals, else_vals)[i]
         # The surviving value may be narrower than the branch result, which
         # has the condition's shape.
         T <: Tile && tile_operand_type(parent, val) !== T || return val
