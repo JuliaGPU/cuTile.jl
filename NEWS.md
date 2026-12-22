@@ -33,8 +33,8 @@ releases](https://github.com/JuliaGPU/cuTile.jl/releases).
 - Pass `--search` to `examples/benchmarks.jl` to tune matmul, batched matmul,
   fused GEMM, FMHA, MoE and layer norm on your GPU.
 - `ct.extract` accepts slice indices known only at run time, such as a loop
-  variable or `ct.bid(1)`, and `ct.insert` accepts indices other than `Int64`.
-  A run-time index is not bounds-checked
+  variable or `ct.bid(1)`. `ct.insert`, `tile[i]` and `Base.setindex(tile, x, i)`
+  accept indices other than `Int64`. A run-time index is not bounds-checked
   ([#432](https://github.com/JuliaGPU/cuTile.jl/issues/432)).
 
 *Minor changes*:

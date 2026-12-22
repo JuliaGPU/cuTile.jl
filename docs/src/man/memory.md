@@ -66,6 +66,9 @@ atomics. Use the explicit keyword when the stronger full-tile promise holds.
 | `tile[i, j, ...]` | Extract scalar from `Tile` |
 | `setindex(tile, val, i, j, ...)` | Return new `Tile` with element replaced |
 
+Indexing a `Tile` with run-time indices is not bounds-checked: an index that is out of
+bounds can read or replace any element.
+
 
 ## Views
 
