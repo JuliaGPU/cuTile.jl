@@ -115,6 +115,26 @@ spec4d = ct.ArraySpec{4}(16, true)
             end
         end
 
+        # The same, with code where the two edges join.
+        @test @filecheck begin
+            @check_label "entry"
+            code_tiled(Tuple{ct.TileArray{Float32,1,Int32,spec1d}}) do a
+                tile = ct.load(a, ct.bid(1), (16,))
+                @check "scan"
+                @check_dag "mulf"
+                @check_dag "[[RESULT:%[0-9]+]] = {{if|select}}{{.*}}tile<f32>"
+                @check "yield [[RESULT]]"
+                r = accumulate(tile; dims=1, init=0.0f0) do acc, elem
+                    if isnan(elem) || elem <= acc
+                        return acc * 2.0f0
+                    end
+                    return elem
+                end
+                Base.donotdelete(r)
+                return
+            end
+        end
+
         # Non-commutative combiner pins down the (acc, elem) convention.
         @test @filecheck begin
             @check_label "entry"
@@ -1159,6 +1179,28 @@ spec4d = ct.ArraySpec{4}(16, true)
                         return acc + elem
                     end
                     return acc
+                end
+                Base.donotdelete(r)
+                return
+            end
+        end
+
+        # A short-circuit condition sends two edges to the same return. The
+        # result is chosen after the branches, between `acc` and the `v` that
+        # only one of them computes.
+        @test @filecheck begin
+            @check_label "entry"
+            code_tiled(Tuple{ct.TileArray{Float32,2,Int32,spec2d}}) do a
+                tile = ct.load(a, ct.bid(1), (4, 16))
+                @check "reduce"
+                @check "addf"
+                @check "[[RESULT:%[0-9]+]] = {{if|select}}{{.*}}tile<f32>"
+                @check "yield [[RESULT]]"
+                r = reduce(tile; dims=2, init=0.0f0) do acc, elem
+                    if elem > 0.0f0 || (v = acc + elem) > 1.0f0
+                        return acc
+                    end
+                    return v
                 end
                 Base.donotdelete(r)
                 return
