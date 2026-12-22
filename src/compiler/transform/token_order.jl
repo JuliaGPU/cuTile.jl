@@ -68,6 +68,19 @@ const EMPTY_MEMORY_EFFECTS = MemoryEffects()
  Compute per-block memory effects
 =============================================================================#
 
+# The alias set a memory operation accesses: that of its first operand, or all
+# memory for an operation without operands and for a foreign call, whose callee
+# can access memory none of its operands refer to.
+function memory_op_alias_set(alias_info::AliasInfo, resolved_func, operands)
+    (isempty(operands) || resolved_func === Intrinsics.foreign_call) && return ALIAS_UNIVERSE
+    return alias_class(alias_info, first(operands))
+end
+
+# Whether an operation is ordered before every later memory operation, as an
+# acquire is, whatever its memory order. A foreign call is (as in cuTile Python):
+# its callee may write memory through other means than its operands.
+always_acquires(resolved_func) = resolved_func === Intrinsics.foreign_call
+
 function compute_block_memory_effects!(block::Block, alias_info::AliasInfo,
                                        cache::Dict{UInt64, MemoryEffects})
     block_id = objectid(block)
@@ -86,11 +99,11 @@ function compute_block_memory_effects!(block::Block, alias_info::AliasInfo,
             resolved_func, operands = call
             mem_effect = classify_memory_op(resolved_func)
             mem_effect == MEM_NONE && continue
-            alias_set = isempty(operands) ? ALIAS_UNIVERSE :
-                                           alias_class(alias_info, first(operands))
+            alias_set = memory_op_alias_set(alias_info, resolved_func, operands)
             effects.effects[alias_set] = max(get(effects.effects, alias_set, MEM_NONE), mem_effect)
             mo = extract_memory_order(resolved_func, operands)
-            if has_acquire_order(mo) || resolved_func === Intrinsics.gdc_wait_tko
+            if has_acquire_order(mo) || resolved_func === Intrinsics.gdc_wait_tko ||
+               always_acquires(resolved_func)
                 effects = MemoryEffects(effects.effects, true)
             end
         end
@@ -291,7 +304,7 @@ function get_parallel_stores(op::ForOp, alias_info::AliasInfo, argtypes::Vector{
         resolved_func, operands = call
         mem_effect = classify_memory_op(resolved_func)
         mem_effect == MEM_NONE && continue
-        alias_set = alias_class(alias_info, first(operands))
+        alias_set = memory_op_alias_set(alias_info, resolved_func, operands)
         ops = get!(Vector{Tuple{Int, Any, Any}}, alias_set_to_ops, alias_set)
         push!(ops, (inst.ssa_idx, resolved_func, operands))
     end
@@ -460,8 +473,7 @@ function transform_statement!(block::Block, inst::Instruction,
     mem_effect = classify_memory_op(resolved_func)
     mem_effect == MEM_NONE && return
 
-    alias_set = isempty(operands) ? ALIAS_UNIVERSE :
-                                   alias_class(alias_info, first(operands))
+    alias_set = memory_op_alias_set(alias_info, resolved_func, operands)
     memory_order = extract_memory_order(resolved_func, operands)
 
     if mem_effect == MEM_LOAD
@@ -532,6 +544,11 @@ function transform_statement!(block::Block, inst::Instruction,
         if has_acquire_order(memory_order) || resolved_func === Intrinsics.gdc_wait_tko
             token_map[ACQUIRE_TOKEN_KEY] = result_token
         end
+
+        # Operations on other alias sets already wait for the universe tokens,
+        # but a loop-parallel store only waits for its own alias set's token
+        # from before the loop and for the acquire token.
+        always_acquires(resolved_func) && (token_map[ACQUIRE_TOKEN_KEY] = result_token)
     end
 end
 

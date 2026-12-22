@@ -93,5 +93,6 @@ include("intrinsics/misc.jl")
 include("intrinsics/fpmode.jl")
 include("intrinsics/kernel_state.jl")
 include("intrinsics/random.jl")
+include("intrinsics/foreign.jl")
 
 include("intrinsics/julia.jl")

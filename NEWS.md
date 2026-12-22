@@ -32,6 +32,10 @@ releases](https://github.com/JuliaGPU/cuTile.jl/releases).
   version. Packages can ship records and check them with `miss=:error`.
 - Pass `--search` to `examples/benchmarks.jl` to tune matmul, batched matmul,
   fused GEMM, FMHA, MoE and layer norm on your GPU.
+- Kernels can call functions of SIMT libraries, such as NVIDIA's MathDx
+  (cuFFTDx, cuBLASDx, cuSolverDx, nvCOMPDx), with `ct.foreign_call` and
+  `ct.Tilelib`. This uses an experimental preview feature of CUDA 13.5, and
+  requires Tile IR bytecode and `tileiras` 13.5.
 
 *Minor changes*:
 

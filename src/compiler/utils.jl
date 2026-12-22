@@ -358,6 +358,10 @@ mutable struct CGCtx
     # handler drop the cascading (derived) error and keep only the root cause.
     poisoned::Set{Int}
     touched_poison::Bool
+
+    # Tile libraries that emitted foreign calls link, shared by every context of
+    # one emission (see `emit_tile`).
+    tilelibs::Vector{Tilelib}
 end
 
 function CGCtx(; cb::CodeBuilder, sci::StructuredIRCode,
@@ -366,7 +370,8 @@ function CGCtx(; cb::CodeBuilder, sci::StructuredIRCode,
                  sm_arch::VersionNumber,
                  cache::CacheView,
                  debug_emitter = nothing,
-                 linkage_name::String = "")
+                 linkage_name::String = "",
+                 tilelibs::Vector{Tilelib} = Tilelib[])
     tt = cb.type_table
     CGCtx(
         Dict{Int, CGVal}(),
@@ -393,6 +398,7 @@ function CGCtx(; cb::CodeBuilder, sci::StructuredIRCode,
         CodegenError[],                  # errors, accumulated by record_error!
         Set{Int}(),                      # poisoned
         false,                           # touched_poison
+        tilelibs,
     )
 end
 

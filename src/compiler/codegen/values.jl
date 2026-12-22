@@ -128,8 +128,9 @@ function emit_value!(ctx::CGCtx, val::Tile)
     throw(IRError("constant tile handle without a Tile IR value: $T"))
 end
 
-# Symbols are compile-time only values
+# Symbols and strings are compile-time only values
 emit_value!(ctx::CGCtx, val::Symbol) = ghost_value(Symbol, val)
+emit_value!(ctx::CGCtx, val::String) = ghost_value(String, val)
 
 # Modules are compile-time only values (e.g. literal `cuTile.Intrinsics` left
 # in IR by an unfolded `Base.getglobal(::Module, ::Symbol)` call).

@@ -22,6 +22,16 @@ grid_dependency_control_wait
 ```
 
 
+## Foreign calls
+
+Calls of SIMT library functions; see [SIMT library calls](@ref) for an introduction.
+
+```@docs
+Tilelib
+foreign_call
+```
+
+
 ## Arithmetic
 
 | Operation | Description |

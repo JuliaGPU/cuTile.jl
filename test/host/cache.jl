@@ -10,6 +10,11 @@ using Serialization
     @test_throws ArgumentError cuTile.select_bytecode_version(v"13.3", v"13.4")
     @test_throws ArgumentError cuTile.select_bytecode_version(v"13.4", v"13.5")
     @test_throws ArgumentError cuTile.select_bytecode_version(v"13.6", nothing)
+
+    # SIMT preview bytecode needs a tileiras of the same major and minor version.
+    @test cuTile.is_simt_preview_version(v"13.5.79")
+    @test !cuTile.is_simt_preview_version(v"13.4.1")
+    @test !cuTile.is_simt_preview_version(v"13.6.0")
 end
 
 const CUBIN_CACHE_PRELUDE = quote
@@ -110,13 +115,42 @@ digest(out) = match(r"CUBIN_SHA=([0-9a-f]+)", out)
             @test OC.enabled()
             ct.tileir_toolchain()  # discover the toolchain (runs `tileiras --version`) first
             @eval ct function run_tileiras(bytecode::Vector{UInt8},
-                                           sm_arch::VersionNumber, opt_level::Int;
+                                           sm_arch::VersionNumber, opt_level::Int,
+                                           tilelibs::Vector{Tilelib};
                                            remarks::Bool=false)
                 error("tileiras invoked despite a warm object cache")
             end
             res = compile_vadd()
             @test res.cubin isa Vector{UInt8} && !isempty(res.cubin)
             @test bytes2hex(OC.keyhash(0, res.cubin)) == $expected_sha
+        end
+        check_child(ok, out)
+    end
+end
+
+# Foreign calls need a tileiras 13.5, also for a kernel the object cache holds.
+@testset "SIMT preview tileiras" begin
+    mktempdir() do dir
+        ok, out = @with_objcache dir "JULIA_OBJCACHE" => "1" begin
+            @eval ct tileiras_version() = v"13.5.0"
+            lib = ct.Tilelib(first(Base.julia_cmd().exec); version="1")
+            fields = ct.cubin_cache_fields(UInt8[], SM_ARCH, OPT_LEVEL, [lib])
+            OC.get!(ct.CUBIN_CACHE_NS, fields...; schema=ct.CUBIN_CACHE_SCHEMA,
+                    persistable=true) do
+                UInt8[1, 2, 3]
+            end
+            k = OC.keyhash(ct.CUBIN_CACHE_SCHEMA, fields...)
+            t0 = time()
+            while OC.get(ct.CUBIN_CACHE_NS, k) === nothing && time() - t0 < 10
+                sleep(0.01)
+            end
+            @test ct.assemble(UInt8[], SM_ARCH, OPT_LEVEL, [lib]) == UInt8[1, 2, 3]
+
+            @eval ct tileiras_version() = v"13.6.0"
+            @test_throws "foreign calls require tileiras 13.5" ct.assemble(
+                UInt8[], SM_ARCH, OPT_LEVEL, [lib])
+            @test_throws "foreign calls require tileiras 13.5" ct.run_tileiras(
+                UInt8[], SM_ARCH, OPT_LEVEL, [lib])
         end
         check_child(ok, out)
     end
