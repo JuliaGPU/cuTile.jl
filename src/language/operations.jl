@@ -803,7 +803,7 @@ end
     T = eltype(tile)
     S = size(tile)
     flat_len = prod(S)
-    linear = _linear_index(S, _slice_indices(indices))
+    linear = _linear_index(S, _slice_indices(indices), 1)
     flat = reshape(tile, (flat_len,))
     idx = Intrinsics.iota((flat_len,), Int32)
     mask = idx .== linear
@@ -812,10 +812,12 @@ end
     reshape(new_flat, S)
 end
 
-# 0-indexed column-major linear index from 0-indexed indices
-@inline _linear_index(::Tuple{}, ::Tuple{}) = Int32(0)
-@inline _linear_index(S::NTuple{N, Int}, indices::NTuple{N, Int32}) where {N} =
-    indices[1] + Int32(S[1]) * _linear_index(Base.tail(S), Base.tail(indices))
+# 0-indexed column-major linear index from 0-indexed indices, `axis` being the
+# dimension of the first one
+@inline _linear_index(::Tuple{}, ::Tuple{}, axis::Int) = Int32(0)
+@inline _linear_index(S::NTuple{N, Int}, indices::NTuple{N, Int32}, axis::Int) where {N} =
+    Intrinsics.check_constant_index(indices[1], S[1], axis) +
+    Int32(S[1]) * _linear_index(Base.tail(S), Base.tail(indices), axis + 1)
 
 # Keyword argument version → extract and delegate
 @inline function load(arr::TileArray; index, shape, kwargs...)

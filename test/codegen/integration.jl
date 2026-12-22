@@ -1093,6 +1093,30 @@ signed_or_int32(x::Int32) = x == 77 ? throw(ArgumentError("Int32 method")) : x
             end
         end
 
+        @testset "tile element index out of bounds rejected" begin
+            @test_throws "slice index 5 out of bounds in dimension 1" begin
+                code_tiled(Tuple{ct.TileArray{Float32,2,Int32,spec2d}}) do a
+                    tile = ct.load(a, (1, 1), (4, 8))
+                    Base.donotdelete(tile[5, 1])
+                    return
+                end
+            end
+            @test_throws "tile index 5 out of bounds in dimension 1" begin
+                code_tiled(Tuple{ct.TileArray{Float32,2,Int32,spec2d}}) do a
+                    tile = ct.load(a, (1, 1), (4, 8))
+                    ct.store(a, (1, 1), Base.setindex(tile, 0f0, 5, 1))
+                    return
+                end
+            end
+            @test_throws "tile index 0 out of bounds in dimension 2" begin
+                code_tiled(Tuple{ct.TileArray{Float32,2,Int32,spec2d}, Int32}) do a, i
+                    tile = ct.load(a, (1, 1), (4, 8))
+                    ct.store(a, (1, 1), Base.setindex(tile, 0f0, i, 0))
+                    return
+                end
+            end
+        end
+
         @testset "extract shape not dividing input rejected" begin
             @test_throws "extract: input shape (4, 8) is not divisible by extract shape (4, 16)" begin
                 code_tiled(Tuple{ct.TileArray{Float32,2,Int32,spec2d}}) do a

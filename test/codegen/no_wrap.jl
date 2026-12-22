@@ -125,3 +125,21 @@ end
                         IntRange((1 << 31) - 1, (1 << 31) - 1)) ==
           cuTile.IntegerOverflow.NUW
 end
+
+@testset "no_wrap — setindex in a loop over a tile's dimension" begin
+    # Checking the index for constants must not hide its range.
+    spec = ct.ArraySpec{2}(16, true)
+    @test @filecheck begin
+        @check_label "entry"
+        code_tiled(Tuple{ct.TileArray{Float32,2,Int32,spec}}) do a
+            tile = ct.load(a, (1, 1), (4, 8))
+            for j in Int32(1):Int32(8)
+                tile = Base.setindex(tile, 0f0, Int32(2), j)
+            end
+            ct.store(a, (1, 1), tile)
+            return
+        end
+        @check "muli {{.*}} overflow<no_wrap>"
+        @check "addi {{.*}} overflow<no_wrap>"
+    end
+end
