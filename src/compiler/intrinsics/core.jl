@@ -377,6 +377,28 @@ function resolve_slice_index(ctx::CGCtx, @nospecialize(arg), outer::Tuple, inner
     return reverse(Value[index_tv.v for index_tv in index_tvs])
 end
 
+"""
+    Intrinsics.check_constant_index(index::Int32, n::Int, axis::Int) -> Int32
+
+Returns the 0-based `index` along `axis`, and rejects a constant outside of
+`0:n-1` during compilation. Emits no code, so a run-time index is not checked.
+`extract` and `insert` check their indices themselves.
+"""
+@intrinsic check_constant_index(index, n, axis)
+tfunc(𝕃, ::typeof(Intrinsics.check_constant_index), @nospecialize(index),
+      @nospecialize(n), @nospecialize(axis)) = CC.widenconst(index)
+function emit_intrinsic!(ctx::CGCtx, ::typeof(Intrinsics.check_constant_index), args)
+    index_tv = @something emit_value!(ctx, args[1]) throw(IRError("cannot resolve tile index"))
+    if index_tv.constant !== nothing
+        idx = Int(something(index_tv.constant))
+        n = something(get_constant(ctx, args[2]))
+        axis = something(get_constant(ctx, args[3]))
+        0 <= idx < n ||
+            throw(IRError("tile index $(idx + 1) out of bounds in dimension $axis; valid indices are 1:$n"))
+    end
+    return index_tv
+end
+
 @intrinsic insert(tile, index, value)
 tfunc(𝕃, ::typeof(Intrinsics.insert), @nospecialize(tile), @nospecialize args...) =
     CC.widenconst(tile)

@@ -57,6 +57,9 @@ releases](https://github.com/JuliaGPU/cuTile.jl/releases).
 
 *Bug fixes*:
 
+- `Base.setindex(tile, x, i...)` rejects a constant index that is out of bounds
+  during compilation, as `tile[i...]` does. Before, it could replace another
+  element: index `(5, 1)` of a 4×8 tile is not an element, but replaced `(1, 2)`.
 - A `@cuda backend=cuTile stream=s` or `cuTile.launch(...; stream=s)` launch is
   ordered after earlier work on its `CuArray` arguments (and strided views of
   them) on other streams, and later work on them waits for it, like a CUDA.jl
