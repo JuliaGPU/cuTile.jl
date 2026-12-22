@@ -416,6 +416,36 @@ spec4d = ct.ArraySpec{4}(16, true)
             end
         end
 
+        # A run-time index is not checked, so converting it to `i32` must not
+        # leave an assertion behind.
+        @testset "run-time $I index" for I in (Int32, Int64)
+            @test @filecheck implicit_check_not="assert" begin
+                @check_label "entry"
+                code_tiled(Tuple{ct.TileArray{Float32,2,Int32,spec2d}, ct.TileArray{Float32,2,Int32,spec2d}, I}) do a, b, i
+                    tile = ct.load(a, (1, 1), (4, 8))
+                    # Tile IR's row-major order puts the run-time index last
+                    @check "[[I:%.+]] = $(I === Int32 ? "subi" : "select")"
+                    @check "extract %{{.+}}[%{{.+}}, [[I]]]"
+                    ct.store(b, (1, 1), ct.extract(tile, (i, 2), (2, 4)))
+                    return
+                end
+            end
+
+            if ct.bytecode_version() >= v"13.4"
+                @test @filecheck implicit_check_not="assert" begin
+                    @check_label "entry"
+                    code_tiled(Tuple{ct.TileArray{Float32,2,Int32,spec2d}, ct.TileArray{Float32,2,Int32,spec2d}, I}) do a, b, i
+                        tile = ct.load(a, (1, 1), (4, 8))
+                        value = ct.load(b, (1, 1), (2, 4))
+                        @check "[[I:%.+]] = $(I === Int32 ? "subi" : "select")"
+                        @check "insert %{{.+}}, %{{.+}}[%{{.+}}, [[I]]]"
+                        ct.store(a, (1, 1), ct.insert(tile, (i, 2), value))
+                        return
+                    end
+                end
+            end
+        end
+
         # Scalar tile getindex
         @test @filecheck begin
             @check_label "entry"

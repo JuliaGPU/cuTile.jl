@@ -36,6 +36,10 @@ releases](https://github.com/JuliaGPU/cuTile.jl/releases).
   (cuFFTDx, cuBLASDx, cuSolverDx, nvCOMPDx), with `ct.foreign_call` and
   `ct.Tilelib`. This uses an experimental preview feature of CUDA 13.5, and
   requires Tile IR bytecode and `tileiras` 13.5.
+- `ct.extract` accepts slice indices known only at run time, such as a loop
+  variable or `ct.bid(1)`, and `ct.insert` accepts indices other than `Int64`.
+  A run-time index is not bounds-checked
+  ([#432](https://github.com/JuliaGPU/cuTile.jl/issues/432)).
 
 *Minor changes*:
 
