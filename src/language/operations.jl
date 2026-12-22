@@ -2110,7 +2110,7 @@ end
 public extract, insert
 
 """
-    extract(tile::Tile{T, S}, index::NTuple{N, Int}, shape::NTuple{N, Int}) -> Tile{T, shape}
+    extract(tile::Tile{T, S}, index::NTuple{N, Integer}, shape::NTuple{N, Int}) -> Tile{T, shape}
 
 Extract a sub-tile from a tile at the given slice indices.
 
@@ -2118,6 +2118,10 @@ Extract a sub-tile from a tile at the given slice indices.
 
 For each dimension, the source tile is divided into `S[i] ÷ shape[i]` non-overlapping slices.
 The `index[i]` selects which slice to extract (1-indexed).
+
+The `index` may be known only at run time, while `shape` must be a compile-time constant.
+A constant index that is out of bounds is a compilation error; for a run-time index, the
+behavior is undefined.
 
 # Example: Extracting quadrants from an 8×8 tile
 ```julia
@@ -2129,23 +2133,27 @@ tr = ct.extract(tile, (1, 2), (4, 4))  # Top-right (rows 1-4, cols 5-8)
 br = ct.extract(tile, (2, 2), (4, 4))  # Bottom-right (rows 5-8, cols 5-8)
 ```
 """
-@inline extract(tile::Tile{T}, index::NTuple{<:Any, Int}, shape::NTuple{<:Any, Int}) where {T} =
-    Intrinsics.extract(tile, map(i -> i - 1, index), shape)
-@inline extract(tile::Tile{T}, ::Val{Index}, ::Val{Shape}) where {T, Index, Shape} =
-    Intrinsics.extract(tile, map(i -> i - 1, Index), Shape)
+@inline extract(tile::Tile, index::Tuple{Vararg{Integer}}, shape::NTuple{<:Any, Int}) =
+    Intrinsics.extract(tile, _slice_indices(index), shape)
+@inline extract(tile::Tile, ::Val{Index}, ::Val{Shape}) where {Index, Shape} =
+    Intrinsics.extract(tile, _slice_indices(Index), Shape)
+
+# Convert 1-based slice indices to the 0-based `Int32` of Tile IR. An index that
+# does not fit stays out of bounds, for codegen to reject if it is a constant.
+@inline _slice_indices(index::Tuple) = map(i -> _array_index(Int32, i), index)
 
 """
     insert(tile::Tile, index, value::Tile) -> Tile
 
 Return a copy of `tile` with the non-overlapping subtile at the 1-indexed
-slice `index` replaced by `value`. This is the inverse of [`extract`](@ref)
-and requires Tile IR v13.4 or newer.
+slice `index` replaced by `value`. This is the inverse of [`extract`](@ref),
+treats `index` the same way, and requires Tile IR v13.4 or newer.
 """
-@inline insert(tile::Tile, index::NTuple{<:Any, Int}, value::Tile) =
-    Intrinsics.insert(tile, map(i -> Int32(i - 1), index), value)
+@inline insert(tile::Tile, index::Tuple{Vararg{Integer}}, value::Tile) =
+    Intrinsics.insert(tile, _slice_indices(index), value)
 @inline insert(tile::Tile, ::Val{Index}, value::Tile) where {Index} =
-    Intrinsics.insert(tile, map(i -> Int32(i - 1), Index), value)
-@inline insert(tile::Tile{T}, index::NTuple{<:Any, Int}, value::Number) where {T} =
+    Intrinsics.insert(tile, _slice_indices(Index), value)
+@inline insert(tile::Tile{T}, index::Tuple{Vararg{Integer}}, value::Number) where {T} =
     insert(tile, index, Tile(T(value)))
 
 #=============================================================================

@@ -306,8 +306,9 @@ end
 
 Extracts a non-overlapping subtile from `tile`; lowers to `cuda_tile.extract`.
 
-`index` and `shape` are compile-time tuples in Julia order, reversed to
-Tile IR's row-major order before emission.
+`index` is a tuple of 0-based `Int32` slice indices and `shape` a compile-time
+tuple, both in Julia order and reversed to Tile IR's row-major order before
+emission.
 """
 @intrinsic extract(tile, index, shape)
 function tfunc(𝕃, ::typeof(Intrinsics.extract), @nospecialize(tile_lat), @nospecialize(index), @nospecialize(shape_arg))
@@ -326,31 +327,21 @@ function emit_intrinsic!(ctx::CGCtx, ::typeof(Intrinsics.extract), args)
     source = emit_value!(ctx, args[1])
     source === nothing && throw(IRError("Cannot resolve source operand for extract()"))
 
-    # Extract index (reverse for Tile IR order)
-    index_tuple = @something get_constant(ctx, args[2]) throw(IRError("extract() index must be a compile-time constant"))
-    index_tuple isa Tuple || throw(IRError("extract() index must be a tuple, got $(typeof(index_tuple))"))
-
     # Extract shape (reverse for Tile IR order)
     shape_tuple = @something get_constant(ctx, args[3]) throw(IRError("extract() shape must be a compile-time constant"))
     shape_tuple isa Tuple || throw(IRError("extract() shape must be a tuple, got $(typeof(shape_tuple))"))
     validate_tile_shape(collect(Int, shape_tuple), "extract")
     output_shape = RowMajorShape(ColMajorShape(shape_tuple))
 
-    # Validate index and shape against the input tile (Julia order, 0-based index)
+    # Validate the shape against the input tile (Julia order)
     input_shape = Tuple(ColMajorShape(tile_shape(source)).dims)
     length(shape_tuple) == length(input_shape) ||
         throw(IRError("extract() shape has $(length(shape_tuple)) dimensions, but input tile has $(length(input_shape))"))
-    length(index_tuple) == length(input_shape) ||
-        throw(IRError("extract() index has $(length(index_tuple)) dimensions, but input tile has $(length(input_shape))"))
-    for (i, (s1, s2, idx)) in enumerate(zip(input_shape, shape_tuple, index_tuple))
+    for (i, (s1, s2)) in enumerate(zip(input_shape, shape_tuple))
         s1 % s2 == 0 ||
             throw(IRError("extract: input shape $input_shape is not divisible by extract shape $shape_tuple in dimension $i"))
-        n_slices = s1 ÷ s2
-        0 <= idx < n_slices ||
-            throw(IRError("extract: slice index $(idx + 1) out of bounds in dimension $i: " *
-                          "input shape $input_shape divides into $n_slices slices of shape $shape_tuple, " *
-                          "so valid indices are 1:$n_slices"))
     end
+    index_vals = resolve_slice_index(ctx, args[2], input_shape, shape_tuple, "extract")
 
     # Get element type
     elem_type = eltype(CC.widenconst(source.jltype))
@@ -359,19 +350,31 @@ function emit_intrinsic!(ctx::CGCtx, ::typeof(Intrinsics.extract), args)
     dtype = lookup_dtype!(tt, elem_type)
     output_tile_type = tile_type!(tt, dtype, output_shape)
 
-    # Create constant index values (0D i32 tiles), reversed for Tile IR order
-    scalar_i32 = tile_type!(tt, I32(tt), RowMajorShape(()))
-    index_vals = Value[]
-    for idx in reverse(index_tuple)
-        idx_bytes = collect(reinterpret(UInt8, [Int32(idx)]))
-        idx_val = encode_ConstantOp!(cb, scalar_i32, idx_bytes)
-        push!(index_vals, idx_val)
-    end
-
     # Emit ExtractOp
     result = encode_ExtractOp!(cb, output_tile_type, source.v, index_vals)
 
     CGVal(result, output_tile_type, Tile{elem_type, Tuple{shape_tuple...}})
+end
+
+# Resolve the 0-based slice index of `extract` and `insert` to Tile IR operands,
+# in row-major order. `inner` divides `outer`; both are in Julia order. Only
+# constant indices can be validated here: Tile IR leaves the behavior of a
+# run-time index that is out of bounds undefined.
+function resolve_slice_index(ctx::CGCtx, @nospecialize(arg), outer::Tuple, inner::Tuple,
+                             name::String)
+    index_tvs = resolve_tuple(ctx, arg, "$name: index")
+    length(index_tvs) == length(outer) ||
+        throw(IRError("$name: index has $(length(index_tvs)) dimensions, but the tile has $(length(outer))"))
+    for (i, (s1, s2, index_tv)) in enumerate(zip(outer, inner, index_tvs))
+        index_tv.constant === nothing && continue
+        idx = Int(something(index_tv.constant))
+        n_slices = s1 ÷ s2
+        0 <= idx < n_slices ||
+            throw(IRError("$name: slice index $(idx + 1) out of bounds in dimension $i: " *
+                          "tile shape $outer divides into $n_slices slices of shape $inner, " *
+                          "so valid indices are 1:$n_slices"))
+    end
+    return reverse(Value[index_tv.v for index_tv in index_tvs])
 end
 
 @intrinsic insert(tile, index, value)
@@ -399,21 +402,12 @@ function emit_intrinsic!(ctx::CGCtx, ::typeof(Intrinsics.insert), args)
         throw(IRError("insert: value rank $(length(value_shape)) does not match destination rank $(length(destination_shape))"))
     end
 
-    index_tvs = resolve_tuple(ctx, args[2], "insert: index")
-    length(index_tvs) == length(destination_shape) ||
-        throw(IRError("insert: index rank $(length(index_tvs)) does not match destination rank $(length(destination_shape))"))
-    for (axis, (outer, inner, index_tv)) in enumerate(zip(destination_shape, value_shape, index_tvs))
+    for (i, (outer, inner)) in enumerate(zip(destination_shape, value_shape))
         outer % inner == 0 ||
-            throw(IRError("insert: destination shape $destination_shape is not divisible by value shape $value_shape in dimension $axis"))
-        if index_tv.constant !== nothing
-            idx = something(index_tv.constant)
-            nslices = outer ÷ inner
-            0 <= idx < nslices ||
-                throw(IRError("insert: slice index $(idx + 1) out of bounds in dimension $axis; valid indices are 1:$nslices"))
-        end
+            throw(IRError("insert: destination shape $destination_shape is not divisible by value shape $value_shape in dimension $i"))
     end
+    index_values = resolve_slice_index(ctx, args[2], destination_shape, value_shape, "insert")
 
-    index_values = reverse(Value[index_tv.v for index_tv in index_tvs])
     result = encode_InsertOp!(ctx.cb, destination.type_id, value.v,
                               destination.v, index_values)
     return CGVal(result, destination.type_id, destination.jltype)
