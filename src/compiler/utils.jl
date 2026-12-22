@@ -362,6 +362,8 @@ mutable struct CGCtx
     # Tile libraries that emitted foreign calls link, shared by every context of
     # one emission (see `emit_tile`).
     tilelibs::Vector{Tilelib}
+    # The SIMT functions that the emission calls, which it generates libraries for.
+    simt::SIMTEmission
 end
 
 function CGCtx(; cb::CodeBuilder, sci::StructuredIRCode,
@@ -371,7 +373,8 @@ function CGCtx(; cb::CodeBuilder, sci::StructuredIRCode,
                  cache::CacheView,
                  debug_emitter = nothing,
                  linkage_name::String = "",
-                 tilelibs::Vector{Tilelib} = Tilelib[])
+                 tilelibs::Vector{Tilelib} = Tilelib[],
+                 simt::SIMTEmission = SIMTEmission(cache.world))
     tt = cb.type_table
     CGCtx(
         Dict{Int, CGVal}(),
@@ -399,6 +402,7 @@ function CGCtx(; cb::CodeBuilder, sci::StructuredIRCode,
         Set{Int}(),                      # poisoned
         false,                           # touched_poison
         tilelibs,
+        simt,
     )
 end
 

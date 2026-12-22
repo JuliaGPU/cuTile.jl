@@ -36,6 +36,10 @@ releases](https://github.com/JuliaGPU/cuTile.jl/releases).
   (cuFFTDx, cuBLASDx, cuSolverDx, nvCOMPDx), with `ct.foreign_call` and
   `ct.Tilelib`. This uses an experimental preview feature of CUDA 13.5, and
   requires Tile IR bytecode and `tileiras` 13.5.
+- Experimentally, kernels can call Julia functions compiled by CUDA.jl on tiles,
+  element by element: `ct.simt(f; returns=T)` makes `f`, which may be a
+  closure, callable from tile code. This builds on the same CUDA 13.5 preview,
+  in a way that NVIDIA does not support yet.
 
 *Minor changes*:
 

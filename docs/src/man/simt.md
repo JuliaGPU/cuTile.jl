@@ -138,9 +138,50 @@ The tokens that order the call only order it within the block. They don't
 synchronize with other blocks or make the call's effects visible to them.
 
 
+## Julia functions
+
+!!! warning "Experimental"
+    Calling Julia functions this way relies on tile library features that
+    NVIDIA's documentation of CUDA 13.5 excludes from support, and on behavior
+    of `tileiras` that is not documented. It may break with any CUDA update.
+
+A kernel can also call a Julia function that CUDA.jl compiles, as SIMT code,
+on every element of tiles. Wrap the function with [`simt`](@ref), declaring
+what it returns, and call the result in the kernel:
+
+```julia
+elu(x) = x > 0f0 ? x : expm1(x)
+
+function gemm_elu(C, A, B, act)
+    # ... accumulate `acc` ...
+    ct.store(C; index=(i, j), tile=Float16.(act(acc)))
+    return
+end
+ct.launch(gemm_elu, grid, C, A, B, ct.simt(elu; returns=Float32))
+```
+
+cuTile.jl generates a tile library for every distinct call when it compiles
+the kernel: CUDA.jl compiles a wrapper around the function to LTO-IR for the
+kernel's target, which `tileiras` packs with a description of the call and
+links into the kernel, where it is usually inlined. The libraries are kept in a
+scratch space of cuTile.jl. When the function, or a function it calls, is
+redefined, and CUDA.jl compiles different code for it, the kernel is compiled
+again.
+
+The function can use what CUDA.jl supports in device code, including loops and
+branches on each element's value that tile code cannot express, but it must not
+throw. Many functions of Base check their arguments and throw, `sqrt` of a
+value that may be negative for example, which is rejected unless the check is
+optimized away (`sqrt(abs(x))`, or `@fastmath sqrt(x)`, which does not check).
+
+```@docs
+simt
+```
+
 ## Requirements
 
-Compiling a kernel with foreign calls requires Tile IR bytecode 13.5 and a
-`tileiras` 13.5 (any update of CUDA 13.5). cuTile.jl selects bytecode 13.5 by
+Compiling a kernel with foreign calls or SIMT functions requires Tile IR
+bytecode 13.5 and a `tileiras` 13.5 (any update of CUDA 13.5). SIMT functions
+also need CUDA.jl to use a compiler of the same CUDA version. cuTile.jl selects bytecode 13.5 by
 default when `tileiras` 13.5 is in use. Inputs are limited to tiles and
 scalars; there is no way yet to pass a pointer to device memory.
