@@ -398,9 +398,10 @@ function check_region_body!(ctx::CGCtx, ir::R.IR, op::String)
     found = false
     R.walk(ir) do o
         if is_loop(R.kind(ir, o))
-            # The verifier also rejects a loop with a pure body: its
-            # `continue` and `break` terminators don't implement the
-            # memory-effect interface, so it can't prove the loop effect-free.
+            # The verifier also rejects a loop with a pure body: `continue` and
+            # `break` deliberately don't count as effect-free, so that DCE keeps
+            # an `if` that only exits a loop.
+            # https://github.com/NVIDIA/cuda-tile/issues/35
             msg = "a loop is not supported in the combiner of a $op: Tile IR " *
                   "does not allow loops there"
         else
