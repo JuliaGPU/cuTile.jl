@@ -187,9 +187,18 @@ function is_identity_op(match, driver)
     return size(in_T) == size(out_T)
 end
 
+# Keep the check of an index that is a constant out of bounds, for codegen to
+# report. Any other is removed before it can hide the index from an analysis.
+function is_valid_or_dynamic_index(match, driver)
+    index = const_value(driver.constants, match.bindings[:x])
+    n = const_value(driver.constants, match.bindings[:n])
+    return index === nothing || 0 <= index < n
+end
+
 const IDENTITY_RULES = RewriteRule[
     @rewrite(Intrinsics.broadcast(~x, ~shape) => ~x, is_identity_op)
     @rewrite(Intrinsics.reshape(~x, ~shape) => ~x, is_identity_op)
+    @rewrite(Intrinsics.check_constant_index(~x, ~n, ~axis) => ~x, is_valid_or_dynamic_index)
 ]
 
 #=============================================================================

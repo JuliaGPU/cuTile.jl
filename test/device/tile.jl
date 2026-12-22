@@ -792,6 +792,48 @@ end
         @test all(Array(y3) .≈ 4.0f0)  # Bottom-right = 4
     end
 
+    @testset "extract with a run-time index" begin
+        x = CuArray(reshape(collect(Float32, 1:64), 8, 8))
+
+        # The block index is an `Int32`
+        function extract_block_kernel(x::ct.TileArray{Float32,2}, y::ct.TileArray{Float32,2})
+            bid = ct.bid(1)
+            tile = ct.load(x, (1, 1), (8, 8))
+            ct.store(y, (bid, 1), ct.extract(tile, (bid, 1), (2, 8)))
+            return
+        end
+        y = CUDA.zeros(Float32, 8, 8)
+        @cuda backend=cuTile blocks=4 extract_block_kernel(x, y)
+        @test Array(y) == Array(x)
+
+        # A loop up to an `Int64` argument, with a different result for every order
+        function extract_loop_kernel(x::ct.TileArray{Float32,2}, y::ct.TileArray{Float32,2}, n)
+            tile = ct.load(x, (1, 1), (8, 8))
+            acc = zeros(Float32, (8, 2))
+            for i in 1:n
+                acc = 2f0 .* acc .+ ct.extract(tile, (1, i), (8, 2))
+            end
+            ct.store(y, (1, 1), acc)
+            return
+        end
+        y = CUDA.zeros(Float32, 8, 2)
+        @cuda backend=cuTile extract_loop_kernel(x, y, 4)
+        slices = [Array(x)[:, 2i-1:2i] for i in 1:4]
+        @test Array(y) == foldl((acc, slice) -> 2f0 .* acc .+ slice, slices; init=zeros(Float32, 8, 2))
+
+        # A narrow, unsigned index passed as an argument
+        function extract_arg_kernel(x::ct.TileArray{Float32,2}, y::ct.TileArray{Float32,2}, i)
+            tile = ct.load(x, (1, 1), (8, 8))
+            ct.store(y, (1, 1), ct.extract(tile, (i, 2), (4, 4)))
+            return
+        end
+        for i in (UInt8(1), UInt8(2))
+            y = CUDA.zeros(Float32, 4, 4)
+            @cuda backend=cuTile extract_arg_kernel(x, y, i)
+            @test Array(y) == Array(x)[4i-3:4i, 5:8]
+        end
+    end
+
     @testset "extract real/imag pattern (FFT)" begin
         # This is the pattern used in FFT: shape (BS, N, 2) -> (BS, N, 1)
         # Real at slice index 1, imag at slice index 2
@@ -847,6 +889,25 @@ if cuTile.bytecode_version() >= v"13.4"
             expected[rows, 5:8] .*= 10f0
         end
         @test Array(y) ≈ expected
+    end
+
+    @testset "insert at a run-time index" begin
+        function insert_block_kernel(x::ct.TileArray{Float32,2}, y::ct.TileArray{Float32,2})
+            bid = ct.bid(1)
+            tile = ct.load(x, (1, 1), (8, 8))
+            ct.store(y, (bid, 1), ct.insert(tile, (bid, 2), zeros(Float32, (4, 4))))
+            return
+        end
+
+        x = CUDA.rand(Float32, 8, 8)
+        y = CUDA.zeros(Float32, 16, 8)
+
+        @cuda backend=cuTile blocks=2 insert_block_kernel(x, y)
+
+        expected = vcat(Array(x), Array(x))
+        expected[1:4, 5:8] .= 0
+        expected[13:16, 5:8] .= 0
+        @test Array(y) == expected
     end
 
     @testset "insert of a full-shape slice is identity" begin
@@ -917,6 +978,30 @@ end
     expected = Float32.(1:8)
     expected[3] = 0.0f0
     @test Array(y) ≈ expected
+end
+
+@testset "scalar tile indexing at run time" begin
+    # Mixes the `Int32` block index with an argument
+    function tile_index_kernel(x::ct.TileArray{Float32,2}, y::ct.TileArray{Float32,1},
+                               z::ct.TileArray{Float32,3}, j)
+        bid = ct.bid(1)
+        tile = ct.load(x, (1, 1), (4, 8))
+        y[bid] = tile[bid, j]
+        ct.store(z, (1, 1, bid), reshape(Base.setindex(tile, 0f0, bid, j), (4, 8, 1)))
+        return
+    end
+    x = CuArray(reshape(collect(Float32, 1:32), 4, 8))
+    for j in (Int32(3), Int64(8), UInt8(1))
+        y = CUDA.zeros(Float32, 4)
+        z = CUDA.zeros(Float32, 4, 8, 4)
+        @cuda backend=cuTile blocks=4 tile_index_kernel(x, y, z, j)
+        @test Array(y) == Array(x)[:, j]
+        for i in 1:4
+            expected = Array(x)
+            expected[i, j] = 0
+            @test Array(z)[:, :, i] == expected
+        end
+    end
 end
 
 @testset "cat" begin

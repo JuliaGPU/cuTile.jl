@@ -36,6 +36,10 @@ releases](https://github.com/JuliaGPU/cuTile.jl/releases).
   (cuFFTDx, cuBLASDx, cuSolverDx, nvCOMPDx), with `ct.foreign_call` and
   `ct.Tilelib`. This uses an experimental preview feature of CUDA 13.5, and
   requires Tile IR bytecode and `tileiras` 13.5.
+- `ct.extract` accepts slice indices known only at run time, such as a loop
+  variable or `ct.bid(1)`. `ct.insert`, `tile[i]` and `Base.setindex(tile, x, i)`
+  accept indices other than `Int64`. A run-time index is not bounds-checked
+  ([#432](https://github.com/JuliaGPU/cuTile.jl/issues/432)).
 
 *Minor changes*:
 
@@ -53,6 +57,9 @@ releases](https://github.com/JuliaGPU/cuTile.jl/releases).
 
 *Bug fixes*:
 
+- `Base.setindex(tile, x, i...)` rejects a constant index that is out of bounds
+  during compilation, as `tile[i...]` does. Before, it could replace another
+  element: index `(5, 1)` of a 4×8 tile is not an element, but replaced `(1, 2)`.
 - A `@cuda backend=cuTile stream=s` or `cuTile.launch(...; stream=s)` launch is
   ordered after earlier work on its `CuArray` arguments (and strided views of
   them) on other streams, and later work on them waits for it, like a CUDA.jl

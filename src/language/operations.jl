@@ -792,30 +792,32 @@ end
 end
 
 # Scalar indexing: tile[i, j, ...] → scalar T
-@inline function Base.getindex(tile::Tile, indices::Vararg{Int})
+@inline function Base.getindex(tile::Tile, indices::Vararg{Integer})
     shape = ntuple(_ -> 1, Val(length(indices)))
     subtile = extract(tile, indices, shape)
     Intrinsics.to_scalar(reshape(subtile, ()))
 end
 
 # Functional setindex: Base.setindex(tile, val, i, j, ...) → new Tile with element replaced
-@inline function Base.setindex(tile::Tile, val, indices::Vararg{Int})
+@inline function Base.setindex(tile::Tile, val, indices::Vararg{Integer})
     T = eltype(tile)
     S = size(tile)
     flat_len = prod(S)
-    linear = _linear_index(S, indices)
+    linear = _linear_index(S, _slice_indices(indices), 1)
     flat = reshape(tile, (flat_len,))
     idx = Intrinsics.iota((flat_len,), Int32)
-    mask = idx .== Int32(linear)
+    mask = idx .== linear
     val_tile = broadcast_to(Tile(T(val)), (flat_len,))
     new_flat = ifelse.(mask, val_tile, flat)
     reshape(new_flat, S)
 end
 
-# 0-indexed column-major linear index from 1-indexed indices
-@inline _linear_index(::Tuple{}, ::Tuple{}) = 0
-@inline _linear_index(S::NTuple{N, Int}, indices::NTuple{N, Int}) where {N} =
-    (indices[1] - 1) + S[1] * _linear_index(Base.tail(S), Base.tail(indices))
+# 0-indexed column-major linear index from 0-indexed indices, `axis` being the
+# dimension of the first one
+@inline _linear_index(::Tuple{}, ::Tuple{}, axis::Int) = Int32(0)
+@inline _linear_index(S::NTuple{N, Int}, indices::NTuple{N, Int32}, axis::Int) where {N} =
+    Intrinsics.check_constant_index(indices[1], S[1], axis) +
+    Int32(S[1]) * _linear_index(Base.tail(S), Base.tail(indices), axis + 1)
 
 # Keyword argument version → extract and delegate
 @inline function load(arr::TileArray; index, shape, kwargs...)
@@ -2110,7 +2112,7 @@ end
 public extract, insert
 
 """
-    extract(tile::Tile{T, S}, index::NTuple{N, Int}, shape::NTuple{N, Int}) -> Tile{T, shape}
+    extract(tile::Tile{T, S}, index::NTuple{N, Integer}, shape::NTuple{N, Int}) -> Tile{T, shape}
 
 Extract a sub-tile from a tile at the given slice indices.
 
@@ -2118,6 +2120,10 @@ Extract a sub-tile from a tile at the given slice indices.
 
 For each dimension, the source tile is divided into `S[i] ÷ shape[i]` non-overlapping slices.
 The `index[i]` selects which slice to extract (1-indexed).
+
+The `index` may be known only at run time, while `shape` must be a compile-time constant.
+A constant index that is out of bounds is a compilation error; for a run-time index, the
+behavior is undefined.
 
 # Example: Extracting quadrants from an 8×8 tile
 ```julia
@@ -2129,23 +2135,27 @@ tr = ct.extract(tile, (1, 2), (4, 4))  # Top-right (rows 1-4, cols 5-8)
 br = ct.extract(tile, (2, 2), (4, 4))  # Bottom-right (rows 5-8, cols 5-8)
 ```
 """
-@inline extract(tile::Tile{T}, index::NTuple{<:Any, Int}, shape::NTuple{<:Any, Int}) where {T} =
-    Intrinsics.extract(tile, map(i -> i - 1, index), shape)
-@inline extract(tile::Tile{T}, ::Val{Index}, ::Val{Shape}) where {T, Index, Shape} =
-    Intrinsics.extract(tile, map(i -> i - 1, Index), Shape)
+@inline extract(tile::Tile, index::Tuple{Vararg{Integer}}, shape::NTuple{<:Any, Int}) =
+    Intrinsics.extract(tile, _slice_indices(index), shape)
+@inline extract(tile::Tile, ::Val{Index}, ::Val{Shape}) where {Index, Shape} =
+    Intrinsics.extract(tile, _slice_indices(Index), Shape)
+
+# Convert 1-based slice indices to the 0-based `Int32` of Tile IR. An index that
+# does not fit stays out of bounds, for codegen to reject if it is a constant.
+@inline _slice_indices(index::Tuple) = map(i -> _array_index(Int32, i), index)
 
 """
     insert(tile::Tile, index, value::Tile) -> Tile
 
 Return a copy of `tile` with the non-overlapping subtile at the 1-indexed
-slice `index` replaced by `value`. This is the inverse of [`extract`](@ref)
-and requires Tile IR v13.4 or newer.
+slice `index` replaced by `value`. This is the inverse of [`extract`](@ref),
+treats `index` the same way, and requires Tile IR v13.4 or newer.
 """
-@inline insert(tile::Tile, index::NTuple{<:Any, Int}, value::Tile) =
-    Intrinsics.insert(tile, map(i -> Int32(i - 1), index), value)
+@inline insert(tile::Tile, index::Tuple{Vararg{Integer}}, value::Tile) =
+    Intrinsics.insert(tile, _slice_indices(index), value)
 @inline insert(tile::Tile, ::Val{Index}, value::Tile) where {Index} =
-    Intrinsics.insert(tile, map(i -> Int32(i - 1), Index), value)
-@inline insert(tile::Tile{T}, index::NTuple{<:Any, Int}, value::Number) where {T} =
+    Intrinsics.insert(tile, _slice_indices(Index), value)
+@inline insert(tile::Tile{T}, index::Tuple{Vararg{Integer}}, value::Number) where {T} =
     insert(tile, index, Tile(T(value)))
 
 #=============================================================================

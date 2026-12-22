@@ -66,6 +66,11 @@ atomics. Use the explicit keyword when the stronger full-tile promise holds.
 | `tile[i, j, ...]` | Extract scalar from `Tile` |
 | `setindex(tile, val, i, j, ...)` | Return new `Tile` with element replaced |
 
+Every index into a `Tile`, including the slice indices of `ct.extract` and `ct.insert`,
+must be in bounds. A constant index that is not is a compilation error. A run-time index is
+not checked, and the result is undefined if it is out of bounds: reading or replacing
+another element, for example. To check an index at run time, use `ct.@assert`.
+
 
 ## Views
 
