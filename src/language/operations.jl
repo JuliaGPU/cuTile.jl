@@ -792,30 +792,30 @@ end
 end
 
 # Scalar indexing: tile[i, j, ...] → scalar T
-@inline function Base.getindex(tile::Tile, indices::Vararg{Int})
+@inline function Base.getindex(tile::Tile, indices::Vararg{Integer})
     shape = ntuple(_ -> 1, Val(length(indices)))
     subtile = extract(tile, indices, shape)
     Intrinsics.to_scalar(reshape(subtile, ()))
 end
 
 # Functional setindex: Base.setindex(tile, val, i, j, ...) → new Tile with element replaced
-@inline function Base.setindex(tile::Tile, val, indices::Vararg{Int})
+@inline function Base.setindex(tile::Tile, val, indices::Vararg{Integer})
     T = eltype(tile)
     S = size(tile)
     flat_len = prod(S)
-    linear = _linear_index(S, indices)
+    linear = _linear_index(S, _slice_indices(indices))
     flat = reshape(tile, (flat_len,))
     idx = Intrinsics.iota((flat_len,), Int32)
-    mask = idx .== Int32(linear)
+    mask = idx .== linear
     val_tile = broadcast_to(Tile(T(val)), (flat_len,))
     new_flat = ifelse.(mask, val_tile, flat)
     reshape(new_flat, S)
 end
 
-# 0-indexed column-major linear index from 1-indexed indices
-@inline _linear_index(::Tuple{}, ::Tuple{}) = 0
-@inline _linear_index(S::NTuple{N, Int}, indices::NTuple{N, Int}) where {N} =
-    (indices[1] - 1) + S[1] * _linear_index(Base.tail(S), Base.tail(indices))
+# 0-indexed column-major linear index from 0-indexed indices
+@inline _linear_index(::Tuple{}, ::Tuple{}) = Int32(0)
+@inline _linear_index(S::NTuple{N, Int}, indices::NTuple{N, Int32}) where {N} =
+    indices[1] + Int32(S[1]) * _linear_index(Base.tail(S), Base.tail(indices))
 
 # Keyword argument version → extract and delegate
 @inline function load(arr::TileArray; index, shape, kwargs...)

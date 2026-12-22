@@ -473,6 +473,19 @@ spec4d = ct.ArraySpec{4}(16, true)
             end
         end
 
+        @testset "setindex at a run-time $I index" for I in (Int32, Int64)
+            @test @filecheck implicit_check_not="assert" begin
+                @check_label "entry"
+                code_tiled(Tuple{ct.TileArray{Float32,2,Int32,spec2d}, I}) do a, i
+                    tile = ct.load(a, (1, 1), (4, 8))
+                    @check "iota"
+                    @check "select {{.*}}tile<32xf32>"
+                    ct.store(a, (1, 1), Base.setindex(tile, 0f0, i, i))
+                    return
+                end
+            end
+        end
+
         # Extract slice from 3D tile (FFT real/imag pattern)
         @test @filecheck begin
             @check_label "entry"

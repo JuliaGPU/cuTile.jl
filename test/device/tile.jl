@@ -980,6 +980,30 @@ end
     @test Array(y) ≈ expected
 end
 
+@testset "scalar tile indexing at run time" begin
+    # Mixes the `Int32` block index with an argument
+    function tile_index_kernel(x::ct.TileArray{Float32,2}, y::ct.TileArray{Float32,1},
+                               z::ct.TileArray{Float32,3}, j)
+        bid = ct.bid(1)
+        tile = ct.load(x, (1, 1), (4, 8))
+        y[bid] = tile[bid, j]
+        ct.store(z, (1, 1, bid), reshape(Base.setindex(tile, 0f0, bid, j), (4, 8, 1)))
+        return
+    end
+    x = CuArray(reshape(collect(Float32, 1:32), 4, 8))
+    for j in (Int32(3), Int64(8), UInt8(1))
+        y = CUDA.zeros(Float32, 4)
+        z = CUDA.zeros(Float32, 4, 8, 4)
+        @cuda backend=cuTile blocks=4 tile_index_kernel(x, y, z, j)
+        @test Array(y) == Array(x)[:, j]
+        for i in 1:4
+            expected = Array(x)
+            expected[i, j] = 0
+            @test Array(z)[:, :, i] == expected
+        end
+    end
+end
+
 @testset "cat" begin
     @testset "cat along last axis (axis -1)" begin
         function cat_last_axis_kernel(a::ct.TileArray{Float32,2}, b::ct.TileArray{Float32,2},
