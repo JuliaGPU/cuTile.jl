@@ -113,30 +113,23 @@ public launch, cufunction, TileKernel, TileBackend, DefaultBackend, Tiled, ByTar
 # (typeinf!, codegen, bytecode emission) is invoked in this world via
 # `invoke_frozen`, by launches and reflection, so that precompiled native code
 # stays usable even after later-loaded packages would otherwise invalidate it.
-# Default to typemax(UInt) so that during precompilation (before __init__ runs)
-# `invoke_in_world` clamps to the current world and behaves normally. Setting it
-# to typemax(UInt) again makes the compiler pick up changes made with Revise.
-const _initialization_world = Ref{UInt}(typemax(UInt))
+const initialization_world = GPUCompiler.FrozenWorld()
 
 """
     invoke_frozen(f, args...; kwargs...)
 
 Invoke `f(args...; kwargs...)` in the world captured at `__init__` time.
 Lets precompiled native code for the cuTile compilation infrastructure
-(`typeinf_local`, codegen, bytecode emission) stay live across method
-insertions in later-loaded packages.
+(`typeinf!`, codegen, bytecode emission) stay live across method
+insertions in later-loaded packages. Before `__init__` (while precompiling)
+and after `GPUCompiler.unfreeze_compiler!()`, `f` is called in the world of
+the caller instead.
 """
-function invoke_frozen(f, args...; kwargs...)
-    @inline
-    kwargs = merge(NamedTuple(), kwargs)
-    if isempty(kwargs)
-        return Base.invoke_in_world(_initialization_world[], f, args...)
-    end
-    return Base.invoke_in_world(_initialization_world[], Core.kwcall, kwargs, f, args...)
-end
+invoke_frozen(f, args...; kwargs...) =
+    GPUCompiler.invoke_frozen(f, initialization_world, args...; kwargs...)
 
 function __init__()
-    _initialization_world[] = Base.get_world_counter()
+    GPUCompiler.freeze!(initialization_world)
     if !isempty(stale_cache_preferences)
         @warn """The cuTile preference(s) $(join(stale_cache_preferences, ", ")) no longer apply: \
                  compiled kernels are stored in Julia's object cache. Use the \
