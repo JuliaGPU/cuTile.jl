@@ -161,6 +161,7 @@ Also invocable with a scalar, promoted to a 0-D tile before codegen. `s`
 and `T` are compile-time constants.
 """
 @intrinsic exti(x::I, ::Type{T}, s::Signedness.T) where {I<:Integer, T<:Integer}
+@intrinsic exti(x::Tile{<:Integer}, ::Type{T}, s::Signedness.T) where {T<:Integer}
 function tfunc(𝕃, ::typeof(Intrinsics.exti), @nospecialize(x), @nospecialize(target_type), @nospecialize(s))
     T = instanceof_tfunc(target_type)
     T === nothing && return nothing
@@ -277,6 +278,7 @@ must be a compile-time constant. `rounding` accepts Base's `RoundNearest`,
 the mode is picked from [`ftof_rounding_mode`](@ref).
 """
 @intrinsic ftof(x::F1, ::Type{F2}, rounding=nothing) where {F1<:AbstractFloat, F2<:AbstractFloat}
+@intrinsic ftof(x::Tile{<:AbstractFloat}, ::Type{F2}, rounding=nothing) where {F2<:AbstractFloat}
 function tfunc(𝕃, ::typeof(Intrinsics.ftof), @nospecialize(x), @nospecialize(target_type), @nospecialize(rest...))
     T = instanceof_tfunc(target_type)
     T === nothing && return nothing
@@ -319,6 +321,7 @@ Also invocable with a scalar, promoted to a 0-D tile before codegen. `s`
 and `I` are compile-time constants.
 """
 @intrinsic ftoi(x::AbstractFloat, ::Type{I}, s::Signedness.T) where {I<:Integer}
+@intrinsic ftoi(x::Tile{<:AbstractFloat}, ::Type{I}, s::Signedness.T) where {I<:Integer}
 function tfunc(𝕃, ::typeof(Intrinsics.ftoi), @nospecialize(x), @nospecialize(target_type), @nospecialize(s))
     T = instanceof_tfunc(target_type)
     T === nothing && return nothing
@@ -352,6 +355,7 @@ Also invocable with a scalar, promoted to a 0-D tile before codegen. `s`
 and `F` are compile-time constants.
 """
 @intrinsic itof(x::Integer, ::Type{F}, s::Signedness.T) where {F<:AbstractFloat}
+@intrinsic itof(x::Tile{<:Integer}, ::Type{F}, s::Signedness.T) where {F<:AbstractFloat}
 function tfunc(𝕃, ::typeof(Intrinsics.itof), @nospecialize(x), @nospecialize(target_type), @nospecialize(s))
     T = instanceof_tfunc(target_type)
     T === nothing && return nothing
@@ -385,6 +389,7 @@ must be a compile-time constant. The current emit does not pass an
 `overflow` flag and so uses Tile IR's default.
 """
 @intrinsic trunci(x::Integer, ::Type{T}) where {T<:Integer}
+@intrinsic trunci(x::Tile{<:Integer}, ::Type{T}) where {T<:Integer}
 function tfunc(𝕃, ::typeof(Intrinsics.trunci), @nospecialize(x), @nospecialize(target_type))
     T = instanceof_tfunc(target_type)
     T === nothing && return nothing

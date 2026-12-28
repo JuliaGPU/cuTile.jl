@@ -78,7 +78,7 @@ Everything not listed here works at v13.1.
 |---------|-------|
 | `ct.insert` | Replace a non-overlapping sub-tile |
 | `check_bounds=false` | On `ct.load` and `ct.store` only; on `ct.gather`/`ct.scatter` it merely skips the bounds mask |
-| `ct.Intrinsics.powi` | Integer exponents through `cuda_tile.fpowi` |
+| `ct.Intrinsics.powi` | Integer exponents through `cuda_tile.fpowi`; with a tile base, wrap a scalar exponent in `ct.Tile` |
 | `Float8_E5M3FNU` | Element type, used as an FP4 block scale |
 | Directed float conversion rounding | `RoundToZero`, `RoundDown`, `RoundUp`, or `RoundNearestTiesAway`; supported pairs vary |
 | Programmatic dependent launch | Also requires Hopper (sm_90) or newer |

@@ -211,11 +211,11 @@ compile-time diagnostic.
 
 Julia leaves a call that it evaluated on constant arguments (in `world`) and
 saw throw as a call inferred `Union{}`, followed by `unreachable`. That call,
-or a `getfield` or `typeassert` inferred `Union{}`, is lowered like a `throw`
-too. Left in place, it could be removed, silently skipping the rest of its
-path: its effects may come from an overlay that does not throw where Base's
-method does. A `Union{}` call that cannot be shown to throw is kept for codegen
-to reject.
+or a `getfield`, `typeassert` or intrinsic call inferred `Union{}`, is lowered
+like a `throw` too. Left in place, it could be removed, silently skipping the
+rest of its path: its effects may come from an overlay that does not throw where
+Base's method does. Any other `Union{}` call that cannot be shown to throw is
+kept for codegen to reject.
 """
 function lower_throws!(sci::StructuredIRCode; world::Union{UInt, Nothing}=nothing,
                        const_argtypes::Union{Vector{Any}, Nothing}=nothing)
@@ -232,6 +232,9 @@ function lower_throws!(sci::StructuredIRCode; world::Union{UInt, Nothing}=nothin
                 exception_message(sci, def_index, block, args[1])
             elseif @static isdefined(Core, :throw_methoderror) && func === Core.throw_methoderror
                 method_error_message(sci, def_index, block, args)
+            elseif is_unmatched_intrinsic(func, inst[:type])
+                # Before 1.12, Julia keeps the call instead of inserting `throw_methoderror`.
+                method_error_message(sci, def_index, block, Any[func; args])
             elseif inst[:type] === Union{}
                 replayed = bottom_call_message(sci, stmt, func, args, world, const_argtypes)
                 replayed === nothing ? builtin_throw_message(block, func, args) : replayed

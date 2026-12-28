@@ -740,14 +740,9 @@ signed_or_int32(x::Int32) = x == 77 ? throw(ArgumentError("Int32 method")) : x
         spec = ct.ArraySpec{1}(16, true)
 
         @testset "binary op type mismatch errors in Julia" begin
-            # addi with mismatched types (Int32 + Int64) should fail if the
-            # result is used. Dead code is removed by DCE before codegen.
             @test_throws ct.CodegenErrors code_tiled(Tuple{ct.TileArray{Float32,1,Int32,spec}}) do a
                 pid = ct.bid(1)  # Int32
-                # Force type mismatch by calling addi with different types
-                result = ct.Intrinsics.addi(pid, Int64(1))
-                # Use the result so DCE doesn't remove it
-                Base.donotdelete(result)
+                ct.Intrinsics.addi(pid, Int64(1))
                 return
             end
         end
@@ -964,6 +959,77 @@ signed_or_int32(x::Int32) = x == 77 ? throw(ArgumentError("Int32 method")) : x
                 code_tiled(Tuple{ct.TileArray{Float32,1,Int32,spec}}) do a
                     tile = ct.load(a, ct.bid(1), (16,))
                     only_ints(tile)
+                    return
+                end
+            end
+        end
+
+        # Without an error, the call and everything after it would be dropped (#385).
+        @testset "intrinsic call without a matching method" begin
+            TA = ct.TileArray{Float32,1,Int32,spec}
+
+            # A wrong number of arguments.
+            @test_throws r"Unsupported function call .*addf with argument types" code_tiled(
+                    Tuple{TA}) do a
+                ct.store(a, 1, ct.Intrinsics.addf(ct.load(a, 1, (16,))))
+                return
+            end
+            @test_throws r"Unsupported function call .*maxf with argument types" code_tiled(
+                    Tuple{TA}) do a
+                t = ct.load(a, 1, (16,))
+                ct.store(a, 1, ct.Intrinsics.maxf(t, t))
+                return
+            end
+
+            # Neither the result nor the effects of the intrinsic hide the error.
+            @test_throws r"Unsupported function call .*addf with argument types" code_tiled(
+                    Tuple{TA}) do a
+                t = ct.load(a, 1, (16,))
+                ct.Intrinsics.addf(t)
+                ct.store(a, 1, t)
+                return
+            end
+            @test_throws r"Unsupported function call .*fpmode_begin" code_tiled(Tuple{}) do
+                ct.Intrinsics.fpmode_begin()
+                return
+            end
+
+            # Arguments of the wrong type.
+            @test_throws r"Unsupported function call .*addi with argument types" code_tiled(
+                    Tuple{TA}) do a
+                t = ct.load(a, 1, (16,))
+                ct.store(a, 1, ct.Intrinsics.addi(t, t))
+                return
+            end
+
+            @test_throws r"Unsupported function call .*reduce with argument types" code_tiled(
+                    Tuple{TA}) do a
+                ct.Intrinsics.reduce((ct.load(a, 1, (16,)),), "axis")
+                return
+            end
+            @test_throws r"Unsupported function call .*scan with argument types" code_tiled(
+                    Tuple{TA}) do a
+                ct.Intrinsics.scan((ct.load(a, 1, (16,)),), 0, +, (0f0,))
+                return
+            end
+
+            # The function to reduce with isn't inferred, so it can't fail first.
+            invalid_permute(x, y) = (ct.Intrinsics.permute(ct.arange(4), (1,)),)
+            @test_throws r"Unsupported function call .*reduce with argument types" code_tiled(
+                    Tuple{TA}) do a
+                ct.Intrinsics.reduce((ct.load(a, 1, (16,)),), 0, invalid_permute)
+                return
+            end
+
+            # In a branch, it is reported when it is reached.
+            @test @filecheck begin
+                @check "if"
+                @check "assert {{.*}}Unsupported function call {{.*}}addf with argument types"
+                code_tiled(Tuple{TA}) do a
+                    t = ct.load(a, 1, (16,))
+                    if ct.bid(1) > 2
+                        ct.store(a, 1, ct.Intrinsics.addf(t))
+                    end
                     return
                 end
             end
