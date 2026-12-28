@@ -1790,7 +1790,8 @@ end
 
 Scan (prefix sum) along the specified dimension using binary function `f` with
 identity element `init`. The `dims` axis is 1-indexed, and is optional for
-1-dimensional tiles.
+1-dimensional tiles. As with reductions, a dimension above `ndims(tile)` is a
+no-op.
 
 `init` defaults to `GPUArrays.neutral_element` of `f` and the element type, which
 is known for operators such as `+`, `*`, `max`, `min`, `&`, `|` and `xor`. Unlike
@@ -1800,6 +1801,7 @@ in Base, it cannot be an arbitrary starting value.
                                  dims::Union{Nothing,Integer}=nothing,
                                  init=nothing, rev::Bool=false) where {T<:Number, S}
     dim = dims === nothing ? default_dim(tile) : dims
+    dim > ndims(tile) && return tile
     Intrinsics.scan((tile,), dim - 1, f, (reduce_init(f, T, init),), rev)[1]
 end
 

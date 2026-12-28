@@ -689,6 +689,8 @@ end
     @test scan_columns(cumprod, a) ≈ cumprod(a; dims=1)
     @test scan_columns(t -> cumsum(t; rev=true), a) ≈
           reverse(cumsum(reverse(a; dims=1); dims=1); dims=1)
+
+    @test scan_columns(t -> cumsum(t; dims=2), a) == cumsum(a; dims=3) == a
 end
 
 @testset "1D reduce operations" begin
