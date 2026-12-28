@@ -1373,6 +1373,34 @@ spec4d = ct.ArraySpec{4}(16, true)
             end
         end
 
+        add3(x, y) = (x[1] + y[1], x[2] + y[2], x[3] + y[3])
+        for (msg, f) in [
+            ("scan() direction must be a compile-time constant", t -> cumsum(t; dims=1, rev=ct.bid(1) == 1)),
+            ("scan() dimension must be in 1:2; got 0", t -> cumsum(t; dims=0)),
+            ("scan() dimension must be in 1:2; got -1", t -> accumulate(+, t; dims=-1)),
+            ("needs an identity for each of the 3 tiles; got 2",
+             t -> mapreduce(identity, add3, t, t, t; dims=1, init=(0.0f0, 0.0f0))),
+            ("needs an identity for each of the 2 tiles; got 3",
+             t -> mapreduce(identity, (x, y) -> x .+ y, t, t; dims=1, init=(0.0f0, 0.0f0, 0.0f0))),
+        ]
+            @test_throws msg code_tiled(Tuple{ct.TileArray{Float32,2,Int32,spec2d}}) do a
+                Base.donotdelete(f(ct.load(a, ct.bid(1), (4, 16))))
+                return
+            end
+        end
+
+        # `dims` can be any integer type
+        for f in (cumsum, argmax, argmin), dim in (Int32(1), UInt64(1))
+            @test @filecheck begin
+                @check_label "entry"
+                code_tiled(Tuple{ct.TileArray{Float32,2,Int32,spec2d}, ct.Constant{typeof(dim),dim}}) do a, d
+                    @check "{{scan|reduce}} {{.*}} dim=1"
+                    Base.donotdelete(f(ct.load(a, ct.bid(1), (4, 16)); dims=d))
+                    return
+                end
+            end
+        end
+
         # Tile IR rejects side effects in a reduce body.
         @test_throws "an assertion (\"negative\") is not supported in the combiner of a reduction" code_tiled(
             Tuple{ct.TileArray{Float32,2,Int32,spec2d}}) do a

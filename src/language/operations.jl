@@ -1704,7 +1704,7 @@ end
         indices = argmax(tile; dims=default_dim(tile), propagate_nan)
         return Intrinsics.to_scalar(reshape(indices, ()))
     end
-    n = size(tile, dims)
+    n = size(tile, Int(dims))
     indices = reshape(Intrinsics.iota((n,), Int32),
                       ntuple(i -> i == dims ? n : 1, ndims(tile)))
     indices = broadcast_to(indices, size(tile))
@@ -1749,7 +1749,7 @@ end
         indices = argmin(tile; dims=default_dim(tile), propagate_nan)
         return Intrinsics.to_scalar(reshape(indices, ()))
     end
-    n = size(tile, dims)
+    n = size(tile, Int(dims))
     indices = reshape(Intrinsics.iota((n,), Int32),
                       ntuple(i -> i == dims ? n : 1, ndims(tile)))
     indices = broadcast_to(indices, size(tile))
@@ -1805,7 +1805,7 @@ end
 Scan (prefix sum) along the specified dimension using binary function `f` with
 identity element `init`. The `dims` axis is 1-indexed, and is optional for
 1-dimensional tiles. As with reductions, a dimension above `ndims(tile)` is a
-no-op.
+no-op. `dims`, `init` and `rev` must be compile-time constants.
 
 `init` defaults to `GPUArrays.neutral_element` of `f` and the element type, which
 is known for operators such as `+`, `*`, `max`, `min`, `&`, `|` and `xor`. Unlike
@@ -1814,7 +1814,7 @@ in Base, it cannot be an arbitrary starting value.
 @inline function Base.accumulate(f, tile::Tile{T,S};
                                  dims::Union{Nothing,Integer}=nothing,
                                  init=nothing, rev::Bool=false) where {T<:Number, S}
-    dim = dims === nothing ? default_dim(tile) : dims
+    dim = dims === nothing ? default_dim(tile) : Int(dims)
     dim > ndims(tile) && return tile
     Intrinsics.scan((tile,), dim - 1, f, (reduce_init(f, T, init),), rev)[1]
 end

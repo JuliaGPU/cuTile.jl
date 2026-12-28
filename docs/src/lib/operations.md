@@ -108,10 +108,10 @@ architecture still (see [Compatibility](../man/compatibility.md#Features-by-arch
 
 | Operation | Description |
 |-----------|-------------|
-| `sum(tile; dims=:)` | Sum over dimensions |
-| `prod(tile; dims=:)` | Product over dimensions |
-| `maximum(tile; dims=:, propagate_nan)` | Maximum over dimensions |
-| `minimum(tile; dims=:, propagate_nan)` | Minimum over dimensions |
+| `sum(tile; dims=:, [init])` | Sum over dimensions |
+| `prod(tile; dims=:, [init])` | Product over dimensions |
+| `maximum(tile; dims=:, [init], propagate_nan)` | Maximum over dimensions |
+| `minimum(tile; dims=:, [init], propagate_nan)` | Minimum over dimensions |
 | `any(tile; dims=:)` | Logical OR over dimensions |
 | `all(tile; dims=:)` | Logical AND over dimensions |
 | `count(tile; dims=:)` | Count `true` elements over dimensions |
