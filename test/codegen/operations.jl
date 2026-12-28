@@ -2162,6 +2162,39 @@ end
         end
     end
 
+    @testset "conversion intrinsics on a tile" begin
+        @test @filecheck begin
+            @check_label "entry"
+            code_tiled(Tuple{ct.TileArray{Float32,1,Int32,spec1d}}) do a
+                tile = ct.load(a, 1, (16,))
+                @check "ftoi {{.*}} -> tile<16xi32>"
+                i32 = ct.Intrinsics.ftoi(tile, Int32, ct.Signedness.Signed)
+                @check "trunci {{.*}} -> tile<16xi16>"
+                i16 = ct.Intrinsics.trunci(i32, Int16)
+                @check "exti {{.*}} -> tile<16xi64>"
+                i64 = ct.Intrinsics.exti(i16, Int64, ct.Signedness.Signed)
+                @check "itof {{.*}} -> tile<16xf64>"
+                f64 = ct.Intrinsics.itof(i64, Float64, ct.Signedness.Signed)
+                @check "ftof {{.*}} -> tile<16xf32>"
+                ct.store(a, 1, ct.Intrinsics.ftof(f64, Float32))
+                return
+            end
+        end
+    end
+
+    @testset "@assert on a tile" begin
+        @test @filecheck begin
+            @check_label "entry"
+            code_tiled(Tuple{ct.TileArray{Float32,1,Int32,spec1d}}) do a
+                tile = ct.load(a, 1, (16,))
+                @check "[[COND:%.+]] = cmpf {{.*}} -> tile<16xi1>"
+                @check "assert [[COND]], \"negative\""
+                ct.@assert tile .>= 0.0f0 "negative"
+                return
+            end
+        end
+    end
+
     @testset "@assert without message" begin
         @test @filecheck begin
             @check_label "entry"

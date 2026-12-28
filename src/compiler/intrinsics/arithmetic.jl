@@ -156,7 +156,7 @@ end
 
 Element-wise integer addition; lowers to `cuda_tile.addi`.
 
-Also invocable with scalars, promoted to 0-D tiles before codegen.
+Also invocable with only scalars, promoted to 0-D tiles before codegen.
 Mismatched-shape operands are broadcast to a common shape.
 """
 @intrinsic addi(x::T, y::T) where {T<:Integer}
@@ -173,7 +173,7 @@ end
 Element-wise integer division rounded toward positive infinity (ceiling
 division); lowers to `cuda_tile.divi` with `rounding=positive_inf`.
 
-Also invocable with scalars, promoted to 0-D tiles before codegen. `s` is
+Also invocable with only scalars, promoted to 0-D tiles before codegen. `s` is
 a compile-time `Signedness.T` flag. Mismatched-shape operands are
 broadcast to a common shape.
 """
@@ -190,7 +190,7 @@ end
 
 Element-wise integer comparison; lowers to `cuda_tile.cmpi`.
 
-Also invocable with scalars, promoted to 0-D tiles before codegen. `pred`
+Also invocable with only scalars, promoted to 0-D tiles before codegen. `pred`
 and `s` are compile-time `ComparisonPredicate.T` and `Signedness.T` flags.
 Mismatched-shape operands are broadcast to a common shape.
 """
@@ -238,7 +238,7 @@ end
 Element-wise `===`, which compares bit patterns; lowers to `cuda_tile.cmpi`.
 Float operands are first bitcast to unsigned integers of the same width.
 
-Also invocable with scalars, promoted to 0-D tiles before codegen.
+Also invocable with only scalars, promoted to 0-D tiles before codegen.
 Mismatched-shape operands are broadcast to a common shape.
 """
 @intrinsic egal(x::T, y::T) where {T}
@@ -274,7 +274,7 @@ end
 Element-wise integer division rounded toward zero (truncating division);
 lowers to `cuda_tile.divi` with `rounding=zero`.
 
-Also invocable with scalars, promoted to 0-D tiles before codegen. `s` is
+Also invocable with only scalars, promoted to 0-D tiles before codegen. `s` is
 a compile-time `Signedness.T` flag. Mismatched-shape operands are
 broadcast to a common shape.
 """
@@ -292,7 +292,7 @@ end
 Element-wise integer division rounded toward negative infinity (floor
 division); lowers to `cuda_tile.divi` with `rounding=negative_inf`.
 
-Also invocable with scalars, promoted to 0-D tiles before codegen. `s` is
+Also invocable with only scalars, promoted to 0-D tiles before codegen. `s` is
 a compile-time `Signedness.T` flag (using `unsigned` is invalid for floor
 division). Mismatched-shape operands are broadcast to a common shape.
 """
@@ -309,7 +309,7 @@ end
 
 Element-wise integer maximum; lowers to `cuda_tile.maxi`.
 
-Also invocable with scalars, promoted to 0-D tiles before codegen. `s` is
+Also invocable with only scalars, promoted to 0-D tiles before codegen. `s` is
 a compile-time `Signedness.T` flag. Mismatched-shape operands are
 broadcast to a common shape.
 """
@@ -326,7 +326,7 @@ end
 
 Element-wise integer minimum; lowers to `cuda_tile.mini`.
 
-Also invocable with scalars, promoted to 0-D tiles before codegen. `s` is
+Also invocable with only scalars, promoted to 0-D tiles before codegen. `s` is
 a compile-time `Signedness.T` flag. Mismatched-shape operands are
 broadcast to a common shape.
 """
@@ -344,7 +344,7 @@ end
 Element-wise integer multiplication, returning the low half of the
 double-width product; lowers to `cuda_tile.muli`.
 
-Also invocable with scalars, promoted to 0-D tiles before codegen.
+Also invocable with only scalars, promoted to 0-D tiles before codegen.
 Mismatched-shape operands are broadcast to a common shape.
 """
 @intrinsic muli(x::T, y::T) where {T<:Integer}
@@ -397,7 +397,7 @@ end
 Element-wise integer remainder using truncated division (sign of dividend);
 lowers to `cuda_tile.remi`.
 
-Also invocable with scalars, promoted to 0-D tiles before codegen. `s` is
+Also invocable with only scalars, promoted to 0-D tiles before codegen. `s` is
 a compile-time `Signedness.T` flag. Mismatched-shape operands are
 broadcast to a common shape.
 """
@@ -415,7 +415,7 @@ end
 Element-wise integer left shift, zero-filling the low bits; lowers to
 `cuda_tile.shli`.
 
-Also invocable with scalars, promoted to 0-D tiles before codegen. The
+Also invocable with only scalars, promoted to 0-D tiles before codegen. The
 shift amount is interpreted as unsigned. Mismatched-shape operands are
 broadcast to a common shape.
 """
@@ -431,7 +431,7 @@ end
 
 Element-wise integer right shift; lowers to `cuda_tile.shri`.
 
-Also invocable with scalars, promoted to 0-D tiles before codegen. `s` is
+Also invocable with only scalars, promoted to 0-D tiles before codegen. `s` is
 a compile-time `Signedness.T` flag controlling whether the shift is
 arithmetic (signed) or logical (unsigned). The shift amount is always
 interpreted as unsigned. Mismatched-shape operands are broadcast to a
@@ -450,7 +450,7 @@ end
 
 Element-wise integer subtraction; lowers to `cuda_tile.subi`.
 
-Also invocable with scalars, promoted to 0-D tiles before codegen.
+Also invocable with only scalars, promoted to 0-D tiles before codegen.
 Mismatched-shape operands are broadcast to a common shape.
 """
 @intrinsic subi(x::T, y::T) where {T<:Integer}
@@ -483,7 +483,7 @@ end
 
 Element-wise floating-point addition; lowers to `cuda_tile.addf`.
 
-Also invocable with scalars, promoted to 0-D tiles before codegen. The
+Also invocable with only scalars, promoted to 0-D tiles before codegen. The
 active `@fpmode` scope supplies the `rounding_mode` and `flush_to_zero`
 attributes. Mismatched-shape operands are broadcast to a common shape.
 """
@@ -500,7 +500,7 @@ end
 
 Element-wise floating-point comparison; lowers to `cuda_tile.cmpf`.
 
-Also invocable with scalars, promoted to 0-D tiles before codegen. `pred`
+Also invocable with only scalars, promoted to 0-D tiles before codegen. `pred`
 and `ord` are compile-time `ComparisonPredicate.T` and
 `ComparisonOrdering.T` flags. Mismatched-shape operands are broadcast to
 a common shape.
@@ -557,7 +557,7 @@ end
 
 Element-wise floating-point division; lowers to `cuda_tile.divf`.
 
-Also invocable with scalars, promoted to 0-D tiles before codegen. The
+Also invocable with only scalars, promoted to 0-D tiles before codegen. The
 active `@fpmode` scope supplies the `rounding_mode` and `flush_to_zero`
 attributes. Mismatched-shape operands are broadcast to a common shape.
 """
@@ -573,7 +573,7 @@ end
 
 Element-wise floating-point multiplication; lowers to `cuda_tile.mulf`.
 
-Also invocable with scalars, promoted to 0-D tiles before codegen. The
+Also invocable with only scalars, promoted to 0-D tiles before codegen. The
 active `@fpmode` scope supplies the `rounding_mode` and `flush_to_zero`
 attributes. Mismatched-shape operands are broadcast to a common shape.
 """
@@ -603,7 +603,7 @@ end
 
 Element-wise floating-point subtraction; lowers to `cuda_tile.subf`.
 
-Also invocable with scalars, promoted to 0-D tiles before codegen. The
+Also invocable with only scalars, promoted to 0-D tiles before codegen. The
 active `@fpmode` scope supplies the `rounding_mode` and `flush_to_zero`
 attributes. Mismatched-shape operands are broadcast to a common shape.
 """
@@ -622,7 +622,7 @@ end
 
 Element-wise bitwise AND; lowers to `cuda_tile.andi`.
 
-Also invocable with scalars, promoted to 0-D tiles before codegen. The
+Also invocable with only scalars, promoted to 0-D tiles before codegen. The
 tfunc short-circuits to `Const(false)` when one operand is constant
 `false` (avoiding unnecessary inference of the other operand).
 Mismatched-shape operands are broadcast to a common shape, and
@@ -646,7 +646,7 @@ end
 
 Element-wise bitwise OR; lowers to `cuda_tile.ori`.
 
-Also invocable with scalars, promoted to 0-D tiles before codegen. The
+Also invocable with only scalars, promoted to 0-D tiles before codegen. The
 tfunc short-circuits to `Const(true)` when one operand is constant `true`
 (avoiding unnecessary inference of the other operand). Mismatched-shape
 operands are broadcast to a common shape.
@@ -670,7 +670,7 @@ end
 
 Element-wise bitwise XOR; lowers to `cuda_tile.xori`.
 
-Also invocable with scalars, promoted to 0-D tiles before codegen.
+Also invocable with only scalars, promoted to 0-D tiles before codegen.
 Mismatched-shape operands are broadcast to a common shape.
 """
 @intrinsic xori(x::T, y::T) where {T<:Integer}

@@ -111,7 +111,7 @@ end
 Element-wise fused multiply-add `x*y + z` performed as a single rounded
 operation; lowers to `cuda_tile.fma`.
 
-Also invocable with scalars, promoted to 0-D tiles before codegen. The
+Also invocable with only scalars, promoted to 0-D tiles before codegen. The
 active `@fpmode` scope supplies the `rounding_mode` and `flush_to_zero`
 attributes.
 """
@@ -183,7 +183,7 @@ end
 
 Element-wise floating-point maximum; lowers to `cuda_tile.maxf`.
 
-Also invocable with scalars, promoted to 0-D tiles before codegen. The
+Also invocable with only scalars, promoted to 0-D tiles before codegen. The
 active `@fpmode` scope supplies `flush_to_zero`. Mismatched-shape operands
 are broadcast to a common shape.
 """
@@ -202,7 +202,7 @@ end
 
 Element-wise floating-point minimum; lowers to `cuda_tile.minf`.
 
-Also invocable with scalars, promoted to 0-D tiles before codegen. The
+Also invocable with only scalars, promoted to 0-D tiles before codegen. The
 active `@fpmode` scope supplies `flush_to_zero`. Mismatched-shape operands
 are broadcast to a common shape.
 """
@@ -222,7 +222,7 @@ end
 Element-wise floating-point exponentiation (`x^y`); lowers to
 `cuda_tile.pow`.
 
-Also invocable with scalars, promoted to 0-D tiles before codegen.
+Also invocable with only scalars, promoted to 0-D tiles before codegen.
 Mismatched-shape operands are broadcast to a common shape.
 """
 @intrinsic pow(x::T, y::T) where {T<:AbstractFloat}
@@ -242,7 +242,7 @@ Element-wise exponentiation by an integer power (`x^n`); lowers to
 `UInt8` and `UInt16` exponents are widened to a signed type. Wider integer
 types are not supported by Tile IR.
 
-Also invocable with scalars, promoted to 0-D tiles before codegen.
+Also invocable with only scalars, promoted to 0-D tiles before codegen.
 Mismatched-shape operands are broadcast to a common shape.
 """
 @intrinsic powi(x::T, n::Integer) where {T<:AbstractFloat}
@@ -282,7 +282,7 @@ end
 Element-wise principal-value `atan2(x, y)`; lowers to `cuda_tile.atan2`
 (Tile IR v13.2+). Half-precision inputs are emulated in `f32`.
 
-Also invocable with scalars, promoted to 0-D tiles before codegen.
+Also invocable with only scalars, promoted to 0-D tiles before codegen.
 Mismatched-shape operands are broadcast to a common shape.
 """
 @intrinsic atan2(x::T, y::T) where {T<:AbstractFloat}
@@ -298,7 +298,7 @@ end
 Element-wise floating-point remainder using truncated division (sign of
 dividend); lowers to `cuda_tile.remf`.
 
-Also invocable with scalars, promoted to 0-D tiles before codegen.
+Also invocable with only scalars, promoted to 0-D tiles before codegen.
 Mismatched-shape operands are broadcast to a common shape.
 """
 @intrinsic remf(x::T, y::T) where {T<:AbstractFloat}

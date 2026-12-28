@@ -11,6 +11,7 @@ codegen. `message` must be a compile-time constant. The op is elided when
 `cond` folds to `true` at compile time.
 """
 @intrinsic assert(cond::Bool, message::String)
+@intrinsic assert(cond::Tile{Bool}, message::String)
 tfunc(𝕃, ::typeof(Intrinsics.assert), @nospecialize(cond), @nospecialize(message)) = Nothing
 efunc(::typeof(Intrinsics.assert), effects::CC.Effects) =
     CC.Effects(effects; effect_free=CC.ALWAYS_FALSE, nothrow=false)

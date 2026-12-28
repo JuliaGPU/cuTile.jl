@@ -238,8 +238,11 @@ end
 """
     Intrinsics.load_partition_view(pv::PartitionView{T,N,Shape},
                                    latency::Union{Int,Nothing},
-                                   allow_tma::Bool,
-                                   indices::NTuple{M,<:Integer}) -> Tile{T,Shape}
+                                   allow_tma::Union{Bool,Nothing},
+                                   indices::NTuple{M,<:Integer},
+                                   check_bounds::Bool,
+                                   memory_order::MemoryOrder.T,
+                                   memory_scope::Union{MemScope.T,Nothing}) -> Tile{T,Shape}
 
 Token-ordered load of a tile from a `PartitionView`; lowers to
 `cuda_tile.load_view_tko`.
@@ -763,8 +766,12 @@ end
 """
     Intrinsics.store_partition_view(pv::PartitionView{T,N,Shape}, tile::Tile{T},
                                     latency::Union{Int,Nothing},
-                                    allow_tma::Bool,
-                                    indices::NTuple{M,<:Integer}) -> Nothing  where {T,N,Shape,M}
+                                    allow_tma::Union{Bool,Nothing},
+                                    indices::NTuple{M,<:Integer},
+                                    check_bounds::Bool,
+                                    memory_order::MemoryOrder.T,
+                                    memory_scope::Union{MemScope.T,Nothing}) -> Nothing
+        where {T,N,Shape,M}
 
 Token-ordered store of a tile into a `PartitionView`; lowers to
 `cuda_tile.store_view_tko`.
@@ -778,7 +785,7 @@ views require at least 1-D. The token argument is appended by
 @intrinsic store_partition_view(pv::PartitionView{T, N, Shape},
                                           tile::Tile{T},
                                           latency::Union{Int, Nothing},
-                                          allow_tma::Bool,
+                                          allow_tma::Union{Bool, Nothing},
                                           indices::NTuple{M, <:Integer},
                                           check_bounds::Bool,
                                           memory_order,
@@ -799,7 +806,7 @@ their loop-carried token dependency even when their tile indices differ.
 @intrinsic store_strided_view(sv::StridedView{T, N, Shape, Steps},
                               tile::Tile{T},
                               latency::Union{Int, Nothing},
-                              allow_tma::Bool,
+                              allow_tma::Union{Bool, Nothing},
                               indices::NTuple{M, <:Integer},
                               check_bounds::Bool,
                               memory_order,
@@ -820,7 +827,7 @@ indices as injective.
 @intrinsic store_gather_scatter_view(view::GatherScatterView{T, N, Shape, SparseDim},
                                      tile::Tile{T},
                                      latency::Union{Int, Nothing},
-                                     allow_tma::Bool,
+                                     allow_tma::Union{Bool, Nothing},
                                      indices,
                                      check_bounds::Bool,
                                      memory_order,
