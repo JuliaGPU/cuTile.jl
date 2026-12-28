@@ -306,7 +306,7 @@ end
 # may wrap at runtime, so it degrades to top.
 function clamp_to_width(rng::Union{Nothing, IntRange}, @nospecialize(inst))
     rng === nothing && return rng               # ⊥ stays ⊥
-    T = inst isa Instruction ? bitinteger_eltype(inst[:type]) : nothing
+    T = inst isa Instruction ? bitinteger_eltype(CC.widenconst(inst[:type])) : nothing
     T === nothing && return rng
     sizeof(T) <= 8 || return TOP_RANGE
     (rng.lo === nothing || rng.hi === nothing) && return TOP_RANGE

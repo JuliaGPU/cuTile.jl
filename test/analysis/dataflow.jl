@@ -307,6 +307,30 @@ end
     @test cuTile.div_by(divisibility, SSAValue(2)) == 1
 end
 
+@testset "casts to a type that is not constant" begin
+    # The target type is unknown to inference (`DataType`), as when it is read
+    # from a non-`const` global, or is a `TypeVar`.
+    function cast_sci(func, target, extra...)
+        entry = Block()
+        push!(entry, 1, GlobalRef(Main, :some_type), DataType)
+        push!(entry, 2, Expr(:call, func, Int32(4), target, extra...), Any)
+        entry.terminator = ReturnNode(SSAValue(2))
+        StructuredIRCode(Any[Any], Any[], entry, 2)
+    end
+
+    for (func, extra...) in ((cuTile.Intrinsics.bitcast,),
+                             (cuTile.Intrinsics.exti, cuTile.Signedness.Signed)),
+        target in (SSAValue(1), TypeVar(:T))
+        sci = cast_sci(func, target, extra...)
+        @test cuTile.div_by(cuTile.analyze_divisibility(sci), SSAValue(2)) == 1
+        @test cuTile.analyze_bounds(sci)[SSAValue(2)] == cuTile.TOP_RANGE
+        @test cuTile.const_value(cuTile.analyze_constants(sci), SSAValue(2)) === nothing
+    end
+
+    sci = cast_sci(cuTile.Intrinsics.trunci, SSAValue(1))
+    @test cuTile.const_value(cuTile.analyze_constants(sci), SSAValue(2)) === nothing
+end
+
 @testset "divisibility of integer literals outside the Int range" begin
     function constant_divby(val)
         T = typeof(val)
