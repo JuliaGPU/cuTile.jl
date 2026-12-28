@@ -2902,6 +2902,27 @@ end
             end
         end
 
+        # A per-element throw becomes an assertion, and the loop after it runs
+        # for the whole tile (#403).
+        guarded(x, n) = begin
+            x == Int32(0) && throw(DivideError())
+            s = Int32(0)
+            for i in Int32(1):n
+                s += Int32(100) ÷ x
+            end
+            s
+        end
+        @test @filecheck begin
+            @check_label "entry"
+            @check "assert {{.*}}, \"DivideError"
+            @check "for {{.*}} iter_values({{.*}}) -> (tile<16xi32>)"
+            @check "continue {{.*}} : tile<16xi32>"
+            code_tiled(Tuple{ct.TileArray{Int32,1,Int32,spec1d}, Int32}) do a, n
+                ct.store(a, 1, guarded.(ct.load(a, 1, (16,)), Ref(n)))
+                return
+            end
+        end
+
         # A loop whose trip count depends on the element's value is reported,
         # not passed to tileiras.
         @test_throws "Cannot loop on a per-element condition" code_tiled(
