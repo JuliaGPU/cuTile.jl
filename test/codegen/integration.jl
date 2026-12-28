@@ -100,6 +100,9 @@ struct LateError <: Exception
 end
 Base.showerror(io::IO, err::LateError) = print(io, "LateError: code ", err.code)
 
+struct LateOp end
+Base.show(io::IO, ::LateOp) = print(io, "late operator")
+
 @noinline spin(x::Int32) = spin(x)
 signed_or_int32(x::Signed) = x == 77 ? throw(ArgumentError("Signed method")) : x
 signed_or_int32(x::Int32) = x == 77 ? throw(ArgumentError("Int32 method")) : x
@@ -870,6 +873,26 @@ signed_or_int32(x::Int32) = x == 77 ? throw(ArgumentError("Int32 method")) : x
                         return y
                     end
                     positive(x)
+                    return
+                end
+            end
+        end
+
+        @testset "message that interpolates constants" begin
+            @test @filecheck begin
+                @check "assert {{.*}}unsupported operator - for Float32"
+                code_tiled(Tuple{Int32}) do x
+                    x > Int32(0) || error("unsupported operator $(-) for $Float32")
+                    return
+                end
+            end
+        end
+
+        @testset "message that interpolates a value with its own `show`" begin
+            @test @filecheck begin
+                @check "assert {{.*}}unsupported late operator"
+                code_tiled(Tuple{Int32}) do x
+                    x > Int32(0) || error("unsupported $(LateOp())")
                     return
                 end
             end
