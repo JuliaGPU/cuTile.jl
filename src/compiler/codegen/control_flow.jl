@@ -88,6 +88,12 @@ emit_control_flow_op!(ctx::CGCtx, op::LoopOp, @nospecialize(rt), idx::Int) = emi
  IfOp
 =============================================================================#
 
+# Broadcasting makes tiles of its scalar arguments, so control flow that depends
+# on one in `f.(tile, n)` looks per-element.
+const UNIFORM_ARGUMENT_HINT =
+    "If this depends on a scalar argument `n` of a broadcast, pass `Ref(n)` or capture `n` " *
+    "in a closure to keep it a scalar"
+
 function emit_if_op!(ctx::CGCtx, op::IfOp, @nospecialize(parent_result_type), ssa_idx::Int)
     cb = ctx.cb
 
@@ -97,7 +103,8 @@ function emit_if_op!(ctx::CGCtx, op::IfOp, @nospecialize(parent_result_type), ss
     isempty(tile_shape(cond_tv)) || throw(IRError(
         "Cannot branch on a per-element condition (a Bool tile of size " *
         "$(Tuple(ColMajorShape(tile_shape(cond_tv)).dims))); a branch in a function lifted over " *
-        "a tile must be free of loops and side effects in both arms, or throw in one"))
+        "a tile must be free of loops and side effects in both arms, or throw in one. " *
+        UNIFORM_ARGUMENT_HINT))
 
     # Determine result types from parent_result_type (token_order_pass! already
     # updated the type to include any token carries via inst[:type] = …).
@@ -161,7 +168,7 @@ function emit_for_op!(ctx::CGCtx, op::ForOp, @nospecialize(parent_result_type), 
         isempty(tile_shape(tv)) || throw(IRError(
             "Cannot loop over per-element bounds (a tile of size " *
             "$(Tuple(ColMajorShape(tile_shape(tv)).dims))); a loop in a function lifted over " *
-            "a tile cannot depend on the element's value"))
+            "a tile cannot depend on the element's value. " * UNIFORM_ARGUMENT_HINT))
     end
     eltype(CC.widenconst(lower_tv.jltype)) === eltype(CC.widenconst(upper_tv.jltype)) === eltype(CC.widenconst(step_tv.jltype)) ||
         throw(IRError("ForOp bounds must all have the same element type"))
@@ -305,7 +312,7 @@ function emit_while_op!(ctx::CGCtx, op::WhileOp, @nospecialize(parent_result_typ
         isempty(tile_shape(cond_tv)) || throw(IRError(
             "Cannot loop on a per-element condition (a Bool tile of size " *
             "$(Tuple(ColMajorShape(tile_shape(cond_tv)).dims))); a loop in a function lifted over " *
-            "a tile cannot depend on the element's value"))
+            "a tile cannot depend on the element's value. " * UNIFORM_ARGUMENT_HINT))
 
         # Emit conditional break: if (cond) { yield } else { break }
         # This keeps nested loops in "after" at LoopOp body level

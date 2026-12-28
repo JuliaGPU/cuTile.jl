@@ -1126,6 +1126,8 @@ end
     nested(v, n) = (s = Int32(0); for i in Int32(1):Int32(2); u = s; for j in Int32(1):n; u += v; end; s = u + Int32(1); end; s)
     # `b` is a 0-d tile; `s + b` takes the shape of `s` once `s` has one.
     with_0d(v, b) = (s = Int32(0); for i in Int32(1):Int32(3); s = (s + b) + v; end; s)
+    # The loop follows a per-element throw, which becomes an assertion (#403).
+    guarded(v, n) = (v == 0 && throw(DivideError()); s = v; for i in Int32(1):n; s += Int32(100) ÷ v; end; s)
 
     function loop_kernel(out::ct.TileArray{Int32,2}, x::ct.TileArray{Int32,1})
         pid = ct.bid(1)
@@ -1139,12 +1141,14 @@ end
         ct.store(out, (pid, 6), reshape(map(v -> reset(v, pid), t), (16, 1)))
         ct.store(out, (pid, 7), reshape(map(v -> nested(v, pid), t), (16, 1)))
         ct.store(out, (pid, 8), reshape(map(v -> with_0d(v, b), t), (16, 1)))
+        ct.store(out, (pid, 9), reshape(map(v -> guarded(v, pid), t), (16, 1)))
+        ct.store(out, (pid, 10), reshape(guarded.(t, Ref(pid)), (16, 1)))
         return
     end
 
     n = 64
     x = Int32.(1:n)
-    out = CUDA.zeros(Int32, n, 8)
+    out = CUDA.zeros(Int32, n, 10)
     @cuda backend=cuTile blocks=cld(n, 16) loop_kernel(out, CuArray(x))
 
     pids = Int32.(cld.(1:n, 16))
@@ -1158,6 +1162,8 @@ end
     @test O[:, 6] == reset.(x, pids)
     @test O[:, 7] == nested.(x, pids)
     @test O[:, 8] == with_0d.(x, firsts)
+    @test O[:, 9] == guarded.(x, pids)
+    @test O[:, 10] == guarded.(x, pids)
 end
 
 @testset "scalar functions with branches on a uniform condition" begin
