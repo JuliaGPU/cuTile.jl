@@ -43,6 +43,11 @@ releases](https://github.com/JuliaGPU/cuTile.jl/releases).
 - CUDA.jl's `blockIdx()` and `gridDim()` work in kernels, as equivalents of
   `ct.bid` and `ct.num_blocks`
   ([#435](https://github.com/JuliaGPU/cuTile.jl/issues/435)).
+- `reduce` and `mapreduce` of a tile no longer need `init` when the operator is
+  `+`, `*`, `max`, `min`, `&`, `|` or `xor`, and `sum`, `prod`, `maximum`,
+  `minimum`, `any`, `all` and `count` take a function to apply to each element,
+  as in `sum(abs2, tile; dims=1)`
+  ([#401](https://github.com/JuliaGPU/cuTile.jl/issues/401)).
 
 *Minor changes*:
 
