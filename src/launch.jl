@@ -48,6 +48,28 @@ Adapt.adapt_structure(to::KernelAdaptor, arr::PermutedDimsArray) =
     kernel_tilearray(arr, parent(arr), to.managed)
 Adapt.adapt_structure(to::KernelAdaptor, arr::SubArray) = kernel_tilearray(arr, arr, to.managed)
 
+# Adapt's default calls `reshape` on the converted parent, but `TileArray`'s is
+# meant for kernels and assumes a dense layout. Parents that don't convert to a
+# `TileArray`, like ranges, are still reshaped.
+Adapt.adapt_structure(to::KernelAdaptor, arr::Base.ReshapedArray) =
+    reshape_converted(adapt(to, parent(arr)), size(arr))
+reshape_converted(converted, dims) = reshape(converted, dims)
+function reshape_converted(converted::TileArray{T, N, I}, dims) where {T, N, I}
+    layout = StridedLayout{T, N}(converted.sizes, converted.strides)
+    # Keep a parent's choice for `Int64`; the new strides may need it regardless.
+    tilearray(reshape(layout, dims), converted.ptr, I === Int64 ? Int64 : nothing)
+end
+
+# The layout of a `TileArray`, for Base to compute the strides of a reshape, which
+# throws if there are none. Not that of the host array: a conversion rule can
+# lay out its `TileArray` differently.
+struct StridedLayout{T, N} <: AbstractArray{T, N}
+    sizes::Dims{N}
+    strides::Dims{N}
+end
+Base.size(layout::StridedLayout) = layout.sizes
+Base.strides(layout::StridedLayout) = layout.strides
+
 # `arr`, whose memory starts at that of `base`.
 kernel_tilearray(arr, base, ::Nothing) = tilearray(arr, device_pointer(base), nothing)
 kernel_tilearray(arr, base, managed::Vector{Managed}) =

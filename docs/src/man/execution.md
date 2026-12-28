@@ -128,7 +128,9 @@ index type, which then overflows.
 
 Strides must be non-negative. Converting an array with a negative stride, such
 as the reversed view `view(x, n:-1:1)`, throws an `ArgumentError`; copy it into
-a new array first.
+a new array first. The same goes for a reshaped view whose elements are not
+evenly spaced along each dimension, such as `vec(view(A, 1:8, :))` of a 16×16
+matrix.
 
 
 ## Compile-time arguments

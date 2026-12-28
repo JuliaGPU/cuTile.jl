@@ -219,6 +219,21 @@ end
     end
 end
 
+@testset "reshapes use the layout of the converted parent" begin
+    # A rule can lay out its `TileArray` differently from the host array.
+    struct Packed{T, A<:AbstractVector{T}} <: AbstractVector{T}
+        host::A
+        device::CuVector{T}
+    end
+    Base.size(p::Packed) = size(p.host)
+    Base.strides(p::Packed) = strides(p.host)
+    ct.Adapt.adapt_structure(::ct.KernelAdaptor, p::Packed) =
+        ct.TileArray(p.device; index=Int64)
+    host = view(Float32.(1:32), 1:2:32)
+    converted = ct.cuTileconvert(reshape(Packed(host, CuArray(host)), 4, 4))
+    @test converted.strides === (Int64(1), Int64(4))
+end
+
 @testset "`@cuda` records the memory of converted arrays" begin
     function copy_tiles(dst, src)
         i = ct.bid(1)
@@ -228,6 +243,10 @@ end
     src = CUDA.rand(Float32, 1025)
     dst = CUDA.zeros(Float32, 1024)
     call = CUDA.CUDACore.KernelCall(copy_tiles, dst, view(src, 2:1025);
+                                    backend=ct.TileBackend())
+    @test call.managed == [dst.data[], src.data[]]
+    @test call.arguments[2].ptr == reinterpret(Ptr{Float32}, pointer(src, 2))
+    call = CUDA.CUDACore.KernelCall(copy_tiles, dst, reshape(view(src, 2:2:1025), 256, 2);
                                     backend=ct.TileBackend())
     @test call.managed == [dst.data[], src.data[]]
     @test call.arguments[2].ptr == reinterpret(Ptr{Float32}, pointer(src, 2))
