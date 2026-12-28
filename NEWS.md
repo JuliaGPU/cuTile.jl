@@ -71,6 +71,8 @@ releases](https://github.com/JuliaGPU/cuTile.jl/releases).
   arguments had to be converted with `cuTileconvert`. The kernel also keeps
   arrays that its function captures alive, and a call is ordered with other
   uses of them ([#398](https://github.com/JuliaGPU/cuTile.jl/issues/398)).
+- Launching a kernel with a `KernelCall` other than the one it was compiled for uses
+  the arrays that the call's function captures, rather than the kernel's.
 - A scalar broadcast with a tile no longer takes the tile's element type when
   the function keeps its operands independently typed: `<<`, `>>`, `>>>`,
   `copysign`, `flipsign`, and the first operand of `oftype`. `1 .<< counts`

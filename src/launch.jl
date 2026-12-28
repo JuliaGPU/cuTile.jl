@@ -1047,11 +1047,13 @@ function observe_launch(kernel::TileKernel, blocks)
     return true
 end
 
-# Launches with the arguments that `call` converted, rather than converting them again.
+# Launches with the function and arguments that `call` converted, rather than converting
+# them again. The function has to be the call's: the kernel may have been compiled for a
+# call that captures other arrays, whose memory `call` neither records nor keeps alive.
 function CUDACore.kernel_launch(kernel::TileKernel, call::CUDACore.KernelCall{TileBackend};
                                 kwargs...)
     GC.@preserve kernel call begin
-        launch_converted(kernel, kernel.f, call.managed, values(kwargs), call.arguments...)
+        launch_converted(kernel, call.f, call.managed, values(kwargs), call.arguments...)
     end
 end
 

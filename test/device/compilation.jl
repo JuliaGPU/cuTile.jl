@@ -294,6 +294,13 @@ end
     copy_from(src) = dst -> copy_tiles(dst, src)
     call = CUDA.CUDACore.KernelCall(copy_from(src), dst; backend=ct.TileBackend())
     @test call.managed == [src.data[], dst.data[]]
+
+    # a kernel launched with another call uses the arrays which that one captures
+    kernel = CUDA.CUDACore.kernel_compile(call)
+    other = CUDA.rand(Float32, 1025)
+    call = CUDA.CUDACore.KernelCall(copy_from(other), dst; backend=ct.TileBackend())
+    CUDA.CUDACore.kernel_launch(kernel, call; blocks=4)
+    @test Array(dst) == Array(other)[1:1024]
 end
 
 @testset "`@cuda stream=...` orders the launch after other uses of its arrays" begin
