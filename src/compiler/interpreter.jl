@@ -108,6 +108,13 @@ intrinsic_exct(@nospecialize(exct), effects::CC.Effects) =
 # These get NoCallInfo() so they stay as Expr(:call) rather than Expr(:invoke).
 isintrinsic(@nospecialize(f)) = isa(f, Function) && parentmodule(f) === Intrinsics
 
+# Whether a call to an intrinsic throws a `MethodError`, given the return type Julia
+# inferred: the placeholder bodies return `Any`, so a call that matches a method is
+# never inferred as `Union{}`. A call that does throw keeps its inferred result, like
+# that of any other function: the overrides describe valid calls, and would hide the
+# error.
+is_unmatched_intrinsic(@nospecialize(f), @nospecialize(rt)) = isintrinsic(f) && rt === Union{}
+
 
 #=============================================================================
  Subprogram inference
@@ -186,27 +193,30 @@ end
 
 # The task that finishes a known call once its result (and subprogram) is
 # ready. A struct rather than a closure: a closure's type follows the types of
-# what it captures, and the tfunc's return type is a different `Tile` type for
-# every element type and shape, so each new one would compile it again.
+# what it captures, so each intrinsic would compile it again.
 @static if isdefined(CC, :Future)
     struct KnownCallTask
         f::Any
+        argtypes::Vector{Any}
         result::CC.Future{CC.CallMeta}
         subprog::Any
-        rt_override::Any
-        is_intr::Bool
         wrapped::CC.Future{CC.CallMeta}
     end
     function (t::KnownCallTask)(interp′, sv′)
         isready(t.result) || return false
         t.subprog !== nothing && !isready(t.subprog) && return false
         cm = t.result[]
+        if is_unmatched_intrinsic(t.f, cm.rt)
+            t.wrapped[] = cm
+            return true
+        end
         sp = t.subprog !== nothing ? t.subprog[] : nothing
-        rt = t.rt_override !== nothing ? t.rt_override : cm.rt
-        efunc_override = t.is_intr ? efunc(t.f, cm.effects) : nothing
+        rt_override = checked_tfunc(CC.typeinf_lattice(interp′), t.f, t.argtypes[2:end]...)
+        rt = rt_override !== nothing ? rt_override : cm.rt
+        efunc_override = efunc(t.f, cm.effects)
         effects = efunc_override !== nothing ? efunc_override : cm.effects
-        exct = t.is_intr ? intrinsic_exct(cm.exct, effects) : cm.exct
-        info = t.is_intr ? CC.NoCallInfo() : cm.info
+        exct = intrinsic_exct(cm.exct, effects)
+        info = CC.NoCallInfo()
         info = sp !== nothing ? SubprogramCallInfo(info, sp.info) : info
         t.wrapped[] = CC.CallMeta(rt, exct, effects, info, cm.refinements)
         return true
@@ -228,13 +238,11 @@ end
         result = @invoke CC.abstract_call_known(interp::CC.AbstractInterpreter, f::Any,
             arginfo::CC.ArgInfo, si::CC.StmtInfo, vtypes::Union{CC.VarTable,Nothing},
             sv::CC.InferenceState, max_methods::Int)
-        is_intr = isintrinsic(f)
-        𝕃 = CC.typeinf_lattice(interp)
-        rt_override = checked_tfunc(𝕃, f, arginfo.argtypes[2:end]...)
+        isintrinsic(f) || return result
+        isready(result) && is_unmatched_intrinsic(f, result[].rt) && return result
         subprog = _infer_subprogram(interp, f, arginfo, si, vtypes, sv)
-        !is_intr && rt_override === nothing && subprog === nothing && return result
         wrapped = CC.Future{CC.CallMeta}()
-        push!(sv.tasks, KnownCallTask(f, result, subprog, rt_override, is_intr, wrapped))
+        push!(sv.tasks, KnownCallTask(f, arginfo.argtypes, result, subprog, wrapped))
         return wrapped
     end
 elseif isdefined(CC, :Future)   # 1.12–1.13
@@ -244,13 +252,11 @@ elseif isdefined(CC, :Future)   # 1.12–1.13
         result = @invoke CC.abstract_call_known(interp::CC.AbstractInterpreter, f::Any,
             arginfo::CC.ArgInfo, si::CC.StmtInfo,
             sv::CC.InferenceState, max_methods::Int)
-        is_intr = isintrinsic(f)
-        𝕃 = CC.typeinf_lattice(interp)
-        rt_override = checked_tfunc(𝕃, f, arginfo.argtypes[2:end]...)
+        isintrinsic(f) || return result
+        isready(result) && is_unmatched_intrinsic(f, result[].rt) && return result
         subprog = _infer_subprogram(interp, f, arginfo, si, nothing, sv)
-        !is_intr && rt_override === nothing && subprog === nothing && return result
         wrapped = CC.Future{CC.CallMeta}()
-        push!(sv.tasks, KnownCallTask(f, result, subprog, rt_override, is_intr, wrapped))
+        push!(sv.tasks, KnownCallTask(f, arginfo.argtypes, result, subprog, wrapped))
         return wrapped
     end
 else   # 1.11: synchronous, edges auto-tracked via stmt_edges
@@ -260,19 +266,16 @@ else   # 1.11: synchronous, edges auto-tracked via stmt_edges
         result = @invoke CC.abstract_call_known(interp::CC.AbstractInterpreter, f::Any,
             arginfo::CC.ArgInfo, si::CC.StmtInfo,
             sv::CC.AbsIntState, max_methods::Int)
+        isintrinsic(f) || return result
+        is_unmatched_intrinsic(f, result.rt) && return result
         _infer_subprogram(interp, f, arginfo, si, nothing, sv)  # side-effect only
-        is_intr = isintrinsic(f)
         𝕃 = CC.typeinf_lattice(interp)
         rt_override = checked_tfunc(𝕃, f, arginfo.argtypes[2:end]...)
         rt = rt_override !== nothing ? rt_override : result.rt
-        efunc_override = is_intr ? efunc(f, result.effects) : nothing
+        efunc_override = efunc(f, result.effects)
         effects = efunc_override !== nothing ? efunc_override : result.effects
-        exct = is_intr ? intrinsic_exct(result.exct, effects) : result.exct
-        info = is_intr ? CC.NoCallInfo() : result.info
-        if is_intr || rt_override !== nothing
-            return CC.CallMeta(rt, exct, effects, info)
-        end
-        return result
+        exct = intrinsic_exct(result.exct, effects)
+        return CC.CallMeta(rt, exct, effects, CC.NoCallInfo())
     end
 end
 
