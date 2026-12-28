@@ -66,6 +66,11 @@ releases](https://github.com/JuliaGPU/cuTile.jl/releases).
   launch. Before, a launch on a stream other than the task's could read data
   that was still being written, or have its results read before it finished.
   cuTile.jl now requires CUDACore 6.5.
+- A kernel from `@cuda backend=cuTile launch=false` can be called with host
+  arrays, as in `kernel(b, a; blocks=4)`, like a CUDA.jl kernel. Before, its
+  arguments had to be converted with `cuTileconvert`. The kernel also keeps
+  arrays that its function captures alive, and a call is ordered with other
+  uses of them ([#398](https://github.com/JuliaGPU/cuTile.jl/issues/398)).
 - A scalar broadcast with a tile no longer takes the tile's element type when
   the function keeps its operands independently typed: `<<`, `>>`, `>>>`,
   `copysign`, `flipsign`, and the first operand of `oftype`. `1 .<< counts`
