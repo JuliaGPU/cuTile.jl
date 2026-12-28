@@ -522,6 +522,18 @@ end
     end == maximum(a) - minimum(a)
 end
 
+@testset "mapreduce with a function of several tiles" begin
+    a = rand(Float32, 16, 8)
+    @test reduce_columns(t -> mapreduce(*, +, t, t .+ 1; dims=1), a) ≈
+          mapreduce(*, +, a, a .+ 1; dims=1)
+    @test reduce_columns(t -> ct.Tile(mapreduce(*, +, t, t .+ 1)), a) ≈
+          mapreduce(*, +, a, a .+ 1; dims=1)
+    @test reduce_columns(t -> mapreduce(muladd, max, t, t .+ 1, t .- 1; dims=1, init=-Inf32), a) ≈
+          mapreduce(muladd, max, a, a .+ 1, a .- 1; dims=1)
+    # the reduction works on the type returned by the function
+    @test reduce_columns(t -> mapreduce(<, &, t, t .+ 1; dims=1), a, Int32) == ones(Int32, 1, 8)
+end
+
 @testset "dropdims" begin
     # Mean-subtract pattern: reduce row to get mean, dropdims the singleton,
     # then broadcast-subtract from the original tile and store the column norms.

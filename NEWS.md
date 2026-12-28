@@ -50,6 +50,8 @@ releases](https://github.com/JuliaGPU/cuTile.jl/releases).
   ([#401](https://github.com/JuliaGPU/cuTile.jl/issues/401)).
 - `reduce` and `mapreduce` of a tile without `dims` reduce all dimensions and
   return a scalar, as `sum` does. `sum` and `prod` accept `init` without `dims`.
+  `mapreduce` takes a function of several tiles, as in
+  `mapreduce(*, +, tile1, tile2)`.
 
 *Minor changes*:
 

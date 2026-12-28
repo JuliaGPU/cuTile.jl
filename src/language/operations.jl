@@ -1518,6 +1518,7 @@ reduce_init(op, ::Type{T}, ::Nothing) where {T} = T(neutral_element(op, T))
 """
     mapreduce(identity, f, tile::Tile{T,S}; dims=:, [init])
     mapreduce(f, op, tile::Tile{T,S}; dims=:, [init])
+    mapreduce(f, op, tile1, tile2, ...; dims=:, [init])
     mapreduce(identity, f, tile1, tile2, ...; dims=:, init)
 
 Reduce one or more tiles along `dims` using a binary reduction operator.
@@ -1531,19 +1532,24 @@ scalar.
 The single-tile form reduces a single tile along `dims` with identity element
 `init`. It defaults to `GPUArrays.neutral_element` of the operator and the
 element type after mapping, which is known for operators such as `+`, `*`, `max`,
-`min`, `&`, `|` and `xor`. The multi-tile form reduces several same-shaped
-tiles simultaneously: `f` receives two tuples `(accumulators...)` and
-`(elements...)` and must return a tuple of updated accumulators. Each tile
-requires a corresponding entry in the `init` tuple.
+`min`, `&`, `|` and `xor`.
 
 When a non-identity map function is provided, it is applied element-wise via
-`map` before reduction.
+`map` before reduction. With several same-shaped tiles, it takes an element of
+each.
+
+With `identity` as the map function, several same-shaped tiles are instead
+reduced simultaneously: `f` receives two tuples `(accumulators...)` and
+`(elements...)` and must return a tuple of updated accumulators. Each tile
+requires a corresponding entry in the `init` tuple, and has one in the tuple of
+results.
 
 # Examples
 ```julia
 sums = mapreduce(identity, +, tile; dims=2)
 sum_of_squares = mapreduce(x -> x * x, +, tile; dims=2)
 total = mapreduce(identity, +, tile)
+dot_product = mapreduce(*, +, tile1, tile2)
 custom = mapreduce(abs, (x, y) -> x + y, tile; dims=2, init=zero(Float32))
 
 # Simultaneous reduction of two tiles
@@ -1559,6 +1565,11 @@ end
 @inline function Base.mapreduce(f, op, tile::Tile{T,S};
                                 dims=:, init=nothing) where {T<:Number, S}
     reduce(op, map(f, tile); dims, init)
+end
+
+@inline function Base.mapreduce(f, op, tile1::Tile{<:Any,S}, tile2::Tile{<:Any,S},
+                                tiles::Tile{<:Any,S}...; dims=:, init=nothing) where {S}
+    reduce(op, map(f, tile1, tile2, tiles...); dims, init)
 end
 
 @inline function Base.mapreduce(::typeof(identity), f,

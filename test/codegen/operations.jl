@@ -1338,6 +1338,14 @@ spec4d = ct.ArraySpec{4}(16, true)
             return
         end
 
+        # Reducing several tiles simultaneously takes any combiner, so there is no default
+        @test_throws "keyword argument `init` not assigned" code_tiled(
+            Tuple{ct.TileArray{Float32,2,Int32,spec2d}}) do a
+            tile = ct.load(a, ct.bid(1), (4, 16))
+            Base.donotdelete(mapreduce(identity, (x, y) -> x .+ y, tile, tile; dims=2))
+            return
+        end
+
         # `count` returns an Int32, also for a tile of a single element
         @test last(only(ct.code_typed(x -> count(isfinite, ct.Tile(x)), Tuple{Float32}))) === Int32
 
