@@ -29,6 +29,7 @@ function emit_block!(ctx::CGCtx, block::Block; skip_terminator::Bool=false)
             # report every problem. See compiler/codegen/errors.jl.
             ctx.current_ssa_idx = inst.ssa_idx
             ctx.touched_poison = false
+            abort = false
             try
                 if s isa ControlFlowOp
                     emit_control_flow_op!(ctx, s, value_type(inst), inst.ssa_idx)
@@ -44,24 +45,33 @@ function emit_block!(ctx::CGCtx, block::Block; skip_terminator::Bool=false)
                 end
             catch e
                 if !(e isa IRError)
-                    # Anything else escaping emission is a compiler bug, not a
-                    # kernel diagnostic: abort immediately (the context may be
-                    # inconsistent), but point the report at the offending
-                    # kernel statement and ask for an issue.
-                    e isa Union{InternalCompilerError, InterruptException} && rethrow()
-                    throw(InternalCompilerError(source_location(ctx.sci, inst.ssa_idx),
-                                                CapturedException(e, catch_backtrace())))
+                    # Anything else aborts immediately, since the context may be
+                    # inconsistent.
+                    e isa Union{CodegenErrors, InternalCompilerError,
+                                InterruptException} && rethrow()
+                    # Without diagnostics it's a compiler bug: point the report
+                    # at the offending kernel statement and ask for an issue.
+                    isempty(ctx.errors) &&
+                        throw(InternalCompilerError(source_location(ctx.sci, inst.ssa_idx),
+                                                    CapturedException(e, catch_backtrace())))
+                    # Emitters may not expect the IR of an invalid kernel, so
+                    # what the user has to fix are the diagnostics.
+                    abort = true
+                else
+                    ctx.current_ssa_idx = inst.ssa_idx
+                    # Suppress errors derived purely from an already-poisoned input;
+                    # keep only root causes. The static operand check backs up the
+                    # dynamic flag for emitters that throw before reading arguments.
+                    if !(ctx.touched_poison || reads_poison(ctx, s))
+                        record_error!(ctx, e.msg)
+                    end
+                    push!(ctx.poisoned, inst.ssa_idx)
+                    ctx.values[inst.ssa_idx] = poison_value(ctx)
                 end
-                ctx.current_ssa_idx = inst.ssa_idx
-                # Suppress errors derived purely from an already-poisoned input;
-                # keep only root causes. The static operand check backs up the
-                # dynamic flag for emitters that throw before reading arguments.
-                if !(ctx.touched_poison || reads_poison(ctx, s))
-                    record_error!(ctx, e.msg)
-                end
-                push!(ctx.poisoned, inst.ssa_idx)
-                ctx.values[inst.ssa_idx] = poison_value(ctx)
             end
+            # Outside of the `catch`, so that the unexpected exception isn't
+            # shown as the cause of the diagnostics.
+            abort && report_errors!(ctx)
         end
         if !skip_terminator && terminator(block) !== nothing
             emit_terminator!(ctx, terminator(block))
