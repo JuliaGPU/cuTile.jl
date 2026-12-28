@@ -1492,6 +1492,10 @@ function reduction_dims(dims, shape::Tuple, dim::Integer)
     dim in dims ? (dim, rest...) : rest
 end
 
+# The dimension to use when none is given, which only vectors allow
+default_dim(::Tile{<:Any,<:Tuple{Any}}) = 1
+default_dim(::Tile) = throw(UndefKeywordError(:dims))
+
 function reduce_tiles(tiles::Tuple, dim::Integer, f, init::Tuple)
     dim > ndims(first(tiles)) && return tiles
     Intrinsics.reduce(tiles, dim - 1, f, init)
@@ -1782,30 +1786,27 @@ end
 =============================================================================#
 
 """
-    accumulate(f, tile::Tile{T,S}; dims::Integer, init, rev::Bool=false) -> Tile{T, S}
+    accumulate(f, tile::Tile{T,S}; dims::Integer, [init], rev::Bool=false) -> Tile{T, S}
 
-Scan (prefix sum) along the specified dimension using binary function `f`.
-The `dims` axis is 1-indexed.
+Scan (prefix sum) along the specified dimension using binary function `f` with
+identity element `init`. The `dims` axis is 1-indexed, and is optional for
+1-dimensional tiles.
 
-Supported functions: `+`, `*`, `max`, `min`.
+`init` defaults to `GPUArrays.neutral_element` of `f` and the element type, which
+is known for operators such as `+`, `*`, `max`, `min`, `&`, `|` and `xor`. Unlike
+in Base, it cannot be an arbitrary starting value.
 """
-@inline function Base.accumulate(f, tile::Tile{T,S}; dims::Integer,
-                                 init, rev::Bool=false) where {T<:Number, S}
-    Intrinsics.scan((tile,), dims - 1, f, (T(init),), rev)[1]
+@inline function Base.accumulate(f, tile::Tile{T,S};
+                                 dims::Union{Nothing,Integer}=nothing,
+                                 init=nothing, rev::Bool=false) where {T<:Number, S}
+    dim = dims === nothing ? default_dim(tile) : dims
+    Intrinsics.scan((tile,), dim - 1, f, (reduce_init(f, T, init),), rev)[1]
 end
 
-for (f, op, init_expr) in [
-    (:cumsum,  :(+), :(zero(T))),
-    (:cumprod, :(*), :(one(T))),
-]
-    @eval @inline function Base.$f(tile::Tile{T,S}; dims::Integer,
-                                    rev::Bool=false) where {T<:Integer, S}
-        accumulate($op, tile; dims, init=$init_expr, rev)
-    end
-    @eval @inline function Base.$f(tile::Tile{T,S}; dims::Integer,
-                                    rev::Bool=false) where {T<:AbstractFloat, S}
-        accumulate($op, tile; dims, init=$init_expr, rev)
-    end
+for (f, op) in [(:cumsum, :(+)), (:cumprod, :(*))]
+    @eval @inline Base.$f(tile::Tile{<:Union{Integer,AbstractFloat}};
+                          dims::Union{Nothing,Integer}=nothing, rev::Bool=false) =
+        accumulate($op, tile; dims, rev)
 end
 
 #=============================================================================

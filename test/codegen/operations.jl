@@ -95,6 +95,21 @@ spec4d = ct.ArraySpec{4}(16, true)
             end
         end
 
+        # Only vectors have a default dimension
+        for scan in (cumsum, cumprod, t -> accumulate(+, t))
+            @test_throws "keyword argument `dims` not assigned" code_tiled(
+                Tuple{ct.TileArray{Float32,2,Int32,spec2d}}) do a
+                Base.donotdelete(scan(ct.load(a, ct.bid(1), (4, 8))))
+                return
+            end
+        end
+
+        @test_throws "operator `-`" code_tiled(
+            Tuple{ct.TileArray{Float32,1,Int32,spec1d}}) do a
+            Base.donotdelete(accumulate(-, ct.load(a, ct.bid(1), (16,))))
+            return
+        end
+
         # A combiner that returns from inside a branch: the branch yields the
         # returned value, and is flattened into a select.
         @test @filecheck begin

@@ -52,6 +52,9 @@ releases](https://github.com/JuliaGPU/cuTile.jl/releases).
   return a scalar, as `sum` does. `sum` and `prod` accept `init` without `dims`.
   `mapreduce` takes a function of several tiles, as in
   `mapreduce(*, +, tile1, tile2)`.
+- `accumulate` of a tile no longer needs `init` for the operators above, and
+  `accumulate`, `cumsum` and `cumprod` of a 1-dimensional tile no longer need
+  `dims`.
 
 *Minor changes*:
 

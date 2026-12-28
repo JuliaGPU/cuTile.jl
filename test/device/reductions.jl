@@ -659,6 +659,38 @@ end
     @test b_cpu ≈ vec(expected) rtol=1e-2
 end
 
+@testset "scans without dims or init" begin
+    # Scan the columns of `a` on the device
+    function scan_columns(f, a::Matrix{T}) where {T}
+        function kernel(a::ct.TileArray{T,2}, b::ct.TileArray{T,2}) where {T}
+            j = ct.bid(1)
+            tile = ct.load(a, (1, j), (16,))
+            ct.store(b, (1, j), f(tile))
+            return
+        end
+        b = similar(CuArray(a))
+        @cuda backend=cuTile blocks=size(a, 2) kernel(CuArray(a), b)
+        return Array(b)
+    end
+
+    # Negative elements for `max` and positive ones for `min`, so that 0 is not an identity
+    a = rand(Float32, 16, 8) .+ 0.5f0
+    @testset "$op" for (op, x) in ((+, a), (*, a), (max, -a), (min, a))
+        @test scan_columns(t -> accumulate(op, t), x) ≈ accumulate(op, x; dims=1)
+        @test scan_columns(t -> accumulate(op, t; dims=1), x) ≈ accumulate(op, x; dims=1)
+    end
+    x = rand(Int32, 16, 8)
+    @testset "$op" for op in (+, max, min, &, |, xor)
+        @test scan_columns(t -> accumulate(op, t), x) == accumulate(op, x; dims=1)
+    end
+
+    @test scan_columns(t -> accumulate((x, y) -> x + y, t; init=0), a) ≈ cumsum(a; dims=1)
+    @test scan_columns(cumsum, a) ≈ cumsum(a; dims=1)
+    @test scan_columns(cumprod, a) ≈ cumprod(a; dims=1)
+    @test scan_columns(t -> cumsum(t; rev=true), a) ≈
+          reverse(cumsum(reverse(a; dims=1); dims=1); dims=1)
+end
+
 @testset "1D reduce operations" begin
     TILE_SIZE = 32
     N = 1024

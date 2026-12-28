@@ -117,14 +117,16 @@ architecture still (see [Compatibility](../man/compatibility.md#Features-by-arch
 | `count(tile; dims=:)` | Count `true` elements over dimensions |
 | `argmax(tile; dims, propagate_nan)` | 1-based index of maximum along axis |
 | `argmin(tile; dims, propagate_nan)` | 1-based index of minimum along axis |
-| `cumsum(tile; dims, rev)` | Cumulative sum |
-| `cumprod(tile; dims, rev)` | Cumulative product |
+| `cumsum(tile; [dims], rev)` | Cumulative sum |
+| `cumprod(tile; [dims], rev)` | Cumulative product |
 
 `dims` must be a compile-time constant. It may be an integer, an iterable of integers, or `:`;
 order and repetitions do not matter. Following `Base` semantics, reductions retain reduced
 dimensions with size 1, and `dims=:`, the default, returns a scalar. Use `dropdims` with an
-integer or tuple of integers to remove retained dimensions. `argmax`, `argmin`, and scans remain
-single-axis operations.
+integer or tuple of integers to remove retained dimensions.
+
+`argmax`, `argmin`, and scans are single-axis operations. Scans of a 1-dimensional tile can
+omit `dims`.
 
 `sum`, `prod`, `maximum`, `minimum`, `any`, `all` and `count` also take a function to apply to
 each element first, as in `sum(abs2, tile; dims=1)`.
@@ -138,12 +140,12 @@ each element first, as in `sum(abs2, tile; dims=1)`.
 | `f.(tiles...)`, `broadcast(f, tiles...)` | Apply function with shape broadcasting |
 | `reduce(f, tile; dims=:, [init])` | Reduction over dimensions with arbitrary function |
 | `mapreduce(f, op, tiles...; dims=:, [init])` | Map then reduce over dimensions |
-| `accumulate(f, tile; dims, init, rev)` | Scan/prefix-sum with arbitrary function |
+| `accumulate(f, tile; [dims], [init], rev)` | Scan/prefix-sum with arbitrary function |
 
 Any function that works on scalars "just works" when broadcast over tiles, so these cover
 element-wise operations that have no dedicated entry in the tables above.
 
-`init` is the identity element of the reduction. It can be omitted for operators whose
+`init` is the identity element of the reduction or scan. It can be omitted for operators whose
 identity is known, such as `+`, `*`, `max`, `min`, `&`, `|` and `xor`. Pass `init` for any
 other function, or define a method of `GPUArrays.neutral_element` for it.
 
