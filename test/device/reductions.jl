@@ -941,6 +941,19 @@ end
     end
 end
 
+@testset "argmax / argmin of a vector" begin
+    a = randn(Float32, 16, 8)
+    @testset "$f" for f in (argmax, argmin)
+        expected = Int32[f(col) for _ in 1:1, col in eachcol(a)]
+        @test reduce_columns(t -> ct.Tile(f(reshape(t, (16,)))::Int32), a, Int32) == expected
+        @test reduce_columns(t -> ct.Tile(f(reshape(t, (16,)); dims=:)::Int32), a, Int32) == expected
+    end
+
+    a[3, :] .= NaN32
+    @test reduce_columns(t -> ct.Tile(argmax(reshape(t, (16,)); propagate_nan=true)), a, Int32) ==
+          fill(Int32(3), 1, 8)
+end
+
 @testset "NaN reduction semantics" begin
     function nan_reduction_kernel(a::ct.TileArray{Float32,2},
                                   idx_default::ct.TileArray{Int32,2},

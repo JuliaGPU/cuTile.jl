@@ -115,8 +115,8 @@ architecture still (see [Compatibility](../man/compatibility.md#Features-by-arch
 | `any(tile; dims=:)` | Logical OR over dimensions |
 | `all(tile; dims=:)` | Logical AND over dimensions |
 | `count(tile; dims=:)` | Count `true` elements over dimensions |
-| `argmax(tile; dims, propagate_nan)` | 1-based index of maximum along axis |
-| `argmin(tile; dims, propagate_nan)` | 1-based index of minimum along axis |
+| `argmax(tile; [dims], propagate_nan)` | 1-based index of maximum along axis |
+| `argmin(tile; [dims], propagate_nan)` | 1-based index of minimum along axis |
 | `cumsum(tile; [dims], rev)` | Cumulative sum |
 | `cumprod(tile; [dims], rev)` | Cumulative product |
 
@@ -125,8 +125,8 @@ order and repetitions do not matter. Following `Base` semantics, reductions reta
 dimensions with size 1, and `dims=:`, the default, returns a scalar. Use `dropdims` with an
 integer or tuple of integers to remove retained dimensions.
 
-`argmax`, `argmin`, and scans are single-axis operations. Scans of a 1-dimensional tile can
-omit `dims`.
+`argmax`, `argmin`, and scans are single-axis operations. They can omit `dims` for a
+1-dimensional tile; `argmax` and `argmin` then return a scalar index.
 
 `sum`, `prod`, `maximum`, `minimum`, `any`, `all` and `count` also take a function to apply to
 each element first, as in `sum(abs2, tile; dims=1)`.

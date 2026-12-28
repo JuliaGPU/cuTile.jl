@@ -54,7 +54,7 @@ releases](https://github.com/JuliaGPU/cuTile.jl/releases).
   `mapreduce(*, +, tile1, tile2)`.
 - `accumulate` of a tile no longer needs `init` for the operators above, and
   `accumulate`, `cumsum` and `cumprod` of a 1-dimensional tile no longer need
-  `dims`.
+  `dims`. Neither do `argmax` and `argmin`, which then return a scalar index.
 
 *Minor changes*:
 

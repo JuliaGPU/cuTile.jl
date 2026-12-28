@@ -1364,6 +1364,15 @@ spec4d = ct.ArraySpec{4}(16, true)
         # `count` returns an Int32, also for a tile of a single element
         @test last(only(ct.code_typed(x -> count(isfinite, ct.Tile(x)), Tuple{Float32}))) === Int32
 
+        # Only vectors have a scalar index
+        for f in (argmax, argmin)
+            @test_throws "keyword argument `dims` not assigned" code_tiled(
+                Tuple{ct.TileArray{Float32,2,Int32,spec2d}}) do a
+                Base.donotdelete(f(ct.load(a, ct.bid(1), (4, 16))))
+                return
+            end
+        end
+
         # Tile IR rejects side effects in a reduce body.
         @test_throws "an assertion (\"negative\") is not supported in the combiner of a reduction" code_tiled(
             Tuple{ct.TileArray{Float32,2,Int32,spec2d}}) do a

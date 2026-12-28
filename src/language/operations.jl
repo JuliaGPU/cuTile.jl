@@ -1671,8 +1671,10 @@ end
 
 """
     argmax(tile::Tile{T,S}; dims) -> Tile{Int32, reduced_shape}
+    argmax(tile::Tile{T,Tuple{N}}) -> Int32
 
-Return 1-indexed positions of maximum values along `dims`.
+Return 1-indexed positions of maximum values along `dims`. For a 1-dimensional tile,
+`dims` can be omitted to return the position as a scalar.
 Ties are broken by smallest index.
 
 # Example
@@ -1696,7 +1698,12 @@ struct ArgMaxReducer{T, PropagateNan} end
     (ifelse(cond, val_acc, val_elem), ifelse(cond, idx_acc, idx_elem))
 end
 
-@inline function Base.argmax(tile::Tile{T}; dims::Integer, propagate_nan::Bool=false) where {T<:Number}
+@inline function Base.argmax(tile::Tile{T}; dims::Union{Integer,Colon}=:,
+                             propagate_nan::Bool=false) where {T<:Number}
+    if dims isa Colon
+        indices = argmax(tile; dims=default_dim(tile), propagate_nan)
+        return Intrinsics.to_scalar(reshape(indices, ()))
+    end
     n = size(tile, dims)
     indices = reshape(Intrinsics.iota((n,), Int32),
                       ntuple(i -> i == dims ? n : 1, ndims(tile)))
@@ -1709,8 +1716,10 @@ end
 
 """
     argmin(tile::Tile{T,S}; dims) -> Tile{Int32, reduced_shape}
+    argmin(tile::Tile{T,Tuple{N}}) -> Int32
 
-Return 1-indexed positions of minimum values along `dims`.
+Return 1-indexed positions of minimum values along `dims`. For a 1-dimensional tile,
+`dims` can be omitted to return the position as a scalar.
 Ties are broken by smallest index.
 
 # Example
@@ -1734,7 +1743,12 @@ struct ArgMinReducer{T, PropagateNan} end
     (ifelse(cond, val_acc, val_elem), ifelse(cond, idx_acc, idx_elem))
 end
 
-@inline function Base.argmin(tile::Tile{T}; dims::Integer, propagate_nan::Bool=false) where {T<:Number}
+@inline function Base.argmin(tile::Tile{T}; dims::Union{Integer,Colon}=:,
+                             propagate_nan::Bool=false) where {T<:Number}
+    if dims isa Colon
+        indices = argmin(tile; dims=default_dim(tile), propagate_nan)
+        return Intrinsics.to_scalar(reshape(indices, ()))
+    end
     n = size(tile, dims)
     indices = reshape(Intrinsics.iota((n,), Int32),
                       ntuple(i -> i == dims ? n : 1, ndims(tile)))
