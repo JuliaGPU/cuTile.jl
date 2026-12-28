@@ -442,6 +442,22 @@ end
     end
 end
 
+@testset "CUDA.jl indexing functions" begin
+    # every block stores its position and the size of the grid
+    function indexing_kernel(out)
+        idx, dim = blockIdx(), gridDim()
+        tile = Int32[idx.x, idx.y, idx.z, dim.x, dim.y, dim.z, 0, 0]
+        ct.store(out, (1, idx.x, idx.y, idx.z), tile)
+        return
+    end
+
+    grid = (4, 3, 2)
+    out = CUDA.zeros(Int32, 8, grid...)
+    @cuda backend=cuTile blocks=grid indexing_kernel(out)
+    @test Array(out) == [(I[1], I[2], I[3], grid..., 0, 0)[i]
+                         for i in 1:8, I in CartesianIndices(grid)]
+end
+
 @testset "Constant parameters" begin
 
 @testset "1D with Constant tile size" begin

@@ -815,6 +815,26 @@ spec4d = ct.ArraySpec{4}(16, true)
         end
     end
 
+    @testset "CUDA.jl indexing functions" begin
+        @test @filecheck begin
+            @check_label "entry"
+            code_tiled(Tuple{}) do
+                @check "get_tile_block_id"
+                Base.donotdelete(blockIdx().x)
+                @check "get_num_tile_blocks"
+                Base.donotdelete(gridDim().x)
+                return
+            end
+        end
+
+        for f in (threadIdx, blockDim)
+            @test_throws "$f() is not supported in tile kernels" code_tiled(Tuple{}) do
+                f()
+                return
+            end
+        end
+    end
+
     @testset "iota" begin
         @test @filecheck begin
             @check_label "entry"
