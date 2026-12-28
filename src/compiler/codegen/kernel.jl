@@ -467,6 +467,21 @@ function emit_subprogram!(ctx::CGCtx, func, arg_types::Vector,
         ctx.touched_poison = true
         throw(IRError("subprogram failed to compile"))
     end
+    # `arg_types` has an accumulator and an element of the same type per operand.
+    elem_types = arg_types[1:2:end]
+    returns_type(R, T) = boundary_jltype(R) <: boundary_jltype(T)
+    if length(elem_types) == 1
+        expected = only(elem_types)
+        matches = returns_type(rettype, expected)
+    else
+        expected = Tuple{elem_types...}
+        matches = rettype isa DataType && rettype <: NTuple{length(elem_types), Any} &&
+                  all(splat(returns_type), zip(rettype.parameters, elem_types))
+    end
+    matches ||
+        throw(IRError("the combiner of a $op returns $rettype where the " *
+                      "elements are $expected: Tile IR requires these to match, so convert " *
+                      "the elements beforehand, or the result of the combiner"))
 
     # 3. Create sub-context
     sub_ctx = CGCtx(; cb=ctx.cb, sci,

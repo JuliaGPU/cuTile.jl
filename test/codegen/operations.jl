@@ -1401,6 +1401,38 @@ spec4d = ct.ArraySpec{4}(16, true)
             end
         end
 
+        # Tile IR needs the combiner to return the type of the elements.
+        @test_throws "the combiner of a reduction returns Bool where the elements are Float32" code_tiled(
+            Tuple{ct.TileArray{Float32,2,Int32,spec2d}}) do a
+            tile = ct.load(a, ct.bid(1), (4, 16))
+            Base.donotdelete(reduce(<, tile; dims=2, init=0.0f0))
+            return
+        end
+        @test_throws "the combiner of a scan returns Bool where the elements are Float32" code_tiled(
+            Tuple{ct.TileArray{Float32,2,Int32,spec2d}}) do a
+            tile = ct.load(a, ct.bid(1), (4, 16))
+            Base.donotdelete(accumulate(<, tile; dims=2, init=0.0f0))
+            return
+        end
+        @test_throws "returns Tuple{Float32, Int64} where the elements are Tuple{Float32, Bool}" code_tiled(
+            Tuple{ct.TileArray{Float32,2,Int32,spec2d}}) do a
+            tile = ct.load(a, ct.bid(1), (4, 16))
+            Base.donotdelete(mapreduce(identity, (x, y) -> (x[1] + y[1], x[2] + y[2]),
+                                       tile, tile .> 0.0f0; dims=2, init=(0.0f0, false)))
+            return
+        end
+
+        # A 0-D tile stands for a scalar there.
+        @test @filecheck begin
+            @check_label "entry"
+            code_tiled(Tuple{ct.TileArray{Int32,2,Int32,spec2d}}) do a
+                tile = ct.load(a, ct.bid(1), (4, 16))
+                @check "reduce"
+                Base.donotdelete(reduce((x, y) -> ct.Tile(x + y), tile; dims=2, init=0))
+                return
+            end
+        end
+
         # Tile IR rejects side effects in a reduce body.
         @test_throws "an assertion (\"negative\") is not supported in the combiner of a reduction" code_tiled(
             Tuple{ct.TileArray{Float32,2,Int32,spec2d}}) do a

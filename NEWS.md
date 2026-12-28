@@ -21,6 +21,12 @@ releases](https://github.com/JuliaGPU/cuTile.jl/releases).
   memory-bound kernel, but it slowed a compute-bound loop 6–8×; there, prefer
   the unchecked forms where the value is known to fit
   ([#415](https://github.com/JuliaGPU/cuTile.jl/pull/415)).
+- The function that combines elements in `reduce`, `mapreduce` and `accumulate`
+  must return the type of the elements; anything else is now reported when
+  compiling the kernel. `tileiras` already rejected most mismatches, but a
+  function returning `UInt32` for `Int32` elements compiled, with a result typed
+  as `Int32`, and so did one returning a tuple of one element, as in
+  `(x, y) -> (x + y,)`.
 - `rev` of `accumulate`, `cumsum` and `cumprod` in a kernel must be known during
   compilation. Before, a run-time value was ignored and gave a forward scan.
 
