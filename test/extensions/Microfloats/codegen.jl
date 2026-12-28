@@ -363,6 +363,25 @@ end
     end
 end
 
+# tileiras doesn't support FP8 and FP4 reductions or scans
+function reduce_converted(a, b, ::Val{T}) where {T}
+    t = convert(ct.Tile{T}, ct.load(a, 1, (16,)))
+    ct.store(b, 1, convert(ct.Tile{Float32}, maximum(t; dims=1)))
+    return
+end
+function scan_converted(a, b, ::Val{T}) where {T}
+    t = convert(ct.Tile{T}, ct.load(a, 1, (16,)))
+    ct.store(b, 1, convert(ct.Tile{Float32}, accumulate(max, t; dims=1, init=typemin(T))))
+    return
+end
+@testset "reduce and scan of $T" for T in (Float8_E4M3FN, Float8_E5M2, Float8_E8M0FNU,
+                                           Float8_E5M3FNU, Float4_E2M1FN)
+    argtypes = Tuple{ct.TileArray{Float32,1,Int32,spec1d}, ct.TileArray{Float32,1,Int32,spec1d}, Val{T}}
+    kwargs = (sm_arch=v"10.7", bytecode_version=v"13.4")
+    @test_throws "Reason: reduce: element type $T does not support" code_tiled(reduce_converted, argtypes; kwargs...)
+    @test_throws "Reason: scan: element type $T does not support" code_tiled(scan_converted, argtypes; kwargs...)
+end
+
 @testset "scalar literals" begin
     @test @filecheck begin
         @check_label "entry"

@@ -141,6 +141,10 @@ releases](https://github.com/JuliaGPU/cuTile.jl/releases).
   the block's mode, and code before a `break` out of the block without it.
   Jumping into the block with `@goto` is now a syntax error
   ([#384](https://github.com/JuliaGPU/cuTile.jl/issues/384)).
+- Reducing or scanning a tile of FP8 or FP4 elements, as in `maximum(tile)`, is
+  rejected with an error that suggests converting the tile first. It used to
+  fail with an internal compiler error
+  ([#382](https://github.com/JuliaGPU/cuTile.jl/issues/382)).
 
 
 ## v1.2 (December 2026)

@@ -12,6 +12,9 @@ function ct.julia_to_tile_dtype!(table::ct.TypeTable, ::Type{Float8_E5M2})
     return ct.F8E5M2(table)
 end
 
+ct.is_restricted_float(::Type{Float8_E4M3FN}) = true
+ct.is_restricted_float(::Type{Float8_E5M2})   = true
+
 # Non-scaled `mma`/`matmul` (`cuda_tile.mmaf`) accepts f8e4m3fn and f8e5m2
 # operands with an f16 or f32 accumulator (f16 first/preferred), mirroring
 # cuda-tile's mmaf type table and cutile-python's `_mma_supported_dtypes`.
