@@ -654,6 +654,35 @@ end
         @test out == permutedims(A, (2, 1))
     end
 
+    @testset "ReshapedArray" begin
+        function copy_kernel_3d(dst, src, shape)
+            ct.store(dst, (1, 1, 1), ct.load(src, (1, 1, 1), shape))
+            return
+        end
+
+        h = Float32.(reshape(1:256, 16, 16))
+        for f in (
+                x -> reshape(view(vec(x), 1:2:256), 16, 4, 2),
+                x -> reshape(view(vec(x), 4:2:131), 8, 4, 2),
+                x -> reshape(view(x, 3, :), 4, 2, 2),
+                x -> reshape(view(x, 1:8, :), 4, 2, 16),
+                x -> reshape(PermutedDimsArray(view(x, 2:9, 3:10), (2, 1)), 4, 2, 8),
+            )
+            src = f(CuArray(h))
+            @test src isa Base.ReshapedArray
+            dst = CUDA.zeros(Float32, size(src))
+            @cuda backend=cuTile copy_kernel_3d(dst, src, ct.Constant(size(src)))
+            @test Array(dst) == f(h)
+        end
+
+        # not expressible with strides
+        @test_throws ArgumentError ct.cuTileconvert(reshape(view(CuArray(h), 1:8, :), 128))
+
+        # ranges aren't converted, and neither are their reshapes
+        r = reshape(1:16, 4, 4)
+        @test ct.cuTileconvert(r) === r
+    end
+
     @testset "load with order=(2,1)" begin
         function order_load_kernel(
             src::ct.TileArray{Float32, 2}, dst::ct.TileArray{Float32, 2},

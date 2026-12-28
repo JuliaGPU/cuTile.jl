@@ -92,6 +92,11 @@ releases](https://github.com/JuliaGPU/cuTile.jl/releases).
 - A `reduce` or `accumulate` combiner can return early under a short-circuit
   condition, as in `if isnan(elem) || elem <= acc; return acc; end;
   return elem`. It used to return `acc` whatever the condition.
+- A kernel argument that reshapes a non-contiguous array, such as
+  `reshape(view(x, 1:2:256), 16, 8)`, converts with the strides of its elements,
+  or throws an `ArgumentError` if it has none. The kernel used to access other
+  elements of the parent array
+  ([#397](https://github.com/JuliaGPU/cuTile.jl/issues/397)).
 
 
 ## v1.2 (December 2026)
