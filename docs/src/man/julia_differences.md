@@ -22,6 +22,12 @@ requires both arms to be free of side effects such as memory accesses or
 printing. A `throw` in an arm becomes an assertion that no element takes it.
 Loops whose trip count depends on the element's value are not supported.
 
+A scalar argument of a broadcast becomes a tile as well, so in `f.(tile, n)` a
+loop up to `n` is rejected too. Pass the scalar as `f.(tile, Ref(n))`, or
+capture it with `map(x -> f(x, n), tile)`, to keep it a scalar. It then also
+keeps its own type, instead of taking the tile's element type (see
+[Scalars in a broadcast take the tile's element type](@ref)).
+
 
 ## Unchecked conversions are explicit
 

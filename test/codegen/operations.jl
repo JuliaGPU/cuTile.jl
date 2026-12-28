@@ -2923,6 +2923,22 @@ end
             end
         end
 
+        # Broadcasting makes a tile of a scalar argument, and so of the trip
+        # count it determines (#403).
+        guarded_while(x, n) = begin
+            x == Int32(0) && throw(DivideError())
+            s = Int32(0); i = Int32(0)
+            while i < n
+                s += x; i += Int32(1)
+            end
+            s
+        end
+        @test_throws ["Cannot loop over per-element bounds", "pass `Ref(n)`"] code_tiled(
+                Tuple{ct.TileArray{Int32,1,Int32,spec1d}, Int32}) do a, n
+            ct.store(a, 1, guarded_while.(ct.load(a, 1, (16,)), n))
+            return
+        end
+
         # A loop whose trip count depends on the element's value is reported,
         # not passed to tileiras.
         @test_throws "Cannot loop on a per-element condition" code_tiled(
