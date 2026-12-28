@@ -25,8 +25,9 @@ as Tile IR's `mmaf` has none. Where a matrix product needs a directed rounding
 mode, it has to be written with element-wise operations, e.g. as a sum of outer
 products, which forgoes the tensor cores.
 
-Leaving the block early, with a `return` from an inlined function or a `break`
-out of a loop, can apply the wrong mode to the code that follows.
+The block can be left early, with `return`, `break`, `continue` or `@goto`;
+the code that follows has the mode of the enclosing scope again. Jumping into
+the block with `@goto` is an error.
 
 # Examples
 ```julia
@@ -68,10 +69,8 @@ macro fpmode(args...)
     rm_expr = rounding_mode === nothing ? :nothing : esc(rounding_mode)
     ftz_expr = flush_to_zero === nothing ? :nothing : esc(flush_to_zero)
 
-    quote
-        $(Intrinsics.fpmode_begin)($rm_expr, $ftz_expr)
-        local __fpmode_result__ = $(esc(block))
-        $(Intrinsics.fpmode_end)()
-        __fpmode_result__
-    end
+    # A `try`/`finally` without a `finally`, with a scope, like `ScopedValues.@with`:
+    # lowering leaves the scope wherever control leaves the block.
+    Expr(:tryfinally, esc(block), nothing,
+         :($(Intrinsics.fpmode_scope)($rm_expr, $ftz_expr)))
 end

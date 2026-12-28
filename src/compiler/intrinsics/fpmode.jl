@@ -1,28 +1,19 @@
-# Floating-point mode scope intrinsics (@fpmode)
+# Floating-point mode scope intrinsic (@fpmode)
 
-"""
-    Intrinsics.fpmode_begin(rounding_mode, flush_to_zero) -> Nothing
+# Not an `@intrinsic`, as `@fpmode` also has to work outside of a kernel, where
+# entering the current scope changes nothing.
+@eval Intrinsics @noinline fpmode_scope(rounding_mode, flush_to_zero) = Core.current_scope()
 
-Begins an `@fpmode` scope with the given `rounding_mode` and
-`flush_to_zero`. Both must be compile-time constants; `nothing` inherits the
-setting from the enclosing scope.
+@doc """
+    Intrinsics.fpmode_scope(rounding_mode, flush_to_zero)
+
+The scope that `@fpmode` runs its block in. Both settings must be compile-time
+constants; `nothing` inherits the setting from the enclosing scope.
 
 `resolve_fpmodes!` gives the operations in the scope its mode and removes the
-marker before the other passes run, so it never reaches codegen.
-"""
-@intrinsic fpmode_begin(rounding_mode, flush_to_zero)
+scope before structurization, so it never reaches codegen.
+""" Intrinsics.fpmode_scope
 
-"""
-    Intrinsics.fpmode_end() -> Nothing
-
-Ends the innermost `@fpmode` scope. Pairs with [`fpmode_begin`](@ref).
-"""
-@intrinsic fpmode_end()
-
-tfunc(𝕃, ::typeof(Intrinsics.fpmode_begin), @nospecialize args...) = Nothing
-efunc(::typeof(Intrinsics.fpmode_begin), effects::CC.Effects) =
-    CC.Effects(effects; effect_free=CC.ALWAYS_FALSE)
-
-tfunc(𝕃, ::typeof(Intrinsics.fpmode_end)) = Nothing
-efunc(::typeof(Intrinsics.fpmode_end), effects::CC.Effects) =
-    CC.Effects(effects; effect_free=CC.ALWAYS_FALSE)
+# Not a singleton type, or inference would replace the call with its instance.
+tfunc(𝕃, ::typeof(Intrinsics.fpmode_scope), @nospecialize args...) =
+    Union{Nothing, Base.ScopedValues.Scope}

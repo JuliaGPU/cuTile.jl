@@ -207,15 +207,20 @@ emit_julia(job::TileJob, ci::Core.CodeInstance=infer(job)) = emit_julia(job.sour
 emit_julia(cache::CacheView, mi::MethodInstance) = emit_julia(mi, infer(cache, mi))
 
 """
-    emit_structured(ir::IRCode, rettype) -> (StructuredIRCode, rettype, kernel_meta)
+    emit_structured(ir::IRCode, rettype; fpmode=FPMode(), const_argtypes=nothing) -> (StructuredIRCode, rettype, kernel_meta)
 
 Structurize IRCode into StructuredIRCode, after splitting tuple-valued phis,
-which Tile IR control flow cannot carry.
+which Tile IR control flow cannot carry, and resolving `@fpmode` scopes. `fpmode`
+is the mode a subprogram inherits from the operation it is compiled for, and
+`const_argtypes` holds the kernel's constant arguments.
 """
-function emit_structured(ir::CC.IRCode, rettype)
+function emit_structured(ir::CC.IRCode, rettype; fpmode=FPMode(),
+                         const_argtypes::Union{Vector{Any}, Nothing}=nothing)
     process_meta!(ir)
     kernel_meta = extract_meta(ir)
     ir = split_tuple_phis!(ir)
+    # Last, as Julia's passes don't know about the `FPMode` operands it adds.
+    resolve_fpmodes!(ir, fpmode; const_argtypes)
     sci = StructuredIRCode(ir)
     return (sci, rettype, kernel_meta)
 end
@@ -257,7 +262,8 @@ end
 
 function emit_tile(job::TileJob, ci::Core.CodeInstance=infer(job); debuginfo::Bool=true)
     ir, rettype = emit_julia(job, ci)
-    sci, rettype, kernel_meta = emit_structured(ir, rettype)
+    sci, rettype, kernel_meta = emit_structured(ir, rettype;
+                                                const_argtypes=const_argtypes_vector(job))
     return emit_tile(job, sci, rettype, kernel_meta; debuginfo)
 end
 

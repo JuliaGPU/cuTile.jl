@@ -186,7 +186,8 @@ function structurize(ir::CC.IRCode, @nospecialize(rettype), optimize::Bool,
                      @nospecialize(alias_groups::AliasGroups),
                      const_argtypes::Union{Vector{Any}, Nothing},
                      world::Union{UInt, Nothing})
-    sci, _, _ = emit_structured(ir, rettype)
+    # A copy, because the caller may have passed its own `ir`.
+    sci, _, _ = emit_structured(CC.copy(ir), rettype; const_argtypes)
     if optimize
         sci = copy(sci)
         run_passes!(sci; alias_groups, const_argtypes, world)

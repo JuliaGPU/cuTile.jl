@@ -36,10 +36,10 @@ end
     # sign of a zero result, as in `round(-0.5) === -0.0`. The arithmetic does
     # not take the mode of an enclosing `@fpmode`, which may not apply to `T`
     # or to these operations.
-    Intrinsics.fpmode_begin(Rounding.NearestEven, false)
-    half = lo * T(0.5)
-    below, above = x - lo, hi - x
-    Intrinsics.fpmode_end()
+    @fpmode rounding_mode=Rounding.NearestEven flush_to_zero=false begin
+        half = lo * T(0.5)
+        below, above = x - lo, hi - x
+    end
     even = ifelse(Intrinsics.floor(half) == half, lo, hi)
     ifelse(below < above, lo, ifelse(above < below, hi, even))
 end
@@ -72,10 +72,9 @@ end
 # range check and slow-path call IEEE division makes for every element. For a
 # divisor in a narrow range whose quotient only corrects a larger term.
 function approx_div(a::Float32, b::Float32)
-    Intrinsics.fpmode_begin(Rounding.Approx, nothing)
-    q = a / b
-    Intrinsics.fpmode_end()
-    q
+    @fpmode rounding_mode=Rounding.Approx begin
+        a / b
+    end
 end
 
 # Base's `log1p` and `expm1` look up tables with a per-element index. Float32

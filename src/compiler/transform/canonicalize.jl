@@ -45,17 +45,17 @@ const INTRINSIC_RULES = RewriteRule[
     @rewrite Core.Intrinsics.not_int(~x::Union{UInt32, Tile{UInt32}}) => Intrinsics.xori(~x, $(~UInt32(0)))
     @rewrite Core.Intrinsics.not_int(~x::Union{UInt64, Tile{UInt64}}) => Intrinsics.xori(~x, $(~UInt64(0)))
 
-    # Float arithmetic
-    @rewrite Core.Intrinsics.add_float(~x, ~y) => Intrinsics.addf(~x, ~y)
-    @rewrite Core.Intrinsics.sub_float(~x, ~y) => Intrinsics.subf(~x, ~y)
-    @rewrite Core.Intrinsics.mul_float(~x, ~y) => Intrinsics.mulf(~x, ~y)
-    @rewrite Core.Intrinsics.div_float(~x, ~y) => Intrinsics.divf(~x, ~y)
+    # Float arithmetic. `~m` is the `FPMode` operand from `resolve_fpmodes!`.
+    @rewrite Core.Intrinsics.add_float(~x, ~y, ~m) => Intrinsics.addf(~x, ~y, ~m)
+    @rewrite Core.Intrinsics.sub_float(~x, ~y, ~m) => Intrinsics.subf(~x, ~y, ~m)
+    @rewrite Core.Intrinsics.mul_float(~x, ~y, ~m) => Intrinsics.mulf(~x, ~y, ~m)
+    @rewrite Core.Intrinsics.div_float(~x, ~y, ~m) => Intrinsics.divf(~x, ~y, ~m)
     @rewrite Core.Intrinsics.neg_float(~x)     => Intrinsics.negf(~x)
     # `muladd` may be computed fused (rounded once) or as a multiply and an add;
     # Tile IR has a native `fma`, so always fuse.
-    @rewrite Core.Intrinsics.muladd_float(~x, ~y, ~z) => Intrinsics.fma(~x, ~y, ~z)
+    @rewrite Core.Intrinsics.muladd_float(~x, ~y, ~z, ~m) => Intrinsics.fma(~x, ~y, ~z, ~m)
     # Base's `asin` and `acos` call `sqrt_llvm` directly.
-    @rewrite Core.Intrinsics.sqrt_llvm(~x) => Intrinsics.sqrt(~x)
+    @rewrite Core.Intrinsics.sqrt_llvm(~x, ~m) => Intrinsics.sqrt(~x, ~m)
 
     # Float comparison
     @rewrite Core.Intrinsics.lt_float(~x, ~y) =>
