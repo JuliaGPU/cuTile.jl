@@ -40,6 +40,9 @@ releases](https://github.com/JuliaGPU/cuTile.jl/releases).
   variable or `ct.bid(1)`. `ct.insert`, `tile[i]` and `Base.setindex(tile, x, i)`
   accept indices other than `Int64`. A run-time index is not bounds-checked
   ([#432](https://github.com/JuliaGPU/cuTile.jl/issues/432)).
+- CUDA.jl's `blockIdx()` and `gridDim()` work in kernels, as equivalents of
+  `ct.bid` and `ct.num_blocks`
+  ([#435](https://github.com/JuliaGPU/cuTile.jl/issues/435)).
 
 *Minor changes*:
 

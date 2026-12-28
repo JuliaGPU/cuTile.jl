@@ -381,6 +381,18 @@ Get the grid size along the given axis (1=x, 2=y, 3=z).
 """
 @inline num_blocks(axis::Integer) = Intrinsics.get_num_tile_blocks(axis - One())
 
+# Kernels launched with `@cuda` can also use CUDA.jl's names for the block index and grid
+# size. These are not `@consistent_overlay`: the host methods always throw, so concrete
+# evaluation would infer `Union{}`.
+Base.Experimental.@overlay cuTileMethodTable @inline CUDACore.blockIdx() =
+    (x=bid(1), y=bid(2), z=bid(3))
+Base.Experimental.@overlay cuTileMethodTable @inline CUDACore.gridDim() =
+    (x=num_blocks(1), y=num_blocks(2), z=num_blocks(3))
+Base.Experimental.@overlay cuTileMethodTable CUDACore.threadIdx() =
+    throw(ArgumentError("threadIdx() is not supported in tile kernels: a block computes on whole tiles"))
+Base.Experimental.@overlay cuTileMethodTable CUDACore.blockDim() =
+    throw(ArgumentError("blockDim() is not supported in tile kernels: a block computes on whole tiles"))
+
 """
     num_tiles(arr::TileArray, axis::Integer, shape::NTuple{M, Int}) -> Int32
 

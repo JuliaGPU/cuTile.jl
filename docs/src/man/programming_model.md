@@ -63,6 +63,10 @@ and returns `1` for the first block. `ct.num_tiles(arr, axis, shape)` is
 equivalent to `cld(size(arr, axis), shape[axis])`, and is the usual way to size
 a loop over the tiles an array decomposes into.
 
+CUDA.jl's `blockIdx()` and `gridDim()` work too: `blockIdx().x` is the same as
+`ct.bid(1)`, and `gridDim().x` the same as `ct.num_blocks(1)`. There is no
+equivalent of `threadIdx()` and `blockDim()`, and using them is an error.
+
 
 ## Tile shapes
 
