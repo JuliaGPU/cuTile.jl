@@ -88,6 +88,7 @@ include("compiler/codegen/expressions.jl")
 include("compiler/codegen/values.jl")
 
 # Language implementation
+include("language/fpmode.jl")
 include("language/broadcast.jl")
 include("language/overlays.jl")
 include("language/arithmetic.jl")
