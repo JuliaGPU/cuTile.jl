@@ -1516,14 +1516,27 @@ function reduce_tile(tile::Tile, dim::Integer, f, init)
 end
 reduce_tile(tile::Tile, dims, f, init) = reduce_tiles((tile,), dims, f, (init,))[1]
 
+# The type to reduce or scan elements of type `T` in. Tile IR uses one type for the
+# elements, the accumulator and the result, so when `op` widens integers, as `+` does
+# for `Bool`, the elements are converted beforehand. That requires `op` to also
+# return this type for the converted elements. In other cases, `T` is kept, and
+# `emit_subprogram!` reports an `op` that returns another type.
+reduction_eltype(op, ::Type{T}) where {T} = T
+function reduction_eltype(op, ::Type{T}) where {T<:Union{Bool,ScalarInt}}
+    R = Base.promote_op(op, T, T)
+    R === T && return T
+    isconcretetype(R) && R <: Union{Bool,ScalarInt} || return T
+    widens = typemin(R) <= typemin(T) && typemax(T) <= typemax(R)
+    widens && Base.promote_op(op, R, R) === R ? R : T
+end
+
 reduce_init(op, ::Type{T}, init) where {T} = T(init)
 reduce_init(op, ::Type{T}, ::Nothing) where {T} = T(neutral_element(op, T))
 
 """
-    mapreduce(identity, f, tile::Tile{T,S}; dims=:, [init])
     mapreduce(f, op, tile::Tile{T,S}; dims=:, [init])
     mapreduce(f, op, tile1, tile2, ...; dims=:, [init])
-    mapreduce(identity, f, tile1, tile2, ...; dims=:, init)
+    mapreduce(identity, op, tile1, tile2, ...; dims=:, init)
 
 Reduce one or more tiles along `dims` using a binary reduction operator.
 
@@ -1535,18 +1548,24 @@ scalar.
 
 The single-tile form reduces a single tile along `dims` with identity element
 `init`. It defaults to `GPUArrays.neutral_element` of the operator and the
-element type after mapping, which is known for operators such as `+`, `*`, `max`,
-`min`, `&`, `|` and `xor`.
+element type after mapping and any widening (see below), which is known for
+operators such as `+`, `*`, `max`, `min`, `&`, `|` and `xor`.
 
-When a non-identity map function is provided, it is applied element-wise via
-`map` before reduction. With several same-shaped tiles, it takes an element of
-each.
+When a map function `f` other than `identity` is provided, it is applied
+element-wise via `map` before reduction. With several same-shaped tiles, it takes
+an element of each.
 
 With `identity` as the map function, several same-shaped tiles are instead
-reduced simultaneously: `f` receives two tuples `(accumulators...)` and
+reduced simultaneously: `op` receives two tuples `(accumulators...)` and
 `(elements...)` and must return a tuple of updated accumulators. Each tile
 requires a corresponding entry in the `init` tuple, and has one in the tuple of
 results.
+
+`op` must return the type of the (mapped) elements. Except when reducing several
+tiles simultaneously, it can also return a wider integer type for integer
+elements: one of at most 64 bits that can hold every value of the elements' type.
+The elements are first converted to that type, for which `op` must return the same
+type. Reducing a `Bool` tile with `+` thus counts the true elements as an `Int`.
 
 # Examples
 ```julia
@@ -1563,7 +1582,9 @@ vals, idxs = mapreduce(identity, reducer, vals_tile, idx_tile;
 """
 @inline function Base.mapreduce(::typeof(identity), f, tile::Tile{T,S};
                                 dims=:, init=nothing) where {T<:Number, S}
-    reduce_tile(tile, reduction_dims(dims, size(tile)), f, reduce_init(f, T, init))
+    R = reduction_eltype(f, T)
+    reduce_tile(convert(Tile{R}, tile), reduction_dims(dims, size(tile)), f,
+                reduce_init(f, R, init))
 end
 
 @inline function Base.mapreduce(f, op, tile::Tile{T,S};
@@ -1800,23 +1821,29 @@ end
 =============================================================================#
 
 """
-    accumulate(f, tile::Tile{T,S}; dims::Integer, [init], rev::Bool=false) -> Tile{T, S}
+    accumulate(f, tile::Tile{T,S}; dims::Integer, [init], rev::Bool=false) -> Tile
 
 Scan (prefix sum) along the specified dimension using binary function `f` with
 identity element `init`. The `dims` axis is 1-indexed, and is optional for
 1-dimensional tiles. As with reductions, a dimension above `ndims(tile)` is a
 no-op. `dims`, `init` and `rev` must be compile-time constants.
 
-`init` defaults to `GPUArrays.neutral_element` of `f` and the element type, which
-is known for operators such as `+`, `*`, `max`, `min`, `&`, `|` and `xor`. Unlike
-in Base, it cannot be an arbitrary starting value.
+`f` can be any associative function. `init` defaults to `GPUArrays.neutral_element`
+of `f` and the element type of the result, which is known for operators such as
+`+`, `*`, `max`, `min`, `&`, `|` and `xor`. Unlike in Base, it cannot be an
+arbitrary starting value.
+
+The result has the shape and element type of `tile`, unless `f` widens integers:
+as in [`mapreduce`](@ref), `+` over a `Bool` tile returns an `Int` tile.
 """
 @inline function Base.accumulate(f, tile::Tile{T,S};
                                  dims::Union{Nothing,Integer}=nothing,
                                  init=nothing, rev::Bool=false) where {T<:Number, S}
+    R = reduction_eltype(f, T)
+    widened = convert(Tile{R}, tile)
     dim = dims === nothing ? default_dim(tile) : Int(dims)
-    dim > ndims(tile) && return tile
-    Intrinsics.scan((tile,), dim - 1, f, (reduce_init(f, T, init),), rev)[1]
+    dim > ndims(tile) && return widened
+    Intrinsics.scan((widened,), dim - 1, f, (reduce_init(f, R, init),), rev)[1]
 end
 
 for (f, op) in [(:cumsum, :(+)), (:cumprod, :(*))]

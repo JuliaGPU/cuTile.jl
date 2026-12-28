@@ -534,6 +534,51 @@ end
     @test reduce_columns(t -> mapreduce(<, &, t, t .+ 1; dims=1), a, Int32) == ones(Int32, 1, 8)
 end
 
+@testset "reductions of Bool tiles" begin
+    a = randn(Float32, 16, 8)
+    a[:, 1] .= 1
+    a[:, 2] .= -1
+    b = a .> 0
+    positive(x) = x > 0
+    @testset "$f" for f in (sum, prod)
+        @test reduce_columns(t -> f(t .> 0.0f0; dims=1), a, Int) == f(b; dims=1)
+        @test reduce_columns(t -> f(positive, t; dims=1), a, Int) == f(b; dims=1)
+        @test reduce_columns(t -> ct.Tile(f(t .> 0.0f0)), a, Int) == f(b; dims=1)
+        @test reduce_columns(t -> ct.Tile(f(t .> 0.0f0; dims=:)), a, Int) == f(b; dims=1)
+    end
+    @test reduce_columns(t -> mapreduce(positive, +, t; dims=1), a, Int) == sum(b; dims=1)
+    @test reduce_columns(t -> reduce(+, t .> 0.0f0; dims=1, init=false), a, Int) == sum(b; dims=1)
+    @test reduce_columns(t -> reduce((x, y) -> x + y, t .> 0.0f0; dims=1, init=0), a, Int) ==
+          sum(b; dims=1)
+
+    # widened elements don't overflow
+    c = fill(Int8(100), 16, 8)
+    @test reduce_columns(t -> reduce(Base.add_sum, t; dims=1), c, Int) == sum(c; dims=1)
+
+    # widening an unsigned type to a signed one keeps values with the top bit set
+    d = reshape(collect(0x80:0xff), 16, 8)
+    add16(x, y) = Int16(x) + Int16(y)
+    @test reduce_columns(t -> reduce(add16, t; dims=1, init=0), d, Int16) == sum(Int16, d; dims=1)
+end
+
+@testset "scans of Bool tiles" begin
+    function scan_kernel(a, sums, products, accumulated)
+        tile = ct.load(a, ct.bid(1), (16,)) .> 0.0f0
+        ct.store(sums, ct.bid(1), cumsum(tile; dims=1))
+        ct.store(products, ct.bid(1), cumprod(tile; dims=1))
+        ct.store(accumulated, ct.bid(1), accumulate(+, tile; dims=1, init=false, rev=true))
+        return
+    end
+
+    a = randn(Float32, 16)
+    a[1:4] .= 1
+    sums, products, accumulated = CUDA.zeros(Int, 16), CUDA.zeros(Bool, 16), CUDA.zeros(Int, 16)
+    @cuda backend=cuTile scan_kernel(CuArray(a), sums, products, accumulated)
+    @test Array(sums) == cumsum(a .> 0)
+    @test Array(products) == cumprod(a .> 0)
+    @test Array(accumulated) == reverse(accumulate(+, reverse(a .> 0)))
+end
+
 @testset "dropdims" begin
     # Mean-subtract pattern: reduce row to get mean, dropdims the singleton,
     # then broadcast-subtract from the original tile and store the column norms.
