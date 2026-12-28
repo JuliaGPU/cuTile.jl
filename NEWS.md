@@ -48,6 +48,8 @@ releases](https://github.com/JuliaGPU/cuTile.jl/releases).
   `minimum`, `any`, `all` and `count` take a function to apply to each element,
   as in `sum(abs2, tile; dims=1)`
   ([#401](https://github.com/JuliaGPU/cuTile.jl/issues/401)).
+- `reduce` and `mapreduce` of a tile without `dims` reduce all dimensions and
+  return a scalar, as `sum` does. `sum` and `prod` accept `init` without `dims`.
 
 *Minor changes*:
 

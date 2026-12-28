@@ -191,7 +191,7 @@ and broadcast to `(M, N)`. Use `reshape` to get the desired alignment, as shown 
 ## Reductions
 
 Python reductions (`ct.sum`, `ct.max`, etc.) drop the reduced dimension by default
-(`keepdims=False`). Julia reductions (`sum`, `maximum`, etc.) always keep it as size 1
+(`keepdims=False`). Julia reductions (`sum`, `maximum`, etc.) over `dims` keep it as size 1
 (matching `Base` semantics). Use `dropdims` to remove singleton dims afterward.
 
 ```python
@@ -206,7 +206,7 @@ result = ct.sum(tile, axis=(0, 1))            # (M, N) → ()
 result = sum(tile; dims=2)                    # (M, N) → (M, 1)
 result = dropdims(sum(tile; dims=2); dims=2)  # (M, N) → (M,)
 result = sum(tile; dims=(1, 2))               # (M, N) → (1, 1)
-result = sum(tile; dims=:)                    # (M, N) → scalar
+result = sum(tile)                            # (M, N) → scalar
 ```
 
 Julia `dims` is a region: its order and repeated entries do not affect the result.

@@ -483,6 +483,45 @@ end
                   maximum(abs, a; dims=1))
 end
 
+@testset "reductions over all dimensions by default" begin
+    # Reduce all of `a` on the device, in a single block
+    function reduce_all(f, a::Matrix{T}, ::Type{R}=T) where {T, R}
+        function kernel(a::ct.TileArray{T,2}, b::ct.TileArray{R,1}) where {T, R}
+            b[1] = f(ct.load(a, (1, 1), (8, 16)))
+            return
+        end
+        b = CUDA.zeros(R, 1)
+        @cuda backend=cuTile kernel(CuArray(a), b)
+        return Array(b)[]
+    end
+
+    a = rand(Float32, 8, 16) .+ 0.5f0
+    @testset "$op" for op in (+, *, max, min)
+        @test reduce_all(t -> reduce(op, t), a) ≈ reduce(op, a)
+        @test reduce_all(t -> mapreduce(abs2, op, t), a) ≈ mapreduce(abs2, op, a)
+        init = ct.neutral_element(op, Float32)
+        @test reduce_all(t -> reduce(op, t; init=ct.neutral_element(op, Float32)), a) ≈
+              reduce(op, a; init)
+    end
+
+    @test reduce_all(t -> sum(t; init=0), a) ≈ sum(a)
+    @test reduce_all(t -> prod(t; init=1), a) ≈ prod(a)
+    @test reduce_all(t -> sum(abs2, t; init=0), a) ≈ sum(abs2, a)
+    @test reduce_all(t -> maximum(t; init=-Inf32), a) == maximum(a)
+    @test reduce_all(t -> count(t .> 1), a, Int32) == count(>(1), a)
+
+    # reducing a 0-dimensional tile returns its element
+    @test reduce_all(t -> reduce(+, ct.Tile(sum(t))), a) ≈ sum(a)
+
+    @test reduce_all(a) do t
+        function minmax(accs, elems)
+            (min(accs[1], elems[1]), max(accs[2], elems[2]))
+        end
+        lo, hi = mapreduce(identity, minmax, t, t; init=(Inf32, -Inf32))
+        hi - lo
+    end == maximum(a) - minimum(a)
+end
+
 @testset "dropdims" begin
     # Mean-subtract pattern: reduce row to get mean, dropdims the singleton,
     # then broadcast-subtract from the original tile and store the column norms.

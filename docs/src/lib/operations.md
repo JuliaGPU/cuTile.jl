@@ -108,13 +108,13 @@ architecture still (see [Compatibility](../man/compatibility.md#Features-by-arch
 
 | Operation | Description |
 |-----------|-------------|
-| `sum(tile; dims)` | Sum over dimensions |
-| `prod(tile; dims)` | Product over dimensions |
-| `maximum(tile; dims, propagate_nan)` | Maximum over dimensions |
-| `minimum(tile; dims, propagate_nan)` | Minimum over dimensions |
-| `any(tile; dims)` | Logical OR over dimensions |
-| `all(tile; dims)` | Logical AND over dimensions |
-| `count(tile; dims)` | Count `true` elements over dimensions |
+| `sum(tile; dims=:)` | Sum over dimensions |
+| `prod(tile; dims=:)` | Product over dimensions |
+| `maximum(tile; dims=:, propagate_nan)` | Maximum over dimensions |
+| `minimum(tile; dims=:, propagate_nan)` | Minimum over dimensions |
+| `any(tile; dims=:)` | Logical OR over dimensions |
+| `all(tile; dims=:)` | Logical AND over dimensions |
+| `count(tile; dims=:)` | Count `true` elements over dimensions |
 | `argmax(tile; dims, propagate_nan)` | 1-based index of maximum along axis |
 | `argmin(tile; dims, propagate_nan)` | 1-based index of minimum along axis |
 | `cumsum(tile; dims, rev)` | Cumulative sum |
@@ -122,8 +122,8 @@ architecture still (see [Compatibility](../man/compatibility.md#Features-by-arch
 
 `dims` must be a compile-time constant. It may be an integer, an iterable of integers, or `:`;
 order and repetitions do not matter. Following `Base` semantics, reductions retain reduced
-dimensions with size 1. `dims=:` instead returns a scalar. Use `dropdims` with an integer or
-tuple of integers to remove retained dimensions. `argmax`, `argmin`, and scans remain
+dimensions with size 1, and `dims=:`, the default, returns a scalar. Use `dropdims` with an
+integer or tuple of integers to remove retained dimensions. `argmax`, `argmin`, and scans remain
 single-axis operations.
 
 `sum`, `prod`, `maximum`, `minimum`, `any`, `all` and `count` also take a function to apply to
@@ -136,8 +136,8 @@ each element first, as in `sum(abs2, tile; dims=1)`.
 |-----------|-------------|
 | `map(f, tiles...)` | Apply function element-wise (same shape) |
 | `f.(tiles...)`, `broadcast(f, tiles...)` | Apply function with shape broadcasting |
-| `reduce(f, tile; dims, [init])` | Reduction over dimensions with arbitrary function |
-| `mapreduce(f, op, tile; dims, [init])` | Map then reduce over dimensions |
+| `reduce(f, tile; dims=:, [init])` | Reduction over dimensions with arbitrary function |
+| `mapreduce(f, op, tile; dims=:, [init])` | Map then reduce over dimensions |
 | `accumulate(f, tile; dims, init, rev)` | Scan/prefix-sum with arbitrary function |
 
 Any function that works on scalars "just works" when broadcast over tiles, so these cover
