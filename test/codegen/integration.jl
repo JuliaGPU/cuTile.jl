@@ -1062,6 +1062,27 @@ signed_or_int32(x::Int32) = x == 77 ? throw(ArgumentError("Int32 method")) : x
                 end
             end
         end
+
+        @testset "non-`const` global function broadcast over a tile" begin
+            # Inference can't tell which function is called, so the types it
+            # converts to are unknown to the analyses that run before codegen.
+            mod = @eval module $(gensym())
+                double(x) = x * Int32(2)
+                increment(x) = x + Int32(1)
+                f = rand() < 2 ? double : increment
+                kernel(a) = ($ct.store(a, 1, f.($ct.load(a, 1, (16,)))); return)
+            end
+            excs = try
+                code_tiled(mod.kernel, Tuple{ct.TileArray{Int32,1,Int32,spec}})
+                []
+            catch
+                [entry.exception for entry in current_exceptions()]
+            end
+            # Only the diagnostics, not an exception that emission hit later.
+            err = only(excs)
+            @test err isa ct.CodegenErrors
+            @test occursin(r"non-`const` global .*\.f is not supported", first(err.errors).msg)
+        end
     end
 
     #=========================================================================

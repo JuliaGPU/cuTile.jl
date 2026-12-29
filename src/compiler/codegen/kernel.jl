@@ -473,6 +473,9 @@ function emit_subprogram!(ctx::CGCtx, func, arg_types::Vector,
                       ctx.token_type,
                       ctx.type_cache, ctx.sm_arch,
                       ctx.cache, ctx.tilelibs)
+    # Diagnostics in the body (e.g. an unsupported op inside a reduce/scan
+    # combiner) belong to the kernel, also when emission aborts midway.
+    sub_ctx.errors = ctx.errors
     sub_ctx.divby_info = sub_divby
     sub_ctx.bounds_info = sub_bounds
 
@@ -535,11 +538,6 @@ function emit_subprogram!(ctx::CGCtx, func, arg_types::Vector,
 
     # 5. Emit body (skip terminator — we yield manually)
     emit_block!(sub_ctx, sci.entry; skip_terminator=true)
-
-    # Subprograms compile in their own context; lift any deferred diagnostics
-    # (e.g. an unsupported op inside a reduce/scan combiner) into the parent so
-    # the top-level `report_errors!` surfaces them with their kernel-side stack.
-    append!(ctx.errors, sub_ctx.errors)
 
     # 6. Extract return value and yield
     ret = terminator(sci.entry)::ReturnNode

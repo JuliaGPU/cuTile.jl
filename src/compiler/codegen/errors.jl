@@ -191,8 +191,9 @@ end
 """
     InternalCompilerError <: Exception
 
-A non-`IRError` exception escaped statement emission: a bug in cuTile.jl
-itself, not a kernel diagnostic. The per-statement boundary in `emit_block!`
+A non-`IRError` exception escaped statement emission while no kernel diagnostic
+was recorded: a bug in cuTile.jl itself. (Recorded diagnostics are reported
+instead, as emitters may not expect the IR of an invalid kernel.) The per-statement boundary in `emit_block!`
 wraps it with the offending statement's kernel-side stack and aborts
 compilation immediately (the codegen context may be inconsistent). The
 original exception and backtrace are retained as a [`CapturedException`](@ref)

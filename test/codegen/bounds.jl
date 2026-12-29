@@ -241,6 +241,10 @@ end
     r = mk_add(Int32)
     @test cuTile.bounds(r, SSAValue(2)) == cuTile.TOP_RANGE
 
+    # Inference may have narrowed the result type to a constant.
+    r = mk_add(Core.Const(Int32(-2)))
+    @test cuTile.bounds(r, SSAValue(2)) == cuTile.TOP_RANGE
+
     # The same sum fits an Int64 destination and is kept exact.
     r = mk_add(Int64)
     @test cuTile.bounds(r, SSAValue(2)) ==

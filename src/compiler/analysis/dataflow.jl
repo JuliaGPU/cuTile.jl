@@ -163,12 +163,18 @@ function constant_operand(block::Block, @nospecialize(op))
     return op
 end
 
+"""
+    bitinteger_eltype(T) -> DataType or nothing
+
+`T` if it is a `Base.BitInteger` type, or the element type of the tile type `T`
+if that is one. Returns `nothing` for anything else. That includes values that aren't types, because
+`constant_operand` returns `nothing` for a type operand that isn't constant.
+"""
 function bitinteger_eltype(@nospecialize(T))
     if T isa GlobalRef
         isdefined(T.mod, T.name) || return nothing
         T = getfield(T.mod, T.name)
     end
-    T = CC.widenconst(T)
     T isa DataType || return nothing
     T <: Tile && (T = eltype(T))
     return T isa DataType && T <: Base.BitInteger ? T : nothing
