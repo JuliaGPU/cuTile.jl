@@ -178,6 +178,48 @@ end
     @test Array(dst) == Float32.(2:n+1)
 end
 
+@testset "calling a kernel converts host arguments" begin
+    function copy_tiles(dst, src)
+        i = ct.bid(1)
+        ct.store(dst, i, ct.load(src, i, (256,)))
+        return
+    end
+    n = 1024
+    src = CuArray(Float32.(1:n+1))
+    dst = CUDA.zeros(Float32, n)
+    kernel = @cuda backend=cuTile launch=false copy_tiles(dst, view(src, 1:n))
+    @test kernel(dst, view(src, 1:n); blocks=n÷256) === nothing
+    @test Array(dst) == Float32.(1:n)
+    # which may need another variant of the kernel
+    kernel(dst, view(src, 2:n+1); blocks=n÷256)
+    @test Array(dst) == Float32.(2:n+1)
+
+    # types are arguments too
+    fill_as(dst, T) = (ct.store(dst, 1, fill(Float32(typemax(T)), (16,))); nothing)
+    kernel = @cuda backend=cuTile launch=false fill_as(dst, Int8)
+    kernel(dst, Int8)
+    @test Array(dst)[1:16] == fill(127f0, 16)
+end
+
+@testset "a kernel keeps the arrays it captures alive" begin
+    copy_from(src) = function (dst)
+        i = ct.bid(1)
+        ct.store(dst, i, ct.load(src, i, (256,)))
+        return
+    end
+    dst = CUDA.zeros(Float32, 256)
+    @noinline function capturing_kernel()
+        src = CUDA.ones(Float32, 256)
+        kernel = @cuda backend=cuTile launch=false copy_from(src)(dst)
+        return kernel, WeakRef(src)
+    end
+    kernel, src = capturing_kernel()
+    GC.gc(true)
+    @test src.value !== nothing
+    kernel(dst)
+    @test Array(dst) == ones(Float32, 256)
+end
+
 @testset "`@cuda` converts arguments with `KernelAdaptor` rules on every launch" begin
     # A rule may change values, not only types: each launch must use the values
     # its own conversion produced, also when it reuses a compiled kernel.
@@ -192,6 +234,10 @@ end
     y = CUDA.zeros(Float32, 16)
     for gain in (0f0, 3f0, 5f0)
         k = @cuda backend=cuTile Filler(y, gain)()
+        @test Array(y) == fill(2gain, 16)
+        # calling the kernel converts the function as `@cuda` did, not once more
+        fill!(y, 0f0)
+        k()
         @test Array(y) == fill(2gain, 16)
     end
 
@@ -216,6 +262,20 @@ end
     for (src, scale) in ((view(x, 1:256), 1f0), (view(x, 2:257), 2f0), (view(x, 1:256), 4f0))
         @cuda backend=cuTile scale_wrapped(y, Wrapped(src, scale))
         @test Array(y) ≈ Array(src) .* (scale + 1f0)
+    end
+
+    # a rule that returns the same type applies once, however the kernel is launched
+    struct Gain
+        value::Float32
+    end
+    ct.Adapt.adapt_structure(::ct.KernelAdaptor, g::Gain) = Gain(2 * g.value)
+    fill_gain(dst, g) = (ct.store(dst, 1, fill(g.value, (16,))); nothing)
+    call = CUDA.CUDACore.KernelCall(fill_gain, y, Gain(3f0); backend=ct.TileBackend())
+    kernel = CUDA.CUDACore.kernel_compile(call)
+    for launch in (() -> kernel(y, Gain(3f0)), () -> CUDA.CUDACore.kernel_launch(kernel, call))
+        fill!(y, 0f0)
+        launch()
+        @test Array(y)[1:16] == fill(6f0, 16)
     end
 end
 
@@ -253,6 +313,13 @@ end
     copy_from(src) = dst -> copy_tiles(dst, src)
     call = CUDA.CUDACore.KernelCall(copy_from(src), dst; backend=ct.TileBackend())
     @test call.managed == [src.data[], dst.data[]]
+
+    # a kernel launched with another call uses the arrays which that one captures
+    kernel = CUDA.CUDACore.kernel_compile(call)
+    other = CUDA.rand(Float32, 1025)
+    call = CUDA.CUDACore.KernelCall(copy_from(other), dst; backend=ct.TileBackend())
+    CUDA.CUDACore.kernel_launch(kernel, call; blocks=4)
+    @test Array(dst) == Array(other)[1:1024]
 end
 
 @testset "`@cuda stream=...` orders the launch after other uses of its arrays" begin
@@ -281,9 +348,21 @@ end
     @cuda spin(UInt64(0))
     @cuda backend=cuTile copy_tiles(b, a)
 
+    copy_from(src) = dst -> copy_tiles(dst, src)
+    function copy_with_kernel(b, a)
+        kernel = @cuda backend=cuTile launch=false copy_tiles(b, a)
+        kernel(b, a; stream=s)
+    end
+    function copy_with_capturing_kernel(b, a)
+        kernel = @cuda backend=cuTile launch=false copy_from(a)(b)
+        kernel(b; stream=s)
+    end
     launches = [(b, a) -> @cuda(backend=cuTile, stream=s, copy_tiles(b, a)),
-                (b, a) -> ct.launch(copy_tiles, 1, b, a; stream=s)]
+                (b, a) -> ct.launch(copy_tiles, 1, b, a; stream=s),
+                copy_with_kernel, copy_with_capturing_kernel]
     for copy! in launches
+        copy!(b, a)
+
         # written on the task's stream, read on `s`
         a = CUDA.zeros(Float32, 256); b = CUDA.zeros(Float32, 256)
         device_synchronize()

@@ -155,8 +155,12 @@ import REPL
             # The launch path's generated functions, whose generators would
             # otherwise be compiled on the first launch.
             precompile(alias_groups, Tuple(tt.parameters))
+            arr = CuArray{T, 1, CUDACore.DeviceMemory}
+            kernel = TileKernel{typeof(vadd_1d), tt, typeof(vadd_1d)}
             precompile(Tuple{typeof(Core.kwcall), NamedTuple{(:blocks,), Tuple{Int}},
-                             TileKernel{typeof(vadd_1d), tt}, tt.parameters...})
+                             kernel, arr, arr, arr, Constant{Int, 1024}})
+            precompile(launch_converted, (kernel, typeof(vadd_1d), Vector{Managed},
+                                          NamedTuple{(:blocks,), Tuple{Int}}, tt.parameters...))
             # The kernel lookup `@cuda` makes. Its miss path depends only on which
             # options are passed, so this compiles it for every kernel launched
             # without any.
@@ -164,14 +168,13 @@ import REPL
                              typeof(cufunction), typeof(vadd_1d), Type{tt}})
             # `@cuda`, whose generated functions' generators are shared by
             # every kernel with as many arguments.
-            arr = CuArray{T, 1, CUDACore.DeviceMemory}
             precompile(Tuple{typeof(Core.kwcall),
                              NamedTuple{(:launch_kwargs,), Tuple{NamedTuple{(:blocks,), Tuple{Int}}}},
                              typeof(CUDACore.kernel_pipeline), TileBackend, typeof(vadd_1d),
                              Val{true}, arr, arr, arr, Constant{Int, 1024}})
             precompile(compile_and_launch, (TileBackend, Vector{Managed}, Val{true},
                                             NamedTuple{(:blocks,), Tuple{Int}}, NamedTuple{(), Tuple{}},
-                                            typeof(vadd_1d), tt.parameters...))
+                                            typeof(vadd_1d), typeof(vadd_1d), tt.parameters...))
         end
 
         # 2D vec_add: multi-dim block IDs and shapes.

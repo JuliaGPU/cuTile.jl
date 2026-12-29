@@ -847,18 +847,24 @@ end
 
  Mirrors the `cufunction(f, tt) -> HostKernel` pattern in CUDACore. Once
  obtained, calling `(::TileKernel)(args...; blocks=…)` skips the MI lookup
- and cache dispatch — only argument flatten + `cudacall` runs.
+ and cache dispatch, unless the arguments need another variant of the kernel.
 =============================================================================#
 
 """
-    TileKernel{F, TT}
+    TileKernel
 
-A compiled cuTile kernel. Returned by [`cuTile.cufunction`](@ref) and the
-target of `(::TileKernel)(args...; blocks, …)` calls. Concrete subtype of
-`CUDACore.AbstractKernel`.
+A compiled cuTile kernel, returned by `@cuda backend=cuTile` and
+[`cuTile.cufunction`](@ref). Launch it with `kernel(args...; blocks, …)`, which
+converts the host arguments like `@cuda` does. A kernel from `@cuda` also keeps any
+arrays that its function captures alive.
+Subtype of `CUDACore.AbstractKernel`.
 """
-struct TileKernel{F, TT} <: AbstractKernel{F, TT}
+struct TileKernel{F, TT, S} <: AbstractKernel{F, TT}
     f::F
+    # The host function that `f` was converted from, which owns the arrays it
+    # captures; `nothing` for a kernel compiled from a converted function. Typed, so
+    # that it takes no space for a function without captures.
+    source::S
     fun::CuFunction
     # The options given to `cufunction`, from which variants for other argument
     # types or overlap patterns are compiled (an omitted `sm_arch` then means the
@@ -914,14 +920,15 @@ kernel_options(; sm_arch::Union{VersionNumber, Nothing}=nothing,
     (; sm_arch, opt_level, num_ctas, occupancy, num_worker_warps, name, alias_groups)
 
 # Inlined, so that a launch compiles no method for this per signature.
-@inline function lookup_kernel(f::F, ::Type{TT}, opts::NamedTuple) where {F, TT<:Tuple}
+@inline function lookup_kernel(f::F, ::Type{TT}, opts::NamedTuple,
+                               source::S=nothing) where {F, TT<:Tuple, S}
     # Kernels are looked up in the latest world rather than the caller's, so that a
     # redefinition shows on the next launch even from code that is already running.
     world = Base.get_world_counter()
     fun, labels = GPUCompiler.cached_lookup(KernelLookup(f, TT, opts, world),
                                             Tuple{CuFunction, Vector{Int}}, F, TT,
                                             (context(), world, opts))
-    return TileKernel{F, TT}(f, fun, opts, labels)
+    return TileKernel{F, TT, S}(f, source, fun, opts, labels)
 end
 
 # What `cufunction` runs when the kernel isn't cached: a callable struct rather
@@ -1062,40 +1069,32 @@ function observe_launch(kernel::TileKernel, blocks)
     return true
 end
 
-# A kernel call acquires its arrays' memory for the launch's stream before calling
-# the kernel, which a dry run, submitting nothing, must not do.
+# Launches with the function and arguments that `call` converted, rather than converting
+# them again. The function has to be the call's: the kernel may have been compiled for a
+# call that captures other arrays, whose memory `call` neither records nor keeps alive.
 function CUDACore.kernel_launch(kernel::TileKernel, call::CUDACore.KernelCall{TileBackend};
                                 kwargs...)
-    is_dry_run() && return kernel(call.arguments...; kwargs...)
-    return @invoke CUDACore.kernel_launch(kernel::AbstractKernel, call::CUDACore.KernelCall;
-                                          kwargs...)
+    GC.@preserve kernel call begin
+        launch_converted(kernel, call.f, call.managed, values(kwargs), call.arguments...)
+    end
 end
 
-# `convert=Val(...)` is the AbstractKernel callable convention from CUDACore;
-# `@cuda` passes `convert=Val(false)` because it converted the arguments
-# already. Arguments are always taken as converted, so direct `kernel(args...)`
-# calls must convert them first.
-@generated function (k::TileKernel{F})(args::Vararg{Any, N}; convert=Val(false),
-                                       kwargs...) where {F, N}
-    leaves = Tuple(array_leaves(args))
-    # The kernel assumes the argument types and the overlap pattern it was
-    # compiled for. Another one (from a `launch=false` kernel or a rebound
-    # call) needs a variant: an array of another type can differ in the layout
-    # facts its `ArraySpec` records, such as alignment.
-    tt = Tuple{args...}
-    select = if tt == k.parameters[2]
-        :(same_labels(k.labels, labels) ? k : variant(k, $tt, labels, $leaves))
-    else
-        :(variant(k, $tt, labels, $leaves))
-    end
+# Converts each argument to a separate value, see `convert_and_launch`.
+@generated function (k::TileKernel)(args::Vararg{Any, N}; kwargs...) where {N}
+    converted = [:(kernel_convert(TileBackend(), args[$i], managed)) for i in 1:N]
     quote
-        labels = overlap_labels(args...)
-        kernel = $select
-        observe_launch(kernel, get(kwargs, :blocks, 1)) && return nothing
-        launch_params(kernel.fun, kernel_params(k.f, args...); kwargs...)
-        return nothing
+        managed = Managed[]
+        GC.@preserve k args begin
+            f = convert_function(k, managed)
+            launch_converted(k, f, managed, values(kwargs), $(converted...))
+        end
     end
 end
+
+# The kernel function of `k`, converted again for a launch to acquire the memory of
+# the arrays it captures.
+convert_function(k::TileKernel, managed) = kernel_convert(TileBackend(), k.source, managed)
+convert_function(k::TileKernel{<:Any, <:Any, Nothing}, managed) = k.f
 
 # The kernel parameters that the kernel function `f` and the arguments `args`
 # flatten to, as a tuple. Its type only depends on the arrays' element types,
@@ -1308,32 +1307,60 @@ end
     return true
 end
 
-# The kernel `k` compiled for launch arguments of types `tt` whose arrays, at
-# `leaves`, carry overlap `labels`. Compilation is cached, so this costs a cache
-# lookup.
-@noinline variant(k::TileKernel, @nospecialize(tt), labels::Tuple{Vararg{Int}},
+# The kernel `k` compiled for the converted function `f` and launch arguments of types
+# `tt` whose arrays, at `leaves`, carry overlap `labels`. Compilation is cached, so
+# this costs a cache lookup.
+@noinline variant(k::TileKernel, f, @nospecialize(tt), labels::Tuple{Vararg{Int}},
                   leaves)::TileKernel =
-    cufunction(k.f, tt; k.opts..., alias_groups=labels_to_groups(labels, leaves))
+    cufunction(f, tt; k.opts..., alias_groups=labels_to_groups(labels, leaves))
+
+# Launch `k` with the converted kernel function `f` and arguments `args`, whose arrays'
+# memory is recorded in `managed` for the launch to acquire on its stream. Defined
+# after `array_leaves`, which its generator calls.
+@generated function launch_converted(k::TileKernel{F, TT}, f, managed, launch_kwargs,
+                                     args::Vararg{Any, N}) where {F, TT, N}
+    leaves = Tuple(array_leaves(args))
+    # The kernel assumes the types and the overlap pattern it was compiled for.
+    # Another one (from a `launch=false` kernel or a rebound call) needs a variant:
+    # an array of another type can differ in the layout facts its `ArraySpec`
+    # records, such as alignment.
+    tt = Tuple{args...}
+    select = if tt == TT && f == F
+        :(same_labels(k.labels, labels) ? k : variant(k, f, $tt, labels, $leaves))
+    else
+        :(variant(k, f, $tt, labels, $leaves))
+    end
+    quote
+        labels = overlap_labels(args...)
+        kernel = $select
+        observe_launch(kernel, get(launch_kwargs, :blocks, 1)) && return nothing
+        CUDACore.managed_kernel_launch(TileBackend(), ParamsKernel(kernel.fun),
+                                       kernel_params(f, args...), managed; launch_kwargs...)
+        return nothing
+    end
+end
 
 # A kernel call compiles from the converted arguments' types, so compile for
 # their overlap pattern here rather than for disjoint arrays and then a variant.
 CUDACore.kernel_compile(call::CUDACore.KernelCall{TileBackend}; kwargs...) =
-    compile_converted(values(kwargs), call.f, call.arguments...)
+    compile_converted(values(kwargs), call.source.f, call.f, call.arguments...)
 
-# The kernel for the converted function `f` and arguments `args`, compiled with
-# options `opts`.
-function compile_converted(opts::NamedTuple, f::F, args::Vararg{Any, N}) where {F, N}
+# The kernel for the function `f`, converted from `source`, and the converted
+# arguments `args`, compiled with options `opts`.
+function compile_converted(opts::NamedTuple, source::S, f::F,
+                           args::Vararg{Any, N}) where {S, F, N}
     tt = argument_types(args...)
     labels = overlap_labels(args...)
     # The type of a grouping differs with the grouping, so only the common case,
     # disjoint arrays, keeps the lookup's type known here.
-    all(iszero, labels) && return lookup_kernel(f, tt, kernel_options(; opts..., alias_groups=()))
-    return overlapping_kernel(f, tt, labels, opts)::TileKernel{F, tt}
+    all(iszero, labels) && return lookup_kernel(f, tt, kernel_options(; opts..., alias_groups=()),
+                                              source)
+    return overlapping_kernel(f, tt, labels, opts, source)::TileKernel{F, tt, S}
 end
 
-@noinline function overlapping_kernel(f, @nospecialize(tt), labels, opts)
+@noinline function overlapping_kernel(f, @nospecialize(tt), labels, opts, source)
     groups = labels_to_groups(labels, array_leaves(tt.parameters))
-    return cufunction(f, tt; opts..., alias_groups=groups)
+    return lookup_kernel(f, tt, kernel_options(; opts..., alias_groups=groups), source)
 end
 
 @generated argument_types(args::Vararg{Any, N}) where {N} =
@@ -1371,14 +1398,14 @@ end
     quote
         kernel_f = kernel_convert(backend, f, managed)
         compile_and_launch(backend, managed, launch, launch_kwargs, compiler_kwargs,
-                           kernel_f, $(converted...))
+                           f, kernel_f, $(converted...))
     end
 end
 
 @noinline function compile_and_launch(backend, managed, ::Val{launch}, launch_kwargs,
-                                      compiler_kwargs, f::F,
-                                      args::Vararg{Any, N}) where {launch, F, N}
-    kernel = compile_converted(compiler_kwargs, f, args...)
+                                      compiler_kwargs, source::S, f::F,
+                                      args::Vararg{Any, N}) where {launch, S, F, N}
+    kernel = compile_converted(compiler_kwargs, source, f, args...)
     if launch && !observe_launch(kernel, get(launch_kwargs, :blocks, 1))
         # Acquires the arrays' memory on the launch's stream. Launches the
         # parameters, whose types don't depend on the arrays' layouts, so that

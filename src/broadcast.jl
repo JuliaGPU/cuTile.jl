@@ -160,7 +160,8 @@ end
     any(copies) && return copies
     tiled_bc = extrude(retype(bc), leaves, Val(keeps), KernelAdaptor(managed))
     compile_and_launch(TileBackend(), managed, Val(true), (; blocks=grid), (;),
-                       broadcast_kernel, dest, tiled_bc, Constant(ts), Constant(overflow))
+                       broadcast_kernel, broadcast_kernel, dest, tiled_bc, Constant(ts),
+                       Constant(overflow))
     return nothing
 end
 
