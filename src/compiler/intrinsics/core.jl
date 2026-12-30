@@ -857,6 +857,8 @@ function emit_reduce!(ctx::CGCtx, args)
     func = @something get_constant(ctx, args[3]) throw(IRError("reduce() combiner function must be a compile-time constant"))
 
     identity_vals = resolve_constant_tuple(ctx, args[4], "reduce identities")
+    length(identity_vals) == N ||
+        throw(IRError("reduce() needs an identity for each of the $N tiles; got $(length(identity_vals))"))
 
     # Get shapes from the first tile (already in Tile IR order)
     input_shape = tile_shape(tile_tvs[1])
@@ -1036,8 +1038,10 @@ function emit_intrinsic!(ctx::CGCtx, ::typeof(Intrinsics.scan), args)
     func = @something get_constant(ctx, args[3]) throw(IRError("scan() combiner function must be a compile-time constant"))
 
     identity_vals = resolve_constant_tuple(ctx, args[4], "scan identities")
+    length(identity_vals) == N ||
+        throw(IRError("scan() needs an identity for each of the $N tiles; got $(length(identity_vals))"))
 
-    reverse = (@something get_constant(ctx, args[5]) false) === true
+    reverse = @something get_constant(ctx, args[5]) throw(IRError("scan() direction must be a compile-time constant"))
 
     # Get shapes from the first tile (already in Tile IR order)
     input_shape = tile_shape(tile_tvs[1])
@@ -1045,6 +1049,8 @@ function emit_intrinsic!(ctx::CGCtx, ::typeof(Intrinsics.scan), args)
 
     # Flip axis from Julia 0-indexed to Tile IR order
     ndim = length(input_shape)
+    0 <= julia_axis < ndim ||
+        throw(IRError("scan() dimension must be in 1:$ndim; got $(julia_axis + 1)"))
     axis = ndim - 1 - julia_axis
 
     # For scan, output shape is same as input shape

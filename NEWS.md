@@ -21,6 +21,8 @@ releases](https://github.com/JuliaGPU/cuTile.jl/releases).
   memory-bound kernel, but it slowed a compute-bound loop 6–8×; there, prefer
   the unchecked forms where the value is known to fit
   ([#415](https://github.com/JuliaGPU/cuTile.jl/pull/415)).
+- `rev` of `accumulate`, `cumsum` and `cumprod` in a kernel must be known during
+  compilation. Before, a run-time value was ignored and gave a forward scan.
 
 *New features*:
 
@@ -48,6 +50,14 @@ releases](https://github.com/JuliaGPU/cuTile.jl/releases).
   `minimum`, `any`, `all` and `count` take a function to apply to each element,
   as in `sum(abs2, tile; dims=1)`
   ([#401](https://github.com/JuliaGPU/cuTile.jl/issues/401)).
+- `reduce` and `mapreduce` of a tile without `dims` reduce all dimensions and
+  return a scalar, as `sum` does. `sum` and `prod` accept `init` without `dims`.
+  `mapreduce` takes a function of several tiles, as in
+  `mapreduce(*, +, tile1, tile2)`.
+- `accumulate` of a tile no longer needs `init` for the operators above, and
+  `accumulate`, `cumsum` and `cumprod` of a 1-dimensional tile no longer need
+  `dims`. Neither do `argmax` and `argmin`, which then return a scalar index.
+  Scanning over a dimension above `ndims(tile)` returns the tile.
 
 *Minor changes*:
 

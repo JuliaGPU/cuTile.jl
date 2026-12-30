@@ -483,6 +483,57 @@ end
                   maximum(abs, a; dims=1))
 end
 
+@testset "reductions over all dimensions by default" begin
+    # Reduce all of `a` on the device, in a single block
+    function reduce_all(f, a::Matrix{T}, ::Type{R}=T) where {T, R}
+        function kernel(a::ct.TileArray{T,2}, b::ct.TileArray{R,1}) where {T, R}
+            b[1] = f(ct.load(a, (1, 1), (8, 16)))
+            return
+        end
+        b = CUDA.zeros(R, 1)
+        @cuda backend=cuTile kernel(CuArray(a), b)
+        return Array(b)[]
+    end
+
+    a = rand(Float32, 8, 16) .+ 0.5f0
+    @testset "$op" for op in (+, *, max, min)
+        @test reduce_all(t -> reduce(op, t), a) ≈ reduce(op, a)
+        @test reduce_all(t -> mapreduce(abs2, op, t), a) ≈ mapreduce(abs2, op, a)
+        init = ct.neutral_element(op, Float32)
+        @test reduce_all(t -> reduce(op, t; init=ct.neutral_element(op, Float32)), a) ≈
+              reduce(op, a; init)
+    end
+
+    @test reduce_all(t -> sum(t; init=0), a) ≈ sum(a)
+    @test reduce_all(t -> prod(t; init=1), a) ≈ prod(a)
+    @test reduce_all(t -> sum(abs2, t; init=0), a) ≈ sum(abs2, a)
+    @test reduce_all(t -> maximum(t; init=-Inf32), a) == maximum(a)
+    @test reduce_all(t -> count(t .> 1), a, Int32) == count(>(1), a)
+
+    # reducing a 0-dimensional tile returns its element
+    @test reduce_all(t -> reduce(+, ct.Tile(sum(t))), a) ≈ sum(a)
+
+    @test reduce_all(a) do t
+        function minmax(accs, elems)
+            (min(accs[1], elems[1]), max(accs[2], elems[2]))
+        end
+        lo, hi = mapreduce(identity, minmax, t, t; init=(Inf32, -Inf32))
+        hi - lo
+    end == maximum(a) - minimum(a)
+end
+
+@testset "mapreduce with a function of several tiles" begin
+    a = rand(Float32, 16, 8)
+    @test reduce_columns(t -> mapreduce(*, +, t, t .+ 1; dims=1), a) ≈
+          mapreduce(*, +, a, a .+ 1; dims=1)
+    @test reduce_columns(t -> ct.Tile(mapreduce(*, +, t, t .+ 1)), a) ≈
+          mapreduce(*, +, a, a .+ 1; dims=1)
+    @test reduce_columns(t -> mapreduce(muladd, max, t, t .+ 1, t .- 1; dims=1, init=-Inf32), a) ≈
+          mapreduce(muladd, max, a, a .+ 1, a .- 1; dims=1)
+    # the reduction works on the type returned by the function
+    @test reduce_columns(t -> mapreduce(<, &, t, t .+ 1; dims=1), a, Int32) == ones(Int32, 1, 8)
+end
+
 @testset "dropdims" begin
     # Mean-subtract pattern: reduce row to get mean, dropdims the singleton,
     # then broadcast-subtract from the original tile and store the column norms.
@@ -606,6 +657,40 @@ end
     a_reshaped = reshape(a_cpu, sz, :)
     expected = mapslices(x -> accumulate(*, x), a_reshaped, dims=1)
     @test b_cpu ≈ vec(expected) rtol=1e-2
+end
+
+@testset "scans without dims or init" begin
+    # Scan the columns of `a` on the device
+    function scan_columns(f, a::Matrix{T}) where {T}
+        function kernel(a::ct.TileArray{T,2}, b::ct.TileArray{T,2}) where {T}
+            j = ct.bid(1)
+            tile = ct.load(a, (1, j), (16,))
+            ct.store(b, (1, j), f(tile))
+            return
+        end
+        b = similar(CuArray(a))
+        @cuda backend=cuTile blocks=size(a, 2) kernel(CuArray(a), b)
+        return Array(b)
+    end
+
+    # Negative elements for `max` and positive ones for `min`, so that 0 is not an identity
+    a = rand(Float32, 16, 8) .+ 0.5f0
+    @testset "$op" for (op, x) in ((+, a), (*, a), (max, -a), (min, a))
+        @test scan_columns(t -> accumulate(op, t), x) ≈ accumulate(op, x; dims=1)
+        @test scan_columns(t -> accumulate(op, t; dims=1), x) ≈ accumulate(op, x; dims=1)
+    end
+    x = rand(Int32, 16, 8)
+    @testset "$op" for op in (+, max, min, &, |, xor)
+        @test scan_columns(t -> accumulate(op, t), x) == accumulate(op, x; dims=1)
+    end
+
+    @test scan_columns(t -> accumulate((x, y) -> x + y, t; init=0), a) ≈ cumsum(a; dims=1)
+    @test scan_columns(cumsum, a) ≈ cumsum(a; dims=1)
+    @test scan_columns(cumprod, a) ≈ cumprod(a; dims=1)
+    @test scan_columns(t -> cumsum(t; rev=true), a) ≈
+          reverse(cumsum(reverse(a; dims=1); dims=1); dims=1)
+
+    @test scan_columns(t -> cumsum(t; dims=2), a) == cumsum(a; dims=3) == a
 end
 
 @testset "1D reduce operations" begin
@@ -854,6 +939,19 @@ end
         @test Array(b_max_rand)[row, 1] == expected_max
         @test Array(b_min_rand)[row, 1] == expected_min
     end
+end
+
+@testset "argmax / argmin of a vector" begin
+    a = randn(Float32, 16, 8)
+    @testset "$f" for f in (argmax, argmin)
+        expected = Int32[f(col) for _ in 1:1, col in eachcol(a)]
+        @test reduce_columns(t -> ct.Tile(f(reshape(t, (16,)))::Int32), a, Int32) == expected
+        @test reduce_columns(t -> ct.Tile(f(reshape(t, (16,)); dims=:)::Int32), a, Int32) == expected
+    end
+
+    a[3, :] .= NaN32
+    @test reduce_columns(t -> ct.Tile(argmax(reshape(t, (16,)); propagate_nan=true)), a, Int32) ==
+          fill(Int32(3), 1, 8)
 end
 
 @testset "NaN reduction semantics" begin
