@@ -1401,6 +1401,115 @@ spec4d = ct.ArraySpec{4}(16, true)
             end
         end
 
+        # An operator that widens the elements reduces them in the wider type.
+        for (T, f, ext, op) in [
+            (Bool, tile -> sum(tile; dims=2), "exti {{.*}} unsigned", "reduce"),
+            (Bool, tile -> sum(tile), "exti {{.*}} unsigned", "reduce"),
+            (Bool, tile -> reduce(+, tile; dims=2, init=false), "exti {{.*}} unsigned", "reduce"),
+            (Bool, tile -> reduce((x, y) -> x + y, tile; dims=2, init=0), "exti {{.*}} unsigned", "reduce"),
+            (Bool, tile -> cumsum(tile; dims=2), "exti {{.*}} unsigned", "scan"),
+            (Bool, tile -> accumulate(+, tile; dims=2, init=false), "exti {{.*}} unsigned", "scan"),
+            (Int8, tile -> reduce(Base.add_sum, tile; dims=2), "exti {{.*}} signed", "reduce"),
+        ]
+            @test @filecheck begin
+                @check_label "entry"
+                code_tiled(Tuple{ct.TileArray{T,2,Int32,spec2d}}) do a
+                    tile = ct.load(a, ct.bid(1), (4, 16))
+                    @check ext * "{{.*}} -> tile<16x4xi64>"
+                    @check op * " {{.*}}tile<16x4xi64>"
+                    @check "addi {{.*}} tile<i64>"
+                    Base.donotdelete(f(tile))
+                    return
+                end
+            end
+        end
+        # One that doesn't reduces them as they are.
+        for (T, f, op) in [
+            (Bool, tile -> prod(tile; dims=2), "reduce {{.*}} tile<16x4xi1>"),
+            (Bool, tile -> maximum(tile; dims=2), "reduce {{.*}} tile<16x4xi1>"),
+            (Bool, tile -> cumprod(tile; dims=2), "scan {{.*}} tile<16x4xi1>"),
+            (Int8, tile -> sum(tile; dims=2), "reduce {{.*}} tile<16x4xi8>"),
+        ]
+            @test @filecheck begin
+                @check_label "entry"
+                code_tiled(Tuple{ct.TileArray{T,2,Int32,spec2d}}) do a
+                    tile = ct.load(a, ct.bid(1), (4, 16))
+                    @check_not "exti"
+                    @check op
+                    Base.donotdelete(f(tile))
+                    return
+                end
+            end
+        end
+
+        # Without anything to reduce, the type is the same.
+        for (T, R) in [(Bool, Int), (Int8, Int8)], f in [sum, t -> sum(t; dims=:)]
+            @test last(only(ct.code_typed(x -> f(ct.Tile(x)), Tuple{T}))) === R
+        end
+        for f in [t -> sum(t; dims=()), t -> sum(t; dims=3), t -> cumsum(t; dims=3)]
+            @test last(only(ct.code_typed(x -> f(ct.Tile(x)), Tuple{Bool}))) === ct.Tile{Int,Tuple{}}
+        end
+
+        # Elements that the wider type can't all represent, or for which the operator
+        # returns yet another type, aren't converted.
+        @test_throws "the combiner of a reduction returns UInt32 where the elements are Int32" code_tiled(
+            Tuple{ct.TileArray{Int32,2,Int32,spec2d}}) do a
+            tile = ct.load(a, ct.bid(1), (4, 16))
+            Base.donotdelete(reduce((x, y) -> (x + y) % UInt32, tile; dims=2, init=0))
+            return
+        end
+        @test_throws "the combiner of a reduction returns Int64 where the elements are Int32" code_tiled(
+            Tuple{ct.TileArray{Int32,2,Int32,spec2d}}) do a
+            tile = ct.load(a, ct.bid(1), (4, 16))
+            Base.donotdelete(reduce(widemul, tile; dims=2, init=1))
+            return
+        end
+        @test_throws "the combiner of a reduction returns Int128 where the elements are Int64" code_tiled(
+            Tuple{ct.TileArray{Int64,2,Int32,spec2d}}) do a
+            tile = ct.load(a, ct.bid(1), (4, 16))
+            Base.donotdelete(reduce((x, y) -> Int128(x) + Int128(y), tile; dims=2, init=0))
+            return
+        end
+        bool_only(x::Bool, y::Bool) = Int(x) + Int(y)
+        @test_throws "the combiner of a reduction returns Int64 where the elements are Bool" code_tiled(
+            Tuple{ct.TileArray{Bool,2,Int32,spec2d}}) do a
+            tile = ct.load(a, ct.bid(1), (4, 16))
+            Base.donotdelete(reduce(bool_only, tile; dims=2, init=false))
+            return
+        end
+
+        # Tile IR needs the combiner to return the type of the elements.
+        @test_throws "the combiner of a reduction returns Bool where the elements are Float32" code_tiled(
+            Tuple{ct.TileArray{Float32,2,Int32,spec2d}}) do a
+            tile = ct.load(a, ct.bid(1), (4, 16))
+            Base.donotdelete(reduce(<, tile; dims=2, init=0.0f0))
+            return
+        end
+        @test_throws "the combiner of a scan returns Bool where the elements are Float32" code_tiled(
+            Tuple{ct.TileArray{Float32,2,Int32,spec2d}}) do a
+            tile = ct.load(a, ct.bid(1), (4, 16))
+            Base.donotdelete(accumulate(<, tile; dims=2, init=0.0f0))
+            return
+        end
+        @test_throws "returns Tuple{Float32, Int64} where the elements are Tuple{Float32, Bool}" code_tiled(
+            Tuple{ct.TileArray{Float32,2,Int32,spec2d}}) do a
+            tile = ct.load(a, ct.bid(1), (4, 16))
+            Base.donotdelete(mapreduce(identity, (x, y) -> (x[1] + y[1], x[2] + y[2]),
+                                       tile, tile .> 0.0f0; dims=2, init=(0.0f0, false)))
+            return
+        end
+
+        # A 0-D tile stands for a scalar there.
+        @test @filecheck begin
+            @check_label "entry"
+            code_tiled(Tuple{ct.TileArray{Int32,2,Int32,spec2d}}) do a
+                tile = ct.load(a, ct.bid(1), (4, 16))
+                @check "reduce"
+                Base.donotdelete(reduce((x, y) -> ct.Tile(x + y), tile; dims=2, init=0))
+                return
+            end
+        end
+
         # Tile IR rejects side effects in a reduce body.
         @test_throws "an assertion (\"negative\") is not supported in the combiner of a reduction" code_tiled(
             Tuple{ct.TileArray{Float32,2,Int32,spec2d}}) do a

@@ -21,6 +21,16 @@ releases](https://github.com/JuliaGPU/cuTile.jl/releases).
   memory-bound kernel, but it slowed a compute-bound loop 6–8×; there, prefer
   the unchecked forms where the value is known to fit
   ([#415](https://github.com/JuliaGPU/cuTile.jl/pull/415)).
+- The function that combines elements in `reduce`, `mapreduce` and `accumulate`
+  must return the type of the elements, or widen integers as described below;
+  anything else is now reported when compiling the kernel. `tileiras` already
+  rejected most mismatches, but a function returning `UInt32` for `Int32`
+  elements compiled, with a result typed as `Int32`, and so did one returning a
+  tuple of one element, as in `(x, y) -> (x + y,)`.
+- A sum of a `Bool` tile returns an `Int` even when there is nothing to reduce:
+  for `dims=()`, a dimension above `ndims(tile)` or a 0-D tile. These sums used
+  to return a `Bool`, while the others failed to compile. The same goes for
+  other reductions that widen integers, such as with `Base.add_sum`.
 - `rev` of `accumulate`, `cumsum` and `cumprod` in a kernel must be known during
   compilation. Before, a run-time value was ignored and gave a forward scan.
 
@@ -58,6 +68,10 @@ releases](https://github.com/JuliaGPU/cuTile.jl/releases).
   `accumulate`, `cumsum` and `cumprod` of a 1-dimensional tile no longer need
   `dims`. Neither do `argmax` and `argmin`, which then return a scalar index.
   Scanning over a dimension above `ndims(tile)` returns the tile.
+- Reductions and scans of a `Bool` tile with `+`, such as `sum(tile .> 0; dims=1)`
+  and `cumsum(mask; dims=1)`, count the `true` elements as an `Int`, where
+  `tileiras` rejected them before. The same goes for other operators that widen
+  integers to at most 64 bits, such as `Base.add_sum`.
 
 *Minor changes*:
 

@@ -131,6 +131,11 @@ integer or tuple of integers to remove retained dimensions.
 `sum`, `prod`, `maximum`, `minimum`, `any`, `all` and `count` also take a function to apply to
 each element first, as in `sum(abs2, tile; dims=1)`.
 
+As in `Base`, `sum` and `cumsum` of a `Bool` tile return `Int`, while `prod` and `cumprod`
+return `Bool`. Unlike in `Base`, `sum` and `prod` of a small integer type such as `Int8` keep
+that type and can overflow; convert the tile, as in `sum(Int32.(tile); dims=1)`, for a wider
+one. `count` returns `Int32`, and `sum` of a `Bool` tile does too after such a conversion.
+
 
 ## Higher-order functions
 
@@ -153,6 +158,12 @@ other function, or define a method of `GPUArrays.neutral_element` for it.
 a dot product is `mapreduce(*, +, a, b)`. Passing `identity` as `f` instead reduces several
 tiles simultaneously: `op` receives a tuple of accumulators and a tuple of elements, and returns
 a tuple of updated accumulators. This form always needs a tuple of identity elements as `init`.
+
+Tile IR reduces and scans in a single type, so the function must return the type of the elements.
+Except when reducing several tiles simultaneously, it can also return a wider integer type for
+the (mapped) elements, such as `+` for `Bool` or `Base.add_sum` for `Int8`. They are then first
+converted to that type, which must have at most 64 bits and hold every value of the original
+type, and for which the function must return the same type.
 
 ### Broadcasting shape alignment
 
