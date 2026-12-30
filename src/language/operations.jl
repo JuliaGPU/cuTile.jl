@@ -1512,12 +1512,15 @@ function reduce_tile(tile::Tile, dim::Integer, f, init)
 end
 reduce_tile(tile::Tile, dims, f, init) = reduce_tiles((tile,), dims, f, (init,))[1]
 
+reduce_init(op, ::Type{T}, init) where {T} = T(init)
+reduce_init(op, ::Type{T}, ::Nothing) where {T} = T(neutral_element(op, T))
+
 """
-    mapreduce(identity, f, tile::Tile{T,S}; dims, init)
-    mapreduce(f, op, tile::Tile{T,S}; dims, init)
+    mapreduce(identity, f, tile::Tile{T,S}; dims, [init])
+    mapreduce(f, op, tile::Tile{T,S}; dims, [init])
     mapreduce(identity, f, tile1, tile2, ...; dims, init)
 
-Reduce one or more tiles along `dims` using binary function `f`.
+Reduce one or more tiles along `dims` using a binary reduction operator.
 
 `dims` must be a compile-time constant and may be an integer, an iterable of
 integers, or `:`. Dimensions form a region, so order and repetitions do not
@@ -1525,20 +1528,22 @@ matter and dimensions above `ndims(tile)` are no-ops. Reduced dimensions are
 retained with size 1; `:` returns a scalar.
 
 The single-tile form reduces a single tile along `dims` with identity element
-`init`. The multi-tile form reduces several same-shaped tiles simultaneously:
-`f` receives two tuples `(accumulators...)` and `(elements...)` and must return
-a tuple of updated accumulators. Each tile requires a corresponding entry in the
-`init` tuple.
+`init`. It defaults to `GPUArrays.neutral_element` of the operator and the
+element type after mapping, which is known for operators such as `+`, `*`, `max`,
+`min`, `&`, `|` and `xor`. The multi-tile form reduces several same-shaped
+tiles simultaneously: `f` receives two tuples `(accumulators...)` and
+`(elements...)` and must return a tuple of updated accumulators. Each tile
+requires a corresponding entry in the `init` tuple.
 
 When a non-identity map function is provided, it is applied element-wise via
-`map` before reduction. The map function must be type-preserving.
+`map` before reduction.
 
 # Examples
 ```julia
-sums = mapreduce(identity, +, tile; dims=2, init=zero(Float32))
-sum_of_squares = mapreduce(x -> x * x, +, tile; dims=2, init=zero(Float32))
-sum_of_abs = mapreduce(abs, +, tile; dims=2, init=zero(Float32))
-total = mapreduce(identity, +, tile; dims=(1, 2), init=zero(Float32))
+sums = mapreduce(identity, +, tile; dims=2)
+sum_of_squares = mapreduce(x -> x * x, +, tile; dims=2)
+total = mapreduce(identity, +, tile; dims=(1, 2))
+custom = mapreduce(abs, (x, y) -> x + y, tile; dims=2, init=zero(Float32))
 
 # Simultaneous reduction of two tiles
 vals, idxs = mapreduce(identity, reducer, vals_tile, idx_tile;
@@ -1546,12 +1551,12 @@ vals, idxs = mapreduce(identity, reducer, vals_tile, idx_tile;
 ```
 """
 @inline function Base.mapreduce(::typeof(identity), f, tile::Tile{T,S};
-                                dims, init) where {T<:Number, S}
-    reduce_tile(tile, reduction_dims(dims, size(tile)), f, T(init))
+                                dims, init=nothing) where {T<:Number, S}
+    reduce_tile(tile, reduction_dims(dims, size(tile)), f, reduce_init(f, T, init))
 end
 
 @inline function Base.mapreduce(f, op, tile::Tile{T,S};
-                                dims, init) where {T<:Number, S}
+                                dims, init=nothing) where {T<:Number, S}
     reduce(op, map(f, tile); dims, init)
 end
 
@@ -1568,32 +1573,28 @@ end
 end
 
 """
-    reduce(f, tile::Tile{T,S}; dims, init)
+    reduce(f, tile::Tile{T,S}; dims, [init])
 
 Reduce a tile along the specified dimensions using binary function `f` with
-identity element `init`. See [`mapreduce`](@ref) for supported `dims` values.
-
-Supported functions: `+`, `*`, `max`, `min`.
+identity element `init`. See [`mapreduce`](@ref) for supported `dims` values and
+when `init` can be omitted.
 
 # Example
 ```julia
-sums = reduce(+, tile; dims=2, init=zero(Float32))
-total = reduce(+, tile; dims=(1, 2), init=zero(Float32))
+sums = reduce(+, tile; dims=2)
+total = reduce(+, tile; dims=(1, 2))
 ```
 """
-@inline function Base.reduce(f, tile::Tile{T,S}; dims, init) where {T<:Number, S}
+@inline function Base.reduce(f, tile::Tile{T,S}; dims, init=nothing) where {T<:Number, S}
     mapreduce(identity, f, tile; dims, init)
 end
 
-for (f, op, init_expr) in [
-    (:sum,  :(+), :(zero(T))),
-    (:prod, :(*), :(one(T))),
-]
-    @eval @inline function Base.$f(tile::Tile{T,S}; dims) where {T<:Integer, S}
-        reduce($op, tile; dims, init=$init_expr)
+for (f, op) in [(:sum, :(+)), (:prod, :(*))]
+    @eval @inline function Base.$f(tile::Tile{T,S}; dims, init=nothing) where {T<:Integer, S}
+        reduce($op, tile; dims, init)
     end
-    @eval @inline function Base.$f(tile::Tile{T,S}; dims) where {T<:AbstractFloat, S}
-        reduce($op, tile; dims, init=$init_expr)
+    @eval @inline function Base.$f(tile::Tile{T,S}; dims, init=nothing) where {T<:AbstractFloat, S}
+        reduce($op, tile; dims, init)
     end
 end
 
@@ -1602,26 +1603,26 @@ end
 @inline _min_ignore_nan(x, y) = Intrinsics.minf(x, y, false)
 @inline _min_propagate_nan(x, y) = Intrinsics.minf(x, y, true)
 
-for (f, dim_helper, all_helper, ignore_op, propagate_op, integer_op, init_expr) in [
-    (:maximum, :_maximum_dim, :_maximum_all,
-     :_max_ignore_nan, :_max_propagate_nan, :max, :(typemin(T))),
-    (:minimum, :_minimum_dim, :_minimum_all,
-     :_min_ignore_nan, :_min_propagate_nan, :min, :(typemax(T))),
+for (f, dim_helper, all_helper, ignore_op, propagate_op, integer_op) in [
+    (:maximum, :_maximum_dim, :_maximum_all, :_max_ignore_nan, :_max_propagate_nan, :max),
+    (:minimum, :_minimum_dim, :_minimum_all, :_min_ignore_nan, :_min_propagate_nan, :min),
 ]
-    @eval @inline $dim_helper(tile::Tile{T}, dims, ::Val{P}) where {T<:AbstractFloat, P} =
-        reduce(P ? $propagate_op : $ignore_op, tile; dims, init=$init_expr)
-    @eval @inline $dim_helper(tile::Tile{T}, dims, ::Val) where {T<:Integer} =
-        reduce($integer_op, tile; dims, init=$init_expr)
+    @eval @inline $dim_helper(tile::Tile{T}, dims, ::Val{P}, init) where {T<:AbstractFloat, P} =
+        reduce(P ? $propagate_op : $ignore_op, tile; dims,
+               init=init === nothing ? neutral_element($integer_op, T) : init)
+    @eval @inline $dim_helper(tile::Tile{T}, dims, ::Val, init) where {T<:Integer} =
+        reduce($integer_op, tile; dims, init)
 
-    @eval @inline $all_helper(tile::Tile{T,Tuple{}}, ::Val) where {T<:Number} =
+    @eval @inline $all_helper(tile::Tile{T,Tuple{}}, ::Val, init) where {T<:Number} =
         Intrinsics.to_scalar(tile)
-    @eval @inline $all_helper(tile::Tile{T,S}, propagate::Val) where {T<:Number, S<:Tuple{Any,Vararg}} =
-        $all_helper(dropdims($dim_helper(tile, 1, propagate); dims=1), propagate)
+    @eval @inline $all_helper(tile::Tile{T,S}, propagate::Val, init) where {T<:Number, S<:Tuple{Any,Vararg}} =
+        $all_helper(dropdims($dim_helper(tile, 1, propagate, init); dims=1), propagate, init)
 
-    @eval @inline function Base.$f(tile::Tile{T,S}; dims=nothing,
+    @eval @inline function Base.$f(tile::Tile{T,S}; dims=nothing, init=nothing,
                                    propagate_nan::Bool=false) where {T<:Number, S}
         propagate = propagate_nan ? Val(true) : Val(false)
-        dims === nothing ? $all_helper(tile, propagate) : $dim_helper(tile, dims, propagate)
+        dims === nothing ? $all_helper(tile, propagate, init) :
+                           $dim_helper(tile, dims, propagate, init)
     end
 end
 
@@ -1657,12 +1658,12 @@ Logical AND reduction over `dims`.
 """
     count(tile::Tile{Bool,S}; dims)
 
-Count true elements along `dims`. Apply predicates via broadcasting before
-calling `count`:
+Count true elements along `dims`. To count the elements that satisfy a
+predicate, pass it as the first argument:
 
 # Example
 ```julia
-n_positive = count(tile .> 0.0f0; dims=1)
+n_positive = count(x -> x > 0.0f0, tile; dims=1)
 ```
 """
 @inline function Base.count(tile::Tile{Bool,S}; dims) where {S}
@@ -1681,9 +1682,15 @@ end
 # count without dims — return scalar Int32
 # count reduces to Int32 (not Bool), so after first dim use sum for remaining.
 @inline Base.count(tile::Tile{Bool,Tuple{}}) =
-    Intrinsics.to_scalar(tile)
+    Int32(Intrinsics.to_scalar(tile))
 @inline Base.count(tile::Tile{Bool,S}) where {S<:Tuple{Any,Vararg}} =
     sum(dropdims(count(tile; dims=1); dims=1))
+
+# Reductions with a function applied to each element first
+for reduction in (:sum, :prod, :maximum, :minimum, :any, :all, :count)
+    @eval @inline Base.$reduction(f, tile::Tile{<:Number}; kwargs...) =
+        $reduction(map(f, tile); kwargs...)
+end
 
 """
     argmax(tile::Tile{T,S}; dims) -> Tile{Int32, reduced_shape}

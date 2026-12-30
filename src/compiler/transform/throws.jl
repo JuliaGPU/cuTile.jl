@@ -9,7 +9,10 @@ function throw_constant(sci::StructuredIRCode, def_index, @nospecialize(x))
     elseif x isa SSAValue
         inst = def(def_index, x)
         inst === nothing && return nothing
-        call = resolve_call(inst.block, inst[:stmt])
+        stmt = inst[:stmt]
+        # Julia 1.11 can keep a reference to a global as a separate statement.
+        stmt isa GlobalRef && return throw_constant(sci, def_index, stmt)
+        call = resolve_call(inst.block, stmt)
         call === nothing && return nothing
         func, args = call
         if func === Core.tuple
@@ -20,14 +23,16 @@ function throw_constant(sci::StructuredIRCode, def_index, @nospecialize(x))
                 push!(vals, something(val))
             end
             return Some(Tuple(vals))
-        elseif func === Intrinsics.format_string
+        elseif func === Intrinsics.format_string || func === string
             vals = Any[]
             for arg in args
                 val = throw_constant(sci, def_index, arg)
                 val === nothing && return nothing
                 push!(vals, something(val))
             end
-            return Some(string(vals...))
+            # `invokelatest`: the compiler runs in the world frozen at `__init__`,
+            # older than the `show` of a type defined later.
+            return Some(Base.invokelatest(string, vals...))
         end
         return nothing
     elseif x isa Union{Argument, BlockArgument, Expr}

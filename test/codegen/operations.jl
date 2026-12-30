@@ -1330,6 +1330,17 @@ spec4d = ct.ArraySpec{4}(16, true)
             return
         end
 
+        @test_throws "operator `-`" code_tiled(
+            Tuple{ct.TileArray{Float32,2,Int32,spec2d}}) do a
+            pid = ct.bid(1)
+            tile = ct.load(a, pid, (4, 16))
+            Base.donotdelete(reduce(-, tile; dims=2))
+            return
+        end
+
+        # `count` returns an Int32, also for a tile of a single element
+        @test last(only(ct.code_typed(x -> count(isfinite, ct.Tile(x)), Tuple{Float32}))) === Int32
+
         # Tile IR rejects side effects in a reduce body.
         @test_throws "an assertion (\"negative\") is not supported in the combiner of a reduction" code_tiled(
             Tuple{ct.TileArray{Float32,2,Int32,spec2d}}) do a
@@ -1504,6 +1515,21 @@ spec4d = ct.ArraySpec{4}(16, true)
                     @check "identities=[-1.500000e+00]"
                     Base.donotdelete(reduce(max, tile; dims=2, init=-1.5))
                     return
+                end
+            end
+
+            # an explicit `init` replaces the default
+            for f in (sum, prod, maximum, minimum)
+                @test @filecheck begin
+                    @check_label "entry"
+                    code_tiled(Tuple{ct.TileArray{Float32,2,Int32,spec2d}}) do a
+                        pid = ct.bid(1)
+                        tile = ct.load(a, pid, (4, 16))
+                        @check_count 2 "identities=[-1.500000e+00 : f32]"
+                        Base.donotdelete(f(tile; dims=2, init=-1.5f0))
+                        Base.donotdelete(f(abs, tile; dims=2, init=-1.5f0))
+                        return
+                    end
                 end
             end
 

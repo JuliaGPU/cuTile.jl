@@ -424,6 +424,65 @@ end
     end
 end
 
+# Reduce the columns of `a` on the device
+function reduce_columns(f, a::Matrix{T}, ::Type{R}=T) where {T, R}
+    function kernel(a::ct.TileArray{T,2}, b::ct.TileArray{R,2}) where {T, R}
+        j = ct.bid(1)
+        tile = ct.load(a, (1, j), (16, 1))
+        ct.store(b, (1, j), convert(ct.Tile{R}, f(tile)))
+        return
+    end
+    b = CUDA.zeros(R, 1, size(a, 2))
+    @cuda backend=cuTile blocks=size(a, 2) kernel(CuArray(a), b)
+    return Array(b)
+end
+
+@testset "reductions without init" begin
+    a = randn(Float32, 16, 8)
+    @testset "$op" for op in (+, *, max, min)
+        @test reduce_columns(t -> reduce(op, t; dims=1), a) ≈ reduce(op, a; dims=1)
+        @test reduce_columns(t -> mapreduce(abs, op, t; dims=1), a) ≈
+              mapreduce(abs, op, a; dims=1)
+    end
+
+    # negative and positive elements only, so that 0 is not an identity
+    @test reduce_columns(t -> reduce(max, t; dims=1), -abs.(a)) == maximum(-abs.(a); dims=1)
+    @test reduce_columns(t -> reduce(min, t; dims=1), abs.(a)) == minimum(abs.(a); dims=1)
+
+    b = rand(Int32, 16, 8) .| Int32(0x10)
+    @testset "$op" for op in (+, max, min, &, |, xor)
+        @test reduce_columns(t -> reduce(op, t; dims=1), b) ==
+              mapslices(col -> foldl(op, col), b; dims=1)
+    end
+
+    # the neutral element is that of the mapped type, not of the tile's
+    nonzero(x) = x != 0
+    c = Int32.(rand(0:20, 16, 8) .> 0)
+    @test reduce_columns(t -> mapreduce(nonzero, &, t; dims=1), c) == all(nonzero, c; dims=1)
+end
+
+@testset "reductions with a function" begin
+    a = randn(Float32, 16, 8)
+    @testset "$f" for (f, op) in ((sum, +), (prod, *), (maximum, max), (minimum, min))
+        @test reduce_columns(t -> f(abs2, t; dims=1), a) ≈ f(abs2, a; dims=1)
+        @test reduce_columns(t -> ct.Tile(f(abs2, t)), a) ≈ f(abs2, a; dims=1)
+        @test reduce_columns(t -> f(abs2, t; dims=1, init=ct.neutral_element(op, Float32)), a) ≈
+              f(abs2, a; dims=1)
+    end
+
+    a[:, 1] .= 1
+    a[:, 2] .= -1
+    positive(x) = x > 0
+    @testset "$f" for f in (any, all, count)
+        @test reduce_columns(t -> f(positive, t; dims=1), a, Int32) == f(positive, a; dims=1)
+        @test reduce_columns(t -> ct.Tile(f(positive, t)), a, Int32) == f(positive, a; dims=1)
+    end
+
+    a[3, 3] = NaN32
+    @test isequal(reduce_columns(t -> maximum(abs, t; dims=1, propagate_nan=true), a),
+                  maximum(abs, a; dims=1))
+end
+
 @testset "dropdims" begin
     # Mean-subtract pattern: reduce row to get mean, dropdims the singleton,
     # then broadcast-subtract from the original tile and store the column norms.

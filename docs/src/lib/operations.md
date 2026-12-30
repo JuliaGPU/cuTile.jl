@@ -126,6 +126,9 @@ dimensions with size 1. `dims=:` instead returns a scalar. Use `dropdims` with a
 tuple of integers to remove retained dimensions. `argmax`, `argmin`, and scans remain
 single-axis operations.
 
+`sum`, `prod`, `maximum`, `minimum`, `any`, `all` and `count` also take a function to apply to
+each element first, as in `sum(abs2, tile; dims=1)`.
+
 
 ## Higher-order functions
 
@@ -133,12 +136,16 @@ single-axis operations.
 |-----------|-------------|
 | `map(f, tiles...)` | Apply function element-wise (same shape) |
 | `f.(tiles...)`, `broadcast(f, tiles...)` | Apply function with shape broadcasting |
-| `reduce(f, tile; dims, init)` | Reduction over dimensions with arbitrary function |
-| `mapreduce(f, op, tile; dims, init)` | Map then reduce over dimensions |
+| `reduce(f, tile; dims, [init])` | Reduction over dimensions with arbitrary function |
+| `mapreduce(f, op, tile; dims, [init])` | Map then reduce over dimensions |
 | `accumulate(f, tile; dims, init, rev)` | Scan/prefix-sum with arbitrary function |
 
 Any function that works on scalars "just works" when broadcast over tiles, so these cover
 element-wise operations that have no dedicated entry in the tables above.
+
+`init` is the identity element of the reduction. Reductions of a single tile can omit it for
+operators whose identity is known, such as `+`, `*`, `max`, `min`, `&`, `|` and `xor`. Pass
+`init` for any other function, or define a method of `GPUArrays.neutral_element` for it.
 
 ### Broadcasting shape alignment
 
