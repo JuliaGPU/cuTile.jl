@@ -10,7 +10,7 @@ import IRStructurizer: operands, replace_uses!, insert_before!
 using Base: compilerbarrier, donotdelete
 using Base.ScopedValues: ScopedValue, with
 using Core: MethodInstance, CodeInfo, SSAValue, Argument,
-            ReturnNode, GotoNode, PiNode, PhiNode, QuoteNode, GlobalRef
+            ReturnNode, GotoNode, EnterNode, PiNode, PhiNode, QuoteNode, GlobalRef
 using Core.Compiler
 const CC = Core.Compiler
 
@@ -88,6 +88,7 @@ include("compiler/codegen/expressions.jl")
 include("compiler/codegen/values.jl")
 
 # Language implementation
+include("language/fpmode.jl")
 include("language/broadcast.jl")
 include("language/overlays.jl")
 include("language/arithmetic.jl")

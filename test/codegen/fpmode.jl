@@ -328,6 +328,69 @@ end
 @testset "scope ends at a return from an inlined function" begin
     TA = ct.TileArray{Float32,1,Int32,spec1d}
 
+    # every path returns from the scope, whose end is never reached
+    function rz_product(x, y)
+        ct.@fpmode rounding_mode=ct.Rounding.Zero begin
+            return x .* y
+        end
+    end
+    @test @filecheck begin
+        @check_label "entry"
+        @check "mulf {{.*}} rounding<zero>"
+        @check "divf"
+        @check_not "rounding"
+        code_tiled(Tuple{TA,TA,TA}) do a, b, c
+            ta = ct.load(a, 1, (16,)); tb = ct.load(b, 1, (16,))
+            ct.store(c, 1, rz_product(ta, tb) ./ tb)
+            return
+        end
+    end
+
+    # ... also two scopes at once, called from within a third
+    function rz_ftz_product(x, y)
+        ct.@fpmode rounding_mode=ct.Rounding.Zero begin
+            ct.@fpmode flush_to_zero=true begin
+                return x .* y
+            end
+        end
+    end
+    @test @filecheck begin
+        @check_label "entry"
+        @check "mulf {{.*}} rounding<zero> flush_to_zero"
+        @check "divf {{.*}} rounding<positive_inf> :"
+        @check "subf"
+        @check_not "rounding"
+        code_tiled(Tuple{TA,TA,TA}) do a, b, c
+            ta = ct.load(a, 1, (16,)); tb = ct.load(b, 1, (16,))
+            r = ct.@fpmode rounding_mode=ct.Rounding.PosInf begin
+                rz_ftz_product(ta, tb) ./ tb
+            end
+            ct.store(c, 1, r .- tb)
+            return
+        end
+    end
+
+    # the returned value is computed in the scope, that of a closure's return
+    # doesn't leave it
+    @test @filecheck begin
+        @check_label "entry"
+        @check "mulf {{.*}} rounding<zero>"
+        @check "divf {{.*}} rounding<zero>"
+        @check "subf"
+        @check_not "rounding"
+        code_tiled(Tuple{TA,TA,TA}) do a, b, c
+            ta = ct.load(a, 1, (16,)); tb = ct.load(b, 1, (16,))
+            r = ct.@fpmode rounding_mode=ct.Rounding.Zero begin
+                p = map(ta) do x
+                    return x * x
+                end
+                p ./ tb
+            end
+            ct.store(c, 1, r .- tb)
+            return
+        end
+    end
+
     # one arm returns the product; the other ends the scope and divides
     function rz_product_or_quotient(x, y, c)
         ct.@fpmode rounding_mode=ct.Rounding.Zero begin
@@ -705,19 +768,160 @@ end
     end
 end
 
-@testset "jumping into a scope" begin
+@testset "leaving a scope from a loop" begin
     TA = ct.TileArray{Float32,1,Int32,spec1d}
-    @test_throws "unbalanced `@fpmode` scope" code_tiled(Tuple{TA,Int32}) do a, n
-        t = ct.load(a, 1, (16,))
-        n > 0 && @goto inside
-        ct.@fpmode rounding_mode=ct.Rounding.Zero begin
-            t = t .* t
-            @label inside
-            t = t ./ t
+
+    # structurization moves the code before `break` out of the loop
+    @test @filecheck begin
+        @check_label "entry"
+        @check "addf {{.*}} rounding<zero>"
+        @check "subf"
+        @check_not "rounding"
+        @check "mulf {{.*}} rounding<zero>"
+        @check "divf"
+        @check_not "rounding"
+        code_tiled(Tuple{TA,TA,Int32}) do a, c, n
+            t = ct.load(a, 1, (16,))
+            while n > 0
+                ct.@fpmode rounding_mode=ct.Rounding.Zero begin
+                    if n == ct.bid(1)
+                        ct.store(c, 1, t .* t)
+                        break
+                    end
+                    ct.store(c, 2, t .+ t)
+                end
+                ct.store(c, 3, t .- 1f0)
+                n -= Int32(1)
+            end
+            ct.store(c, 4, t ./ 3f0)
+            return
         end
-        ct.store(a, 1, t)
-        return
     end
+
+    # `continue`, past the rest of the scope and of the loop body
+    @test @filecheck begin
+        @check_label "entry"
+        @check "subf"
+        @check_not "rounding"
+        @check "mulf {{.*}} rounding<zero>"
+        @check "addf {{.*}} rounding<zero>"
+        @check "divf"
+        @check_not "rounding"
+        code_tiled(Tuple{TA,TA,Int32}) do a, c, n
+            t = ct.load(a, 1, (16,))
+            for i in Int32(1):n
+                ct.store(c, 1, t .- Float32(i))
+                ct.@fpmode rounding_mode=ct.Rounding.Zero begin
+                    ct.store(c, 2, t .* Float32(i))
+                    i == ct.bid(1) && continue
+                    ct.store(c, 3, t .+ Float32(i))
+                end
+                ct.store(c, 4, t ./ Float32(i))
+            end
+            return
+        end
+    end
+
+    # a `break` out of a loop inside the scope stays in the scope
+    @test @filecheck begin
+        @check_label "entry"
+        @check "mulf {{.*}} rounding<zero>"
+        @check "addf {{.*}} rounding<zero>"
+        @check "divf"
+        @check_not "rounding"
+        code_tiled(Tuple{TA,TA,Int32}) do a, c, n
+            t = ct.load(a, 1, (16,))
+            r = ct.@fpmode rounding_mode=ct.Rounding.Zero begin
+                acc = t
+                for i in Int32(1):n
+                    i == ct.bid(1) && break
+                    acc = acc .* t
+                end
+                acc .+ t
+            end
+            ct.store(c, 1, r ./ 3f0)
+            return
+        end
+    end
+end
+
+@testset "scope with code that throws" begin
+    TA = ct.TileArray{Float32,1,Int32,spec1d}
+    @test @filecheck begin
+        @check_label "entry"
+        @check "mulf {{.*}} rounding<zero>"
+        @check "addf"
+        @check_not "rounding"
+        @check "assert {{.*}}, \"ArgumentError: too small\""
+        code_tiled(Tuple{TA,TA,Int32}) do a, c, n
+            t = ct.load(a, 1, (16,))
+            r = ct.@fpmode rounding_mode=ct.Rounding.Zero begin
+                n > 3 || throw(ArgumentError("too small"))
+                t .* t
+            end
+            ct.store(c, 1, r .+ t)
+            return
+        end
+    end
+end
+
+@testset "reflection leaves its input alone" begin
+    TA = ct.TileArray{Float32,1,Int32,spec1d}
+    ir, rettype = only(ct.code_typed(Tuple{TA}) do a
+        t = ct.load(a, 1, (16,))
+        r = ct.@fpmode rounding_mode=ct.Rounding.Zero begin
+            t .* t
+        end
+        ct.store(a, 1, r)
+        return
+    end)
+    structured() = sprint(show, first(only(ct.code_structured(ir, rettype))))
+    first_time = structured()
+    @test occursin("FPMode", first_time)
+    @test structured() == first_time
+end
+
+@testset "goto" begin
+    TA = ct.TileArray{Float32,1,Int32,spec1d}
+    @test @filecheck begin
+        @check_label "entry"
+        @check "mulf {{.*}} rounding<zero>"
+        @check "divf"
+        @check_not "rounding"
+        code_tiled(Tuple{TA,Int32}) do a, n
+            t = ct.load(a, 1, (16,))
+            ct.@fpmode rounding_mode=ct.Rounding.Zero begin
+                n > 0 && @goto outside
+                t = t .* t
+            end
+            @label outside
+            ct.store(a, 1, t ./ 3f0)
+            return
+        end
+    end
+
+    @test_throws "try" Core.eval(@__MODULE__, quote
+        function (n)
+            n > 0 && @goto inside
+            ct.@fpmode rounding_mode=ct.Rounding.Zero begin
+                n += 1
+                @label inside
+                n += 1
+            end
+            n
+        end
+    end)
+end
+
+@testset "outside of a kernel" begin
+    sv = Base.ScopedValues.ScopedValue(1)
+    f(x) = ct.@fpmode rounding_mode=ct.Rounding.Zero begin
+        y = x + 1
+        x > 0 && return (y, sv[])
+        y
+    end
+    @test Base.ScopedValues.with(() -> f(1), sv => 2) == (2, 2)
+    @test f(-1) == 0
 end
 
 end

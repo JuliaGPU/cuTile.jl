@@ -136,6 +136,11 @@ releases](https://github.com/JuliaGPU/cuTile.jl/releases).
   or throws an `ArgumentError` if it has none. The kernel used to access other
   elements of the parent array
   ([#397](https://github.com/JuliaGPU/cuTile.jl/issues/397)).
+- Leaving an `@fpmode` block early keeps the right floating-point mode. The code
+  after a call to a function that returns from inside the block used to run with
+  the block's mode, and code before a `break` out of the block without it.
+  Jumping into the block with `@goto` is now a syntax error
+  ([#384](https://github.com/JuliaGPU/cuTile.jl/issues/384)).
 
 
 ## v1.2 (December 2026)

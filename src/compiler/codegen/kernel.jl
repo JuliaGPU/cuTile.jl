@@ -450,19 +450,21 @@ function emit_subprogram!(ctx::CGCtx, func, arg_types::Vector,
         error("Expected $func($(join(arg_types, ", "))) to be cached already by inference.")
     end
     ir, rettype = emit_julia(ctx.cache, mi)
-    sci, _, _ = emit_structured(merge_returns!(ir), rettype)
 
-    # 2b. Run the pass pipeline on subprogram IR. Its diagnostics (an invalid
-    # `@fpmode` setting) join the kernel's, and the statement compiling the
-    # subprogram is poisoned without a diagnostic of its own.
-    sub_divby, sub_bounds = try
-        run_passes!(sci; fpmode, world, region_body=true)
+    # 2b. Structurize the subprogram. Diagnostics (an invalid `@fpmode`
+    # setting) join the kernel's, and the statement compiling the subprogram is
+    # poisoned without a diagnostic of its own.
+    sci, _, _ = try
+        emit_structured(merge_returns!(ir), rettype; fpmode)
     catch e
         e isa CodegenErrors || rethrow()
         append!(ctx.errors, e.errors)
         ctx.touched_poison = true
         throw(IRError("subprogram failed to compile"))
     end
+
+    # 2c. Run the pass pipeline on subprogram IR
+    sub_divby, sub_bounds = run_passes!(sci; world, region_body=true)
     if check_region_body!(ctx, sci, op)
         ctx.touched_poison = true
         throw(IRError("subprogram failed to compile"))

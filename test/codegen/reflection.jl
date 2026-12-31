@@ -418,7 +418,7 @@ world_kernel() = world_helper()
     @testset "compiler methods defined later are not used" begin
         ir, rettype = only(ct.code_typed(world_probe, Tuple{}))
         @test rettype === WorldProbe
-        @eval ct.emit_structured(::ct.CC.IRCode, ::Type{WorldProbe}) =
+        @eval ct.emit_structured(::ct.CC.IRCode, ::Type{WorldProbe}; kwargs...) =
             error("compiler method defined after cuTile loaded")
         @test_throws "defined after cuTile loaded" ct.emit_structured(ir, rettype)
         @test last(only(ct.code_structured(ir, rettype))) === WorldProbe
@@ -434,7 +434,7 @@ world_kernel() = world_helper()
             world_probe() = WorldProbe()
             ir, rettype = only(ct.code_typed(world_probe, Tuple{}))
             old_world = Base.get_world_counter()
-            ct.emit_structured(::ct.CC.IRCode, ::Type{WorldProbe}) =
+            ct.emit_structured(::ct.CC.IRCode, ::Type{WorldProbe}; kwargs...) =
                 error("compiler method defined after cuTile loaded")
             GPUCompiler.unfreeze_compiler!()
             @test_throws "defined after cuTile loaded" ct.code_structured(ir, rettype)
