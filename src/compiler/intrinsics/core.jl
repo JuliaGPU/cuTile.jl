@@ -885,11 +885,7 @@ function emit_reduce!(ctx::CGCtx, args)
 
     for (k, tv) in enumerate(tile_tvs)
         etype = eltype(CC.widenconst(tv.jltype))
-        # Restricted floats (TFloat32, future FP8/FP4) lack the arithmetic
-        # support that reduce body subprograms typically require, so reject
-        # them at the SCI boundary with a clear error.
-        is_restricted_float(etype) &&
-            throw(IRError("reduce: element type $etype is a restricted float and unsupported"))
+        check_aggregate_eltype("reduce", etype)
         push!(elem_types, etype)
         dtype = lookup_dtype!(tt, etype)
         push!(dtypes, dtype)
@@ -934,6 +930,18 @@ function emit_reduce!(ctx::CGCtx, args)
     # Return multi-value CGVal (tuple)
     jltype = Tuple{component_types...}
     return CGVal(reshaped_values, jltype)
+end
+
+# Ops like `addf` and `maxf` don't take restricted floats, and tileiras (as of
+# 13.5) also fails on combiners that convert to `Float32` and back. An FP4
+# combiner can't be expressed at all, as it takes scalar tiles and FP4 tiles need
+# an even number of elements.
+function check_aggregate_eltype(op, @nospecialize(T::Type))
+    # `invokelatest`: extensions register their types after the compiler's world
+    # is frozen (see `lookup_dtype!`).
+    Base.invokelatest(is_restricted_float, T)::Bool || return
+    throw(IRError("$op: element type $T does not support reductions or scans; " *
+                  "convert the tile first, e.g. to Float32"))
 end
 
 """
@@ -1066,8 +1074,7 @@ function emit_intrinsic!(ctx::CGCtx, ::typeof(Intrinsics.scan), args)
 
     for (k, tv) in enumerate(tile_tvs)
         etype = eltype(CC.widenconst(tv.jltype))
-        is_restricted_float(etype) &&
-            throw(IRError("scan: element type $etype is a restricted float and unsupported"))
+        check_aggregate_eltype("scan", etype)
         push!(elem_types, etype)
         dtype = lookup_dtype!(tt, etype)
         push!(dtypes, dtype)

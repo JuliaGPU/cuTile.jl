@@ -46,6 +46,19 @@ end
     end
 end
 
+# tileiras doesn't support FP8 reductions or scans
+@testset "reduce and scan of $T" for T in (Float8_E4M3FN, Float8_E5M2)
+    argtypes = Tuple{ct.TileArray{T,1,Int32,spec1d}, ct.TileArray{T,1,Int32,spec1d}}
+    @test_throws "Reason: reduce: element type $T does not support" code_tiled(argtypes) do a, b
+        ct.store(b, 1, maximum(ct.load(a, 1, (16,)); dims=1))
+        return
+    end
+    @test_throws "Reason: scan: element type $T does not support" code_tiled(argtypes) do a, b
+        ct.store(b, 1, cumsum(ct.load(a, 1, (16,)); dims=1))
+        return
+    end
+end
+
 # Non-scaled f8 matmul lowers to `mmaf` (f8 operands, f32 accumulator).
 @test @filecheck begin
     @check_label "entry"

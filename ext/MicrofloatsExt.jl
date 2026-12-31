@@ -21,6 +21,8 @@ ct.julia_to_tile_dtype!(table::ct.TypeTable, ::Type{Float8_E5M3FNU}) = ct.F8E5M3
 # `bitwidth` (8 * sizeof) over-counts the sub-byte formats.
 ct.bitwidth(::Type{T}) where {T<:Microfloats.Microfloat} = Microfloats.bitwidth(T)
 
+ct.is_restricted_float(::Type{<:Microfloats.Microfloat}) = true
+
 # E8M0FNU has no sign bit and represents a power of two; tileiras rejects
 # nearest-even on f32→E8M0FNU (only `zero` and `positive_inf` are valid).
 ct.ftof_rounding_mode(::Type{Float8_E8M0FNU}) = ct.RoundingMode.Zero
